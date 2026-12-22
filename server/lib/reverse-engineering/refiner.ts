@@ -12,6 +12,7 @@ export interface ProposedAstPlan {
   diffs: AstDiffEntry[];
   beforeSummary: Record<string, unknown>;
   afterSummary: Record<string, unknown>;
+  unsupportedRequests: string[];
   proposalSource: 'deterministic_planner';
   modelId: string;
 }
@@ -43,6 +44,20 @@ function summarizeAst(ast: FramoraEditAst): Record<string, unknown> {
 export function planAstRefinementFromPrompt(baseAst: FramoraEditAst, promptText: string): ProposedAstPlan {
   const lower = promptText.toLowerCase();
   const ops: AstPatchOp[] = [];
+  const unsupportedRequests: string[] = [];
+
+  if (/\b(3d character|rigging|skeletal rig|blender|unreal|face swap|deepfake|clone face)\b/.test(lower)) {
+    unsupportedRequests.push('3D skeletal character rigging and photoreal face cloning cannot be compiled into deterministic 2D/FFmpeg Edit AST rules.');
+  }
+  if (/\b(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|https?:\/\/|download from url|scrape)\b/.test(lower)) {
+    unsupportedRequests.push('External URL scraping is intentionally blocked; please attach direct user-owned video uploads.');
+  }
+  if (/\b(-vf\b|-filter_complex|ffmpeg\s+-|rm\s+-rf|subprocess|eval\()/i.test(promptText)) {
+    unsupportedRequests.push('Raw FFmpeg filter strings and arbitrary CLI flags are blocked by the Edit AST allowlist validator.');
+  }
+  if (/\b(custom ttf|install font|exact font file)\b/.test(lower)) {
+    unsupportedRequests.push('Custom external font binary installation requires admin asset pack registration; captions use built-in verified fonts.');
+  }
 
   if (/\b(faster|quicker|snappier|rapid|high[- ]energy|punchier pacing)\b/.test(lower)) {
     const nextAvg = Number(Math.max(0.65, baseAst.pacing.avgShotSec * 0.72).toFixed(2));
@@ -221,6 +236,7 @@ export function planAstRefinementFromPrompt(baseAst: FramoraEditAst, promptText:
     diffs,
     beforeSummary: summarizeAst(baseAst),
     afterSummary: summarizeAst(nextAst),
+    unsupportedRequests,
     proposalSource: 'deterministic_planner',
     modelId: 'framora-deterministic-ast-planner-v1',
   };

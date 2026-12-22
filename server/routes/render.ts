@@ -714,6 +714,23 @@ export function createRenderRouter(deps: RenderRouterDeps = {}): Router {
             throw new PlanAuthorizationError(`Project already has an active render job (${active.id})`, 409, 'ACTIVE_RENDER_JOB_EXISTS');
           }
 
+          const maxActiveRendersPerUser = Math.max(
+            1,
+            Number.parseInt(process.env.MAX_ACTIVE_RENDERS_PER_USER || '4', 10),
+          );
+          const activeUserRenders = await tx.get<{ c: number | string }>(
+            `SELECT COUNT(*)::int AS c FROM render_jobs
+             WHERE user_id = ? AND status IN ('queued','validating','preparing','aligning','planning','storyboarding','rendering','mixing','mastering','quality_checking','uploading')`,
+            [userId],
+          );
+          if (Number(activeUserRenders?.c ?? 0) >= maxActiveRendersPerUser) {
+            throw new PlanAuthorizationError(
+              `Concurrent render limit (${maxActiveRendersPerUser}) reached for your account. Wait for an active render to complete.`,
+              429,
+              'RENDER_CONCURRENCY_LIMIT',
+            );
+          }
+
           const authorized = await authorizeRenderFromApprovedPlanTx(tx, {
             projectId,
             userId,
@@ -721,13 +738,53 @@ export function createRenderRouter(deps: RenderRouterDeps = {}): Router {
             planHash,
           });
 
-          const video = await tx.get<Record<string, any>>(
+          let video = await tx.get<Record<string, any>>(
             `SELECT * FROM video_projects WHERE project_id = ? AND user_id = ? FOR UPDATE`,
             [projectId, userId],
           );
+          const planDoc = safeJson<Record<string, unknown>>(authorized.revision.plan_document, {});
+          if (!video && String(planDoc.source || '').startsWith('create_mode_storyboard')) {
+            await tx.run(
+              `INSERT INTO video_projects
+               (id, project_id, user_id, script_id, style_id, reference_profile_id, voiceover_asset_id, aspect_ratio, resolution, auto_approve, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, 'storyboard_approved', NOW(), NOW())`,
+              [
+                uid('vid'),
+                projectId,
+                userId,
+                authorized.revision.source_script_id ?? null,
+                authorized.revision.style_id ?? null,
+                authorized.revision.reference_profile_id ?? null,
+                authorized.revision.voiceover_asset_id ?? null,
+                authorized.revision.aspect_ratio || '9:16',
+                authorized.revision.resolution || '720x1280',
+              ],
+            );
+            video = await tx.get<Record<string, any>>(
+              `SELECT * FROM video_projects WHERE project_id = ? AND user_id = ? FOR UPDATE`,
+              [projectId, userId],
+            );
+          } else if (
+            video &&
+            String(planDoc.source || '').startsWith('create_mode_storyboard') &&
+            video.status !== 'storyboard_approved'
+          ) {
+            await tx.run(
+              `UPDATE video_projects SET status = 'storyboard_approved', auto_approve = FALSE, updated_at = NOW() WHERE id = ? AND user_id = ?`,
+              [video.id, userId],
+            );
+            video.status = 'storyboard_approved';
+          }
           if (!video) throw new PlanAuthorizationError('Video project not found', 404, 'VIDEO_PROJECT_NOT_FOUND');
 
-          await assertStyleEligibleTx(tx, String(authorized.revision.style_id ?? video.style_id ?? ''));
+          const revContract = safeJson<Record<string, unknown>>(authorized.revision.renderer_contract, {});
+          const effectiveStyleId = String(
+            authorized.revision.style_id ??
+              video.style_id ??
+              revContract.stylePresetId ??
+              (revContract.visualStyleProfileId || revContract.pinnedStyleProfileId ? 'minimal-motion' : ''),
+          );
+          await assertStyleEligibleTx(tx, effectiveStyleId);
           await assertCleanVoiceoverTx(tx, userId, authorized.revision.voiceover_asset_id ?? video.voiceover_asset_id ?? null);
 
           const requiredCredits = getRequiredRenderCredits({
@@ -1015,7 +1072,24 @@ export function createRenderRouter(deps: RenderRouterDeps = {}): Router {
           );
           if (!video) throw new PlanAuthorizationError('Video project missing', 404, 'VIDEO_PROJECT_NOT_FOUND');
 
-          await assertStyleEligibleTx(tx, String(rev.style_id ?? video.style_id ?? ''));
+          const revContractRetry = safeJson<Record<string, unknown>>(rev.renderer_contract, {});
+          const revDocRetry = safeJson<Record<string, unknown>>(rev.plan_document, {});
+          if (
+            String(revDocRetry.source || '').startsWith('create_mode_storyboard') &&
+            video.status !== 'storyboard_approved'
+          ) {
+            await tx.run(
+              `UPDATE video_projects SET status = 'storyboard_approved', auto_approve = FALSE, updated_at = NOW() WHERE id = ? AND user_id = ?`,
+              [video.id, userId],
+            );
+          }
+          const effectiveRetryStyleId = String(
+            rev.style_id ??
+              video.style_id ??
+              revContractRetry.stylePresetId ??
+              (revContractRetry.visualStyleProfileId || revContractRetry.pinnedStyleProfileId ? 'minimal-motion' : ''),
+          );
+          await assertStyleEligibleTx(tx, effectiveRetryStyleId);
           await assertCleanVoiceoverTx(tx, userId, rev.voiceover_asset_id ?? video.voiceover_asset_id ?? null);
 
           const requiredCredits = getRequiredRenderCredits({
@@ -1191,6 +1265,63 @@ export function createRenderRouter(deps: RenderRouterDeps = {}): Router {
     }
 
     return renderError(req, res, 404, 'STORYBOARD_NOT_FOUND', 'Storyboard not generated yet');
+  });
+
+  router.get('/render-jobs/:jobId/scenes/:sceneId/preview', async (req, res) => {
+    const userId = req.user!.id;
+    const jobId = String(req.params.jobId);
+    const sceneId = String(req.params.sceneId);
+    const format = req.query.format === 'thumb' ? 'thumb' : 'video';
+
+    const info = await withTransaction(
+      { tenantId: userId, userId, roleContext: 'api', purpose: 'get_job_scene_preview' },
+      async (tx) => {
+        const job = await tx.get<Record<string, any>>(
+          `SELECT id, user_id FROM render_jobs WHERE id = ? AND user_id = ?`,
+          [jobId, userId],
+        );
+        if (!job) return null;
+        const events = await tx.all<Record<string, any>>(
+          `SELECT metadata FROM render_events WHERE job_id = ? AND type = 'scene_preview' ORDER BY created_at DESC LIMIT 60`,
+          [job.id],
+        );
+        for (const ev of events) {
+          const md = safeJson<Record<string, any>>(ev.metadata, {});
+          if (String(md.sceneId || '') === sceneId) {
+            return { job, md };
+          }
+        }
+        return { job, md: null };
+      },
+    );
+
+    if (!info) return renderError(req, res, 404, 'JOB_NOT_FOUND', 'Render job not found');
+    const storageKey = info.md
+      ? String(format === 'thumb' ? info.md.thumbStorageKey || '' : info.md.previewStorageKey || '')
+      : format === 'thumb'
+        ? `renders/${userId}/${jobId}/scenes/${sceneId}.png`
+        : `renders/${userId}/${jobId}/scenes/${sceneId}_preview.mp4`;
+    if (!storageKey || storageKey.includes('..')) {
+      return renderError(req, res, 404, 'SCENE_PREVIEW_NOT_FOUND', 'Scene preview not ready yet');
+    }
+
+    const mime = format === 'thumb' ? 'image/png' : 'video/mp4';
+    const storage = getStorageProvider('api');
+    try {
+      const buf = await storage.getObject(storageKey);
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Content-Length', String(buf.length));
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      return res.send(buf);
+    } catch {
+      const contained = resolveContainedStoragePath(storageKey, STORAGE_DIR);
+      if (contained && fs.existsSync(contained)) {
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Cache-Control', 'private, max-age=60');
+        return fs.createReadStream(contained).pipe(res);
+      }
+      return renderError(req, res, 404, 'SCENE_PREVIEW_NOT_FOUND', 'Scene preview not generated yet');
+    }
   });
 
   router.get('/render-jobs/:jobId/output', async (req, res) => {

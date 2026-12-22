@@ -10,11 +10,12 @@ import {
 import {
   AGENT_REGISTRY,
 } from '../lib/create-mode/agents.ts';
+import { normalizeProductionMode, switchConversationModeTx } from '../lib/mode-tool-registry.ts';
 import {
   CreateOrchestratorSchemas,
   cancelActiveOrchestratorRun,
   resolveCreateContextTx,
-  runCreateModeOrchestratorTx,
+  runCreateModeOrchestratorOutsideTx,
 } from '../lib/create-mode/orchestrator.ts';
 import { createModeStudioRouter } from './create-mode-studio.ts';
 import { createModeProductionRouter } from './create-mode-production.ts';
@@ -192,31 +193,23 @@ createModeRouter.get('/create/sessions/:conversationId', async (req, res, next) 
 
 createModeRouter.patch('/create/sessions/:conversationId/mode', requireVerifiedEmail, async (req, res, next) => {
   const conversationId = String(req.params.conversationId);
-  const parsed = z.object({ mode: z.enum(['create', 'edit']) }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Mode must be create or edit' });
+  const parsed = z.object({ mode: z.enum(['create', 'edit', 'reverse_engineering']) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Mode must be create, edit, or reverse_engineering' });
 
   try {
     const updated = await withTransaction(
       { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 'create_switch_mode' },
-      async (tx) => {
-        const conv = await tx.get<any>(
-          `SELECT id, project_id FROM conversations WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
-          [conversationId, req.user!.id],
-        );
-        if (!conv) return null;
-        await tx.run(
-          `UPDATE conversations SET active_composer_mode = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
-          [parsed.data.mode, now(), conversationId, req.user!.id],
-        );
-        const context = parsed.data.mode === 'create'
-          ? await resolveCreateContextTx(tx, req.user!.id, conv.project_id)
-          : null;
-        return { mode: parsed.data.mode, conversationId, projectId: conv.project_id, context };
-      },
+      (tx) =>
+        switchConversationModeTx(tx, {
+          user: req.user!,
+          conversationId,
+          mode: parsed.data.mode,
+        }),
     );
     if (!updated) return res.status(404).json({ error: 'Conversation not found' });
     return res.json(updated);
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.status === 403) return res.status(403).json({ error: err.message, code: err.code });
     return next(err);
   }
 });
@@ -226,21 +219,42 @@ createModeRouter.post('/create/orchestrate', requireVerifiedEmail, async (req, r
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid prompt' });
 
   try {
-    const result = await withTransaction(
-      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 'create_orchestrate' },
-      (tx) =>
-        runCreateModeOrchestratorTx(tx, {
-          userId: req.user!.id,
-          userEmail: req.user!.email,
-          conversationId: parsed.data.conversationId ?? null,
-          projectId: parsed.data.projectId ?? null,
-          prompt: parsed.data.prompt,
-          selectionContext: parsed.data.selectionContext,
-          aspectRatio: parsed.data.aspectRatio,
-        }),
-    );
+    if (parsed.data.conversationId) {
+      await withTransaction(
+        { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 'create_orchestrate_mode_check' },
+        async (tx) => {
+          const conv = await tx.get<{ id: string; active_composer_mode: string | null }>(
+            `SELECT id, active_composer_mode FROM conversations WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+            [parsed.data.conversationId, req.user!.id],
+          );
+          if (!conv) {
+            throw Object.assign(new Error('Conversation not found'), { status: 404, code: 'CONVERSATION_NOT_FOUND' });
+          }
+          const activeMode = normalizeProductionMode(conv.active_composer_mode);
+          if (activeMode !== 'create') {
+            throw Object.assign(
+              new Error(`Conversation is currently in ${activeMode} mode; switch to create mode before calling Create orchestrator tools.`),
+              { status: 403, code: 'MODE_ISOLATION_VIOLATION', activeMode, requiredMode: 'create' },
+            );
+          }
+        },
+      );
+    }
+
+    const result = await runCreateModeOrchestratorOutsideTx({
+      userId: req.user!.id,
+      userEmail: req.user!.email,
+      conversationId: parsed.data.conversationId ?? null,
+      projectId: parsed.data.projectId ?? null,
+      prompt: parsed.data.prompt,
+      selectionContext: parsed.data.selectionContext,
+      aspectRatio: parsed.data.aspectRatio,
+    });
     return res.json(result);
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.status === 403 || err?.status === 404) {
+      return res.status(err.status).json({ error: err.message, code: err.code, activeMode: err.activeMode, requiredMode: err.requiredMode });
+    }
     return next(err);
   }
 });

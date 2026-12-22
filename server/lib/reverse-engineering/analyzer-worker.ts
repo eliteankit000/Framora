@@ -64,10 +64,20 @@ export interface ExtractedSourceReport {
     sharpnessMean: number;
     vignetteStrength: number;
     motionEnergyMean: number;
+    blackPointP05?: number;
+    whitePointP95?: number;
+    gradeConsistencyStd?: number;
+    monochromeDetected?: boolean;
     letterboxDetected: boolean;
     pillarboxDetected: boolean;
     splitScreenDetected: boolean;
     palette: Array<{ hex: string; share: number }>;
+  };
+  timefx?: {
+    freezeFramesCount: number;
+    maxFreezeRunSec: number;
+    flashEventsCount: number;
+    repeatedShotPairsCount: number;
   };
   typographyHeuristic: {
     status: 'inferred' | 'unavailable';
@@ -83,8 +93,31 @@ export interface ExtractedSourceReport {
     silenceIntervalsCount: number;
     silenceTotalSec: number;
     waveformEnvelope: number[];
+    energyCurve?: number[];
+    energySpikesSec?: number[];
+    dynamicRangeDb?: number;
+    beatAlignedCutRatio?: number | null;
     spectralBands: { subBassRatio: number; midSpeechRatio: number; presenceRatio: number } | null;
-    rhythm: { status: 'inferred' | 'unavailable'; needsReview: boolean; bpmEstimate: number | null; bpmConfidence: number; onsetCount: number };
+    rhythm: {
+      status: 'inferred' | 'unavailable';
+      needsReview: boolean;
+      bpmEstimate: number | null;
+      bpmConfidence: number;
+      onsetCount: number;
+      onsetTimestampsSec?: number[];
+    };
+  };
+  speechAsr?: {
+    available: boolean;
+    language: string | null;
+    languageProbability?: number | null;
+    wordCount: number;
+    first3SecWordCount: number;
+    speakingWpm: number;
+    overallWpm: number;
+    pauseCount: number;
+    segments: Array<{ startSec: number; endSec: number; text: string; wordCount: number }>;
+    reason?: string;
   };
   artifacts: {
     contactSheetStorageKey: string | null;
@@ -208,6 +241,9 @@ export async function analyzeSingleReferenceSource(params: {
     const probeJson = await runFfprobeJson(absPath);
     const vStream = probeJson.streams?.find((s) => s.codec_type === 'video') as any;
     const aStream = probeJson.streams?.find((s) => s.codec_type === 'audio') as any;
+    if (!isImage && !vStream) {
+      throw new Error(`MEDIA_CORRUPT: Source file "${params.filename}" contains no decodable video stream`);
+    }
 
     const rFps = parseRational(vStream?.r_frame_rate);
     const avgFps = parseRational(vStream?.avg_frame_rate);
@@ -276,8 +312,11 @@ export async function analyzeSingleReferenceSource(params: {
       throw new Error(`Visual analyzer produced no output: ${pyVisualRes.stderr}`);
     }
     const visualReport = JSON.parse(await fsp.readFile(outVisualJson, 'utf8'));
+    if (!Number.isFinite(Number(visualReport?.frameCount)) || Number(visualReport.frameCount) <= 0) {
+      throw new Error(`MEDIA_CORRUPT: Zero readable frames extracted from "${params.filename}"`);
+    }
 
-    // Audio forensics when stream present
+    // Audio & offline ASR forensics when stream present
     let audioSection: ExtractedSourceReport['audio'] = {
       present: Boolean(aStream),
       integratedLufs: null,
@@ -285,8 +324,23 @@ export async function analyzeSingleReferenceSource(params: {
       silenceIntervalsCount: 0,
       silenceTotalSec: 0,
       waveformEnvelope: [],
+      energyCurve: [],
+      energySpikesSec: [],
+      dynamicRangeDb: 0,
+      beatAlignedCutRatio: null,
       spectralBands: null,
-      rhythm: { status: 'unavailable', needsReview: false, bpmEstimate: null, bpmConfidence: 0, onsetCount: 0 },
+      rhythm: { status: 'unavailable', needsReview: false, bpmEstimate: null, bpmConfidence: 0, onsetCount: 0, onsetTimestampsSec: [] },
+    };
+    let speechAsrSection: ExtractedSourceReport['speechAsr'] = {
+      available: false,
+      language: null,
+      wordCount: 0,
+      first3SecWordCount: 0,
+      speakingWpm: 0,
+      overallWpm: 0,
+      pauseCount: 0,
+      segments: [],
+      reason: aStream ? 'ASR did not run' : 'No audio stream',
     };
 
     if (aStream && !isImage) {
@@ -296,6 +350,7 @@ export async function analyzeSingleReferenceSource(params: {
       ]);
       const wavPath = path.join(workDir, 'audio.wav');
       const outAudioJson = path.join(workDir, 'audio.json');
+      const outAsrJson = path.join(workDir, 'asr.json');
       const wavRes = await ffmpeg(
         ['-y', '-i', absPath, '-vn', '-ac', '1', '-ar', '16000', '-f', 'wav', wavPath],
         { timeoutMs: 60_000 },
@@ -314,6 +369,31 @@ export async function analyzeSingleReferenceSource(params: {
         } catch {
           dsp = null;
         }
+        try {
+          await execFileAsync(
+            PYTHON,
+            [REVERSE_PY, 'transcribe', JSON.stringify({ wavPath, outJson: outAsrJson, durationSec })],
+            { timeout: 60_000, maxBuffer: 2 * 1024 * 1024, env: buildChildProcessEnv(process.env) },
+          );
+          if (fs.existsSync(outAsrJson)) {
+            const parsedAsr = JSON.parse(await fsp.readFile(outAsrJson, 'utf8'));
+            speechAsrSection = parsedAsr;
+          }
+        } catch {
+          // leave speechAsrSection.available = false cleanly
+        }
+      }
+
+      const cutTimes: number[] = Array.isArray(visualReport.cuts)
+        ? visualReport.cuts.map((c: any) => Number(c?.timeSec)).filter((t: number) => Number.isFinite(t))
+        : [];
+      const onsetTimes: number[] = Array.isArray(dsp?.rhythm?.onsetTimestampsSec)
+        ? dsp.rhythm.onsetTimestampsSec.map((t: any) => Number(t)).filter((t: number) => Number.isFinite(t))
+        : [];
+      let beatAlignedCutRatio: number | null = null;
+      if (cutTimes.length > 0 && onsetTimes.length > 0) {
+        const matched = cutTimes.filter((ct) => onsetTimes.some((ot) => Math.abs(ct - ot) <= 0.2)).length;
+        beatAlignedCutRatio = Number((matched / cutTimes.length).toFixed(3));
       }
 
       audioSection = {
@@ -323,8 +403,12 @@ export async function analyzeSingleReferenceSource(params: {
         silenceIntervalsCount: silences.count,
         silenceTotalSec: silences.totalSec,
         waveformEnvelope: Array.isArray(dsp?.waveformEnvelope) ? dsp.waveformEnvelope : [],
+        energyCurve: Array.isArray(dsp?.energyCurve) ? dsp.energyCurve : [],
+        energySpikesSec: Array.isArray(dsp?.energySpikesSec) ? dsp.energySpikesSec : [],
+        dynamicRangeDb: typeof dsp?.dynamicRangeDb === 'number' ? dsp.dynamicRangeDb : 0,
+        beatAlignedCutRatio,
         spectralBands: dsp?.spectralBands ?? null,
-        rhythm: dsp?.rhythm ?? { status: 'unavailable', needsReview: true, bpmEstimate: null, bpmConfidence: 0, onsetCount: 0 },
+        rhythm: dsp?.rhythm ?? { status: 'unavailable', needsReview: true, bpmEstimate: null, bpmConfidence: 0, onsetCount: 0, onsetTimestampsSec: [] },
       };
     }
 
@@ -336,10 +420,12 @@ export async function analyzeSingleReferenceSource(params: {
     const limitations: string[] = [
       'On-screen typography font family and exact animated text keyframes are unavailable without OCR (rapidocr_onnxruntime/easyocr not installed).',
       'Dense camera trajectory optical flow is unavailable (cv2 not installed).',
-      'Speech transcript word timings and music stem separation are unavailable (faster_whisper and demucs not installed).',
+      'Music vs vocal stem separation is unavailable (demucs not installed).',
     ];
     if (!audioSection.present) {
       limitations.push('No audio track detected in source media.');
+    } else if (!speechAsrSection?.available) {
+      limitations.push('Speech transcript word timings are unavailable (offline faster_whisper model not ready).');
     }
 
     return {
@@ -369,8 +455,10 @@ export async function analyzeSingleReferenceSource(params: {
       shots: visualReport.shots || [],
       cuts: visualReport.cuts || [],
       visual: visualReport.visual,
+      timefx: visualReport.timefx,
       typographyHeuristic: visualReport.typographyHeuristic,
       audio: audioSection,
+      speechAsr: speechAsrSection,
       artifacts: {
         contactSheetStorageKey: contactKey,
         contactSheetSha256: contactSha,

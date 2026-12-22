@@ -15,7 +15,8 @@ import {
 } from '../engine.ts';
 import { ffmpeg } from '../media.ts';
 import { sha256Hex } from '../canonical-hash.ts';
-import { compileEditAstForPreview, type FramoraEditAst } from './edit-ast.ts';
+import { compileEditAstForPreview, type FramoraEditAst, type RePreviewAspectRatio } from './edit-ast.ts';
+import type { TestLabTestType } from './renderer-mapper.ts';
 
 export const FRAMORA_ORIGINAL_DEMO_PACK = {
   packId: 'framora-demo-vertical-v1',
@@ -33,8 +34,9 @@ export const FRAMORA_ORIGINAL_DEMO_PACK = {
 
 export interface RenderedStylePreviewResult {
   demoPackId: string;
-  aspectRatio: '9:16';
-  targetDurationSec: 10;
+  testType: TestLabTestType;
+  aspectRatio: RePreviewAspectRatio;
+  targetDurationSec: number;
   measuredDurationSec: number;
   width: number;
   height: number;
@@ -44,25 +46,34 @@ export interface RenderedStylePreviewResult {
   posterStorageKey: string;
   outputSha256: string;
   qaReport: Awaited<ReturnType<typeof runQualityChecks>>;
+  qaChecks: Array<{ check: string; passed: boolean; detail: string }>;
   qaPassed: boolean;
 }
 
 /**
- * Renders an exact 10-second, 9:16 (720x1280) preview using FRAMORA's deterministic engine (`engine.ts`)
- * and FRAMORA original demo content only — never copying reference video frames or external copyrighted media.
+ * Renders a bounded 10-30s preview in any supported aspect ratio ('9:16' | '16:9' | '1:1' | '4:5')
+ * using FRAMORA's deterministic engine (`engine.ts`) and FRAMORA original demo content only —
+ * never copying reference video frames or external copyrighted media.
  */
-export async function renderTenSecondVerticalDemoPreview(params: {
+export async function renderStyleSamplePreview(params: {
   styleProfileId: string;
   styleName: string;
   revisionId: string;
   revisionNumber: number;
   projectId: string;
   editAst: FramoraEditAst;
+  testType?: TestLabTestType;
+  aspectRatio?: RePreviewAspectRatio;
+  durationSec?: number;
 }): Promise<RenderedStylePreviewResult> {
-  const compiled = compileEditAstForPreview(params.editAst);
+  const aspectRatio: RePreviewAspectRatio = params.aspectRatio ?? '9:16';
+  const targetDurationSec = Math.max(10, Math.min(30, Math.round(Number(params.durationSec ?? 10) || 10)));
+  const testType: TestLabTestType = params.testType ?? 'style_showcase';
+  const compiled = compileEditAstForPreview(params.editAst, { aspectRatio, durationSec: targetDurationSec });
+  const aspectSlug = compiled.aspectRatio.replace(':', 'x');
   const previewDirRel = path.join('re-previews', params.styleProfileId, params.revisionId);
   const previewDirAbs = path.join(STORAGE_DIR, previewDirRel);
-  const workDir = path.join(STORAGE_DIR, 'cache', 're-preview', `${params.revisionId}-${Date.now()}`);
+  const workDir = path.join(STORAGE_DIR, 'cache', 're-preview', `${params.revisionId}-${aspectSlug}-${targetDurationSec}-${Date.now()}`);
   const framesDir = path.join(workDir, 'frames');
   const cacheDir = path.join(STORAGE_DIR, 'cache', 're-shot-cache');
 
@@ -79,6 +90,9 @@ export async function renderTenSecondVerticalDemoPreview(params: {
       const fingerprint = sha256Hex(
         JSON.stringify({
           astHash: compiled.astHash,
+          aspectRatio: compiled.aspectRatio,
+          width: compiled.width,
+          height: compiled.height,
           idx,
           beat,
           shotType,
@@ -93,12 +107,12 @@ export async function renderTenSecondVerticalDemoPreview(params: {
     const episode: Episode = {
       engine: ENGINE.engineId,
       projectId: params.projectId,
-      title: `${params.styleName} — 10s Demo Preview`,
+      title: `${params.styleName} — ${compiled.previewDurationSec}s ${compiled.aspectRatio} Demo Preview`,
       language: 'en',
-      format: 'short',
-      aspectRatio: '9:16',
-      width: 720,
-      height: 1280,
+      format: compiled.format,
+      aspectRatio: compiled.aspectRatio,
+      width: compiled.width,
+      height: compiled.height,
       fps: 30,
       style: {
         id: params.styleProfileId,
@@ -114,7 +128,7 @@ export async function renderTenSecondVerticalDemoPreview(params: {
       },
       audio: {
         voiceoverAssetId: null,
-        duration: 10,
+        duration: compiled.previewDurationSec,
         timingSource: 'estimated',
       },
       shots,
@@ -124,14 +138,19 @@ export async function renderTenSecondVerticalDemoPreview(params: {
     const timeline = compileTimeline(episode, shots);
     await renderShotFrames(timeline, episode, framesDir, cacheDir);
 
-    const storyboardAbs = path.join(previewDirAbs, 'storyboard.png');
-    await renderStoryboardSheet(framesDir, storyboardAbs, `${params.styleName} • 10s 9:16 Demo`);
+    const storyboardFilename = `storyboard-${testType}-${compiled.previewDurationSec}s-${aspectSlug}.png`;
+    const storyboardAbs = path.join(previewDirAbs, storyboardFilename);
+    await renderStoryboardSheet(
+      framesDir,
+      storyboardAbs,
+      `${params.styleName} • ${compiled.previewDurationSec}s ${compiled.aspectRatio} Demo`,
+    );
 
     const rawVideo = path.join(workDir, 'encoded.mp4');
     await encodeVideo(framesDir, timeline, null, rawVideo);
 
     const mixedVideo = path.join(workDir, 'mixed.mp4');
-    await mixAudio(rawVideo, null, mixedVideo, 10);
+    await mixAudio(rawVideo, null, mixedVideo, compiled.previewDurationSec);
 
     // Apply strictly bounded allowlisted AST visual color/vignette finish before final mastering
     const eqVideo = path.join(workDir, 'graded.mp4');
@@ -153,51 +172,89 @@ export async function renderTenSecondVerticalDemoPreview(params: {
         '-crf', '22',
         '-pix_fmt', 'yuv420p',
         '-c:a', 'copy',
-        '-t', '10',
+        '-t', String(compiled.previewDurationSec),
         eqVideo,
       ],
       { timeoutMs: 120_000 },
     );
     const gradedInput = gradeRes.code === 0 && fs.existsSync(eqVideo) ? eqVideo : mixedVideo;
 
-    const finalAbs = path.join(previewDirAbs, 'preview-10s-9x16.mp4');
+    const videoFilename = `preview-${testType}-${compiled.previewDurationSec}s-${aspectSlug}.mp4`;
+    const finalAbs = path.join(previewDirAbs, videoFilename);
     await masterVideo(gradedInput, finalAbs);
 
     // Export poster PNG from shot 0
-    const posterAbs = path.join(previewDirAbs, 'poster.png');
+    const posterFilename = `poster-${aspectSlug}.png`;
+    const posterAbs = path.join(previewDirAbs, posterFilename);
     const shot0 = path.join(framesDir, 'shot_000.png');
     if (fs.existsSync(shot0)) {
       await fsp.copyFile(shot0, posterAbs);
     }
 
     const qaReport = await runQualityChecks(finalAbs, {
-      width: 720,
-      height: 1280,
-      minDuration: 9.8,
+      width: compiled.width,
+      height: compiled.height,
+      minDuration: Math.max(9.5, compiled.previewDurationSec - 0.6),
     });
     const finalBuf = await fsp.readFile(finalAbs);
     const outputSha256 = sha256Hex(finalBuf);
 
-    const durationCloseToTen = Math.abs((qaReport.file.durationSec || 0) - 10) <= 0.6;
-    const isExact916 = qaReport.file.width === 720 && qaReport.file.height === 1280;
-    const qaPassed = Boolean(qaReport.pass && durationCloseToTen && isExact916);
+    const durationWithinTarget = Math.abs((qaReport.file.durationSec || 0) - compiled.previewDurationSec) <= 0.8;
+    const isExpectedResolution = qaReport.file.width === compiled.width && qaReport.file.height === compiled.height;
+    const qaPassed = Boolean(qaReport.pass && durationWithinTarget && isExpectedResolution);
+
+    const qaChecks = [
+      {
+        check: 'output_container_integrity',
+        passed: Boolean(qaReport.pass),
+        detail: qaReport.pass ? 'MP4 container, video stream, and audio stream verified' : 'QA container check failed',
+      },
+      {
+        check: `aspect_resolution_${aspectSlug}`,
+        passed: isExpectedResolution,
+        detail: `${qaReport.file.width}x${qaReport.file.height} target ${compiled.width}x${compiled.height} (${compiled.aspectRatio})`,
+      },
+      {
+        check: `duration_target_${compiled.previewDurationSec}s`,
+        passed: durationWithinTarget,
+        detail: `Measured ${(qaReport.file.durationSec || 0).toFixed(2)}s (target ${compiled.previewDurationSec}.0s)`,
+      },
+    ];
 
     return {
       demoPackId: FRAMORA_ORIGINAL_DEMO_PACK.packId,
-      aspectRatio: '9:16',
-      targetDurationSec: 10,
+      testType,
+      aspectRatio: compiled.aspectRatio,
+      targetDurationSec: compiled.previewDurationSec,
       measuredDurationSec: qaReport.file.durationSec,
       width: qaReport.file.width,
       height: qaReport.file.height,
       rendererVersion: ENGINE.engineId,
-      videoStorageKey: `${previewDirRel.replace(/\\/g, '/')}/preview-10s-9x16.mp4`,
-      storyboardStorageKey: `${previewDirRel.replace(/\\/g, '/')}/storyboard.png`,
-      posterStorageKey: fs.existsSync(posterAbs) ? `${previewDirRel.replace(/\\/g, '/')}/poster.png` : '',
+      videoStorageKey: `${previewDirRel.replace(/\\/g, '/')}/${videoFilename}`,
+      storyboardStorageKey: `${previewDirRel.replace(/\\/g, '/')}/${storyboardFilename}`,
+      posterStorageKey: fs.existsSync(posterAbs) ? `${previewDirRel.replace(/\\/g, '/')}/${posterFilename}` : '',
       outputSha256,
       qaReport,
+      qaChecks,
       qaPassed,
     };
   } finally {
     await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+export async function renderTenSecondVerticalDemoPreview(params: {
+  styleProfileId: string;
+  styleName: string;
+  revisionId: string;
+  revisionNumber: number;
+  projectId: string;
+  editAst: FramoraEditAst;
+  testType?: TestLabTestType;
+}): Promise<RenderedStylePreviewResult> {
+  return renderStyleSamplePreview({
+    ...params,
+    aspectRatio: '9:16',
+    durationSec: 10,
+  });
 }

@@ -12,15 +12,31 @@ import {
   applyAllowlistedPatchOps,
   computeAstDiff,
   computeEditAstHash,
+  RE_PREVIEW_ASPECT_DIMENSIONS,
   validateEditAst,
   type AstPatchOp,
   type FramoraEditAst,
+  type RePreviewAspectRatio,
 } from './edit-ast.ts';
 import {
-  FRAMORA_ORIGINAL_DEMO_PACK,
-  renderTenSecondVerticalDemoPreview,
+  renderStyleSamplePreview,
 } from './preview-renderer.ts';
+import type { TestLabTestType } from './renderer-mapper.ts';
 import { planAstRefinementFromPrompt } from './refiner.ts';
+import {
+  assertSafeFilenameExtension,
+  classifyResourceType,
+  FocusSelectionSchema,
+  inspectAuxiliaryResource,
+  type FocusSelection,
+  type UniversalResourceType,
+} from './resource-intake.ts';
+import {
+  computeRevisionIntelligence,
+  persistRevisionEvidenceRowsTx,
+  pinStyleRevisionOnProjectTx,
+} from './foundry-service.ts';
+import { buildDefaultDomainStates, type DomainStatesMap } from './taxonomy-154.ts';
 
 function safeJson<T>(raw: unknown, fallback: T): T {
   if (raw === null || raw === undefined) return fallback;
@@ -35,6 +51,10 @@ function safeJson<T>(raw: unknown, fallback: T): T {
 export interface CreateAnalysisSetSourceInput {
   assetId: string;
   role?: 'overall' | 'pacing' | 'color' | 'typography' | 'transitions' | 'audio' | 'camera';
+  resourceType?: UniversalResourceType;
+  userLabel?: string;
+  purposeNote?: string;
+  focusSelection?: FocusSelection;
   rightsConfirmed: boolean;
 }
 
@@ -105,16 +125,31 @@ export async function validateAndFetchCleanSourcesTx(
         code: 'RE_ASSET_NOT_READY',
       });
     }
-    if (!['reference_video', 'reference_image', 'broll'].includes(asset.kind) && !String(asset.mime || '').startsWith('video/')) {
-      throw Object.assign(new Error(`Asset ${asset.original_name} is not a supported video or image reference`), {
+    const filename = asset.original_name || asset.filename || asset.id;
+    assertSafeFilenameExtension(filename);
+
+    const allowedKinds = new Set(['reference_video', 'reference_image', 'broll', 'voiceover', 'script', 'other']);
+    if (!allowedKinds.has(asset.kind) && !String(asset.mime || '').startsWith('video/')) {
+      throw Object.assign(new Error(`Asset ${asset.original_name} is not a supported Style Foundry resource`), {
         status: 400,
         code: 'RE_UNSUPPORTED_KIND',
       });
     }
 
+    const rType = classifyResourceType({
+      explicitType: item.resourceType,
+      assetKind: asset.kind,
+      mime: asset.detected_mime || asset.mime,
+      filename,
+    });
+
     resolved.push({
       asset,
       role: item.role ?? 'overall',
+      resourceType: rType,
+      userLabel: (item.userLabel || '').slice(0, 120),
+      purposeNote: (item.purposeNote || '').slice(0, 500),
+      focusSelection: item.focusSelection ? FocusSelectionSchema.parse(item.focusSelection) : {},
       orderIndex: idx,
       rightsConfirmed: true,
     });
@@ -181,8 +216,8 @@ export async function createAnalysisSetTx(
     const meta = safeJson<Record<string, any>>(s.asset.meta, {});
     await tx.run(
       `INSERT INTO re_analysis_sources
-       (id, analysis_set_id, user_id, project_id, asset_id, order_index, source_role, filename, mime, size_bytes, sha256_checksum, duration_sec, width, height, rights_confirmed, rights_attested_at, scan_status, analysis_status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, NOW(), ?, 'pending', ?, ?)`,
+       (id, analysis_set_id, user_id, project_id, asset_id, order_index, source_role, resource_type, user_label, purpose_note, focus_selection_json, lifecycle_state, filename, mime, size_bytes, sha256_checksum, duration_sec, width, height, rights_confirmed, rights_attested_at, scan_status, analysis_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, TRUE, NOW(), ?, 'pending', ?, ?)`,
       [
         uid('rsrc'),
         setId,
@@ -191,6 +226,10 @@ export async function createAnalysisSetTx(
         s.asset.id,
         s.orderIndex,
         s.role,
+        s.resourceType,
+        s.userLabel,
+        s.purposeNote,
+        JSON.stringify(s.focusSelection || {}),
         s.asset.original_name || s.asset.filename || s.asset.id,
         s.asset.detected_mime || s.asset.mime || 'video/mp4',
         Number(s.asset.size ?? 0),
@@ -466,6 +505,7 @@ export async function processNextReAnalysisJob(workerId = `re_worker_${process.p
 
     await updateStage('extracting_media', 25);
     const reports: ExtractedSourceReport[] = [];
+    const auxInspections: any[] = [];
 
     for (let i = 0; i < context.sources.length; i++) {
       if (await checkCancelled()) {
@@ -483,91 +523,180 @@ export async function processNextReAnalysisJob(workerId = `re_worker_${process.p
       }
 
       const src = context.sources[i];
+      if (src.lifecycle_state === 'removed') continue;
+      const mime = String(src.detected_mime || src.asset_mime || src.mime || 'application/octet-stream');
+      const rType: UniversalResourceType = (src.resource_type as UniversalResourceType) ||
+        classifyResourceType({ assetKind: undefined, mime, filename: src.filename || src.original_name });
+
       await updateStage(i === 0 ? 'analyzing_visual' : 'analyzing_audio', Math.min(58, 30 + i * 12));
 
-      const report = await analyzeSingleReferenceSource({
-        sourceId: src.id,
-        assetId: src.asset_id,
-        analysisSetId: setId,
-        filename: src.filename || src.original_name || src.asset_id,
-        role: src.source_role,
-        orderIndex: src.order_index,
-        mime: src.detected_mime || src.asset_mime || src.mime || 'video/mp4',
-        storageKey: src.storage_key,
-        sha256Checksum: src.sha256_checksum,
-      });
-      reports.push(report);
+      if (rType === 'video' || rType === 'image') {
+        const report = await analyzeSingleReferenceSource({
+          sourceId: src.id,
+          assetId: src.asset_id,
+          analysisSetId: setId,
+          filename: src.filename || src.original_name || src.asset_id,
+          role: src.source_role,
+          orderIndex: src.order_index,
+          mime,
+          storageKey: src.storage_key,
+          sha256Checksum: src.sha256_checksum,
+        });
+        reports.push(report);
 
-      await withTransaction(
-        { tenantId: ownerId, userId: ownerId, roleContext: 'worker', purpose: 're_save_source_report' },
-        async (tx) => {
-          await tx.run(
-            `UPDATE re_analysis_sources
-             SET sha256_checksum = ?, duration_sec = ?, width = ?, height = ?, fps_num = ?, fps_den = ?, has_vfr = ?, rotation_deg = ?,
-                 stream_warnings_json = ?, technical_manifest_json = ?, per_video_analysis_json = ?, analysis_status = 'completed', updated_at = NOW()
-             WHERE id = ? AND user_id = ?`,
-            [
-              report.sha256Checksum,
-              report.probe.durationSec,
-              report.probe.width,
-              report.probe.height,
-              report.probe.fpsNum,
-              report.probe.fpsDen,
-              report.probe.hasVfr,
-              report.probe.rotationDeg,
-              JSON.stringify(report.probe.streamWarnings),
-              JSON.stringify(report.probe),
-              JSON.stringify(report),
-              src.id,
-              ownerId,
-            ],
-          );
-
-          if (report.artifacts.contactSheetStorageKey) {
+        await withTransaction(
+          { tenantId: ownerId, userId: ownerId, roleContext: 'worker', purpose: 're_save_source_report' },
+          async (tx) => {
             await tx.run(
-              `INSERT INTO re_analysis_artifacts
-               (id, user_id, project_id, analysis_set_id, source_id, job_id, artifact_kind, storage_key, mime, sha256, meta_json)
-               VALUES (?, ?, ?, ?, ?, ?, 'contact_sheet', ?, 'image/png', ?, ?)`,
+              `UPDATE re_analysis_sources
+               SET sha256_checksum = ?, duration_sec = ?, width = ?, height = ?, fps_num = ?, fps_den = ?, has_vfr = ?, rotation_deg = ?,
+                   stream_warnings_json = ?, technical_manifest_json = ?, per_video_analysis_json = ?, analysis_status = 'completed', updated_at = NOW()
+               WHERE id = ? AND user_id = ?`,
               [
-                uid('rart'),
-                ownerId,
-                context.set.project_id,
-                setId,
+                report.sha256Checksum,
+                report.probe.durationSec,
+                report.probe.width,
+                report.probe.height,
+                report.probe.fpsNum,
+                report.probe.fpsDen,
+                report.probe.hasVfr,
+                report.probe.rotationDeg,
+                JSON.stringify(report.probe.streamWarnings),
+                JSON.stringify(report.probe),
+                JSON.stringify(report),
                 src.id,
-                jobId,
-                report.artifacts.contactSheetStorageKey,
-                report.artifacts.contactSheetSha256 ?? '',
-                JSON.stringify({ filename: report.filename, frameCount: report.shots.length }),
+                ownerId,
               ],
             );
-          }
-          if (report.artifacts.motionStripStorageKey) {
+
+            if (report.artifacts.contactSheetStorageKey) {
+              await tx.run(
+                `INSERT INTO re_analysis_artifacts
+                 (id, user_id, project_id, analysis_set_id, source_id, job_id, artifact_kind, storage_key, mime, sha256, meta_json)
+                 VALUES (?, ?, ?, ?, ?, ?, 'contact_sheet', ?, 'image/png', ?, ?)`,
+                [
+                  uid('rart'),
+                  ownerId,
+                  context.set.project_id,
+                  setId,
+                  src.id,
+                  jobId,
+                  report.artifacts.contactSheetStorageKey,
+                  report.artifacts.contactSheetSha256 ?? '',
+                  JSON.stringify({ filename: report.filename, frameCount: report.shots.length }),
+                ],
+              );
+            }
+            if (report.artifacts.motionStripStorageKey) {
+              await tx.run(
+                `INSERT INTO re_analysis_artifacts
+                 (id, user_id, project_id, analysis_set_id, source_id, job_id, artifact_kind, storage_key, mime, sha256, meta_json)
+                 VALUES (?, ?, ?, ?, ?, ?, 'motion_strip', ?, 'image/png', ?, ?)`,
+                [
+                  uid('rart'),
+                  ownerId,
+                  context.set.project_id,
+                  setId,
+                  src.id,
+                  jobId,
+                  report.artifacts.motionStripStorageKey,
+                  report.artifacts.motionStripSha256 ?? '',
+                  JSON.stringify({ filename: report.filename }),
+                ],
+              );
+            }
+          },
+        );
+      } else {
+        const aux = await inspectAuxiliaryResource({
+          sourceId: src.id,
+          assetId: src.asset_id,
+          resourceType: rType,
+          filename: src.filename || src.original_name || src.asset_id,
+          mime,
+          storageKey: src.storage_key,
+        });
+        auxInspections.push(aux);
+
+        await withTransaction(
+          { tenantId: ownerId, userId: ownerId, roleContext: 'worker', purpose: 're_save_aux_report' },
+          async (tx) => {
             await tx.run(
-              `INSERT INTO re_analysis_artifacts
-               (id, user_id, project_id, analysis_set_id, source_id, job_id, artifact_kind, storage_key, mime, sha256, meta_json)
-               VALUES (?, ?, ?, ?, ?, ?, 'motion_strip', ?, 'image/png', ?, ?)`,
+              `UPDATE re_analysis_sources
+               SET sha256_checksum = ?, duration_sec = ?, stream_warnings_json = ?, technical_manifest_json = ?, per_video_analysis_json = ?, analysis_status = 'completed', updated_at = NOW()
+               WHERE id = ? AND user_id = ?`,
               [
-                uid('rart'),
-                ownerId,
-                context.set.project_id,
-                setId,
+                aux.sha256,
+                aux.durationSec ?? null,
+                JSON.stringify(aux.warnings),
+                JSON.stringify(aux),
+                JSON.stringify({ auxiliary: aux }),
                 src.id,
-                jobId,
-                report.artifacts.motionStripStorageKey,
-                report.artifacts.motionStripSha256 ?? '',
-                JSON.stringify({ filename: report.filename }),
+                ownerId,
               ],
             );
-          }
-        },
-      );
+          },
+        );
+      }
     }
 
     await updateStage('aggregating_set', 68);
-    const synthesis = aggregateMultiVideoAnalysis(
-      reports,
-      (context.set.target_aspect_ratio as any) || '9:16',
-    );
+    const aspectRatio = (context.set.target_aspect_ratio as any) || '9:16';
+    const synthesis = reports.length > 0
+      ? aggregateMultiVideoAnalysis(reports, aspectRatio)
+      : {
+          editAst: validateEditAst({
+            schemaVersion: '1.0',
+            pacing: {
+              tempo: 'balanced_modern',
+              cutsPerMin: 18,
+              avgShotSec: 3.3,
+              medianShotSec: 3.0,
+              hookMaxSec: 2.5,
+              minClipSec: 1.0,
+              maxClipSec: 6.0,
+              beatSnapEnabled: auxInspections.some((a) => a.resourceType === 'audio'),
+              allowJumpCuts: false,
+            },
+            transitions: { primary: 'crossfade', crossfadeDurationSec: 0.35, allowed: ['hard_cut', 'crossfade'] },
+            color: {
+              palette: [{ hex: '#18181B', share: 0.5 }, { hex: '#D97757', share: 0.3 }, { hex: '#F4F4F5', share: 0.2 }],
+              targetBrightness: 0.45,
+              targetContrast: 0.32,
+              contrastBoost: 1.05,
+              saturationScale: 1.05,
+              warmthShift: 0.02,
+              vignetteStrength: 0.1,
+              letterboxPreferred: false,
+            },
+            captions: {
+              position: 'lower_third',
+              fontStyle: 'clean_sans_bold',
+              fontScale: 1.0,
+              maxWordsPerLine: 5,
+              accentHighlight: true,
+              ocrVerified: false,
+            },
+            audio: {
+              targetLufs: auxInspections.find((a) => typeof a.integratedLufs === 'number')?.integratedLufs ?? -14,
+              maxTruePeakDbtp: auxInspections.find((a) => typeof a.truePeakDbtp === 'number')?.truePeakDbtp ?? -1.5,
+              musicDuckingDb: -16,
+              silenceTrimMaxGapSec: 0.6,
+              estimatedBpm: null,
+              bpmVerified: false,
+              voicePriority: true,
+            },
+            framing: { preferredAspectRatio: aspectRatio, splitScreenPattern: false, motionIntensity: 'moderate' },
+          }),
+          evidenceLedger: [],
+          recurrenceReport: {
+            sourceCount: auxInspections.length,
+            recurringTraits: ['Compiled from non-video resources without visual reference pixel claims'],
+          },
+          conflicts: [],
+          limitations: ['No video or image files supplied; visual identity and shot cadence use editable defaults until visual references are added.'],
+          overallConfidence: 0.52,
+        };
 
     await updateStage('compiling_ast', 76);
     const styleProfileId = uid('rstyle');
@@ -579,6 +708,9 @@ export async function processNextReAnalysisJob(workerId = `re_worker_${process.p
       { tenantId: ownerId, userId: ownerId, roleContext: 'worker', purpose: 're_persist_style_v1' },
       async (tx) => {
         const ts = now();
+        const domainStates = buildDefaultDomainStates({
+          hasAudioStream: reports.some((r) => r.probe.hasAudio) || auxInspections.some((a) => a.hasAudio),
+        });
         await tx.run(
           `INSERT INTO re_style_profiles
            (id, user_id, project_id, analysis_set_id, name, description, category, visibility, status, current_revision_id, approved_revision_id, tags_json, created_at, updated_at)
@@ -589,7 +721,7 @@ export async function processNextReAnalysisJob(workerId = `re_worker_${process.p
             context.set.project_id,
             setId,
             styleName,
-            `Reverse engineered from ${reports.length} reference source(s). Tempo: ${synthesis.editAst.pacing.tempo} (${synthesis.editAst.pacing.cutsPerMin} cuts/min).`,
+            `Reverse engineered from ${reports.length + auxInspections.length} reference source(s). Tempo: ${synthesis.editAst.pacing.tempo} (${synthesis.editAst.pacing.cutsPerMin} cuts/min).`,
             revId,
             revId,
             JSON.stringify([synthesis.editAst.pacing.tempo, synthesis.editAst.transitions.primary]),
@@ -598,10 +730,19 @@ export async function processNextReAnalysisJob(workerId = `re_worker_${process.p
           ],
         );
 
+        const intel = computeRevisionIntelligence({
+          revisionId: revId,
+          editAst: synthesis.editAst,
+          reports,
+          domainStates,
+          conflicts: synthesis.conflicts,
+          hasScriptsOrTextAnalyzed: auxInspections.some((a) => ['script', 'document', 'instruction'].includes(a.resourceType)),
+        });
+
         await tx.run(
           `INSERT INTO re_style_profile_revisions
-           (id, style_profile_id, user_id, parent_revision_id, revision_number, edit_ast_json, evidence_ledger_json, recurrence_report_json, conflicts_json, limitations_json, diff_from_prev_json, content_hash, created_by_kind, change_summary, created_at)
-           VALUES (?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, '[]', ?, 'extraction', ?, ?)`,
+           (id, style_profile_id, user_id, parent_revision_id, revision_number, edit_ast_json, evidence_ledger_json, recurrence_report_json, conflicts_json, limitations_json, spec_14_domains_json, domain_states_json, coverage_snapshot_json, capability_snapshot_json, diff_from_prev_json, content_hash, created_by_kind, change_summary, created_at)
+           VALUES (?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, 'extraction', ?, ?)`,
           [
             revId,
             styleProfileId,
@@ -611,10 +752,27 @@ export async function processNextReAnalysisJob(workerId = `re_worker_${process.p
             JSON.stringify(synthesis.recurrenceReport),
             JSON.stringify(synthesis.conflicts),
             JSON.stringify(synthesis.limitations),
+            JSON.stringify(intel.spec14Domains),
+            JSON.stringify(intel.domainStates),
+            JSON.stringify(intel.coverage),
+            JSON.stringify(intel.rendererReport),
             astHash,
-            `Extracted initial Edit AST v1 from ${reports.length} reference file(s) with confidence ${synthesis.overallConfidence}`,
+            `Extracted initial 14-domain Edit AST v1 from ${reports.length + auxInspections.length} reference file(s) with confidence ${synthesis.overallConfidence}`,
             ts,
           ],
+        );
+
+        await persistRevisionEvidenceRowsTx(tx, {
+          userId: ownerId,
+          styleProfileId,
+          revisionId: revId,
+          propertyRecords: intel.propertyRecords,
+          rendererVersion: intel.rendererReport.rendererVersion,
+        });
+
+        await tx.run(
+          `UPDATE re_style_profiles SET milestone_pct = ?, milestones_json = ?, updated_at = ? WHERE id = ?`,
+          [intel.milestones.overallPct, JSON.stringify(intel.milestones), ts, styleProfileId],
         );
 
         await tx.run(
@@ -728,15 +886,24 @@ export async function createAndRenderStylePreview(params: {
   revisionNumber: number;
   revisionContentHash: string;
   editAst: FramoraEditAst;
+  testType?: TestLabTestType;
+  approvalId?: string | null;
+  aspectRatio?: RePreviewAspectRatio;
+  durationSec?: number;
 }) {
+  const testType: TestLabTestType = params.testType ?? 'style_showcase';
+  const aspectRatio: RePreviewAspectRatio =
+    params.aspectRatio && params.aspectRatio in RE_PREVIEW_ASPECT_DIMENSIONS ? params.aspectRatio : '9:16';
+  const targetDurationSec = Math.max(10, Math.min(30, Math.round(Number(params.durationSec ?? 10) || 10)));
+  const dims = RE_PREVIEW_ASPECT_DIMENSIONS[aspectRatio];
   const previewId = uid('rprev');
   await withTransaction(
     { tenantId: params.userId, userId: params.userId, roleContext: 'worker', purpose: 're_preview_insert' },
     async (tx) => {
       await tx.run(
         `INSERT INTO re_style_previews
-         (id, user_id, project_id, style_profile_id, style_revision_id, revision_content_hash, demo_pack_id, aspect_ratio, target_duration_sec, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, '9:16', 10, 'rendering', ?)`,
+         (id, user_id, project_id, style_profile_id, style_revision_id, revision_content_hash, demo_pack_id, test_type, approval_id, aspect_ratio, target_duration_sec, width, height, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'framora-demo-vertical-v1', ?, ?, ?, ?, ?, ?, 'rendering', ?)`,
         [
           previewId,
           params.userId,
@@ -744,7 +911,12 @@ export async function createAndRenderStylePreview(params: {
           params.styleProfileId,
           params.revisionId,
           params.revisionContentHash,
-          FRAMORA_ORIGINAL_DEMO_PACK.packId,
+          testType,
+          params.approvalId ?? null,
+          aspectRatio,
+          targetDurationSec,
+          dims.width,
+          dims.height,
           now(),
         ],
       );
@@ -752,13 +924,16 @@ export async function createAndRenderStylePreview(params: {
   );
 
   try {
-    const rendered = await renderTenSecondVerticalDemoPreview({
+    const rendered = await renderStyleSamplePreview({
       styleProfileId: params.styleProfileId,
       styleName: params.styleName,
       revisionId: params.revisionId,
       revisionNumber: params.revisionNumber,
       projectId: params.projectId || `demo_${params.styleProfileId}`,
       editAst: params.editAst,
+      testType,
+      aspectRatio,
+      durationSec: targetDurationSec,
     });
 
     await withTransaction(
@@ -768,24 +943,30 @@ export async function createAndRenderStylePreview(params: {
         await tx.run(
           `UPDATE re_style_previews
            SET measured_duration_sec = ?,
+               width = ?,
+               height = ?,
                renderer_version = ?,
                video_storage_key = ?,
                storyboard_storage_key = ?,
                poster_storage_key = ?,
                output_sha256 = ?,
                qa_report_json = ?,
+               qa_checks_json = ?,
                qa_passed = ?,
                status = ?,
                completed_at = NOW()
            WHERE id = ? AND user_id = ?`,
           [
             rendered.measuredDurationSec,
+            rendered.width,
+            rendered.height,
             rendered.rendererVersion,
             rendered.videoStorageKey,
             rendered.storyboardStorageKey,
             rendered.posterStorageKey,
             rendered.outputSha256,
             JSON.stringify(rendered.qaReport),
+            JSON.stringify(rendered.qaChecks),
             rendered.qaPassed,
             rendered.qaPassed ? 'ready' : 'failed',
             previewId,
@@ -804,7 +985,16 @@ export async function createAndRenderStylePreview(params: {
       },
     );
 
-    return { id: previewId, ...rendered };
+    return {
+      id: previewId,
+      aspect_ratio: aspectRatio,
+      target_duration_sec: targetDurationSec,
+      qa_passed: rendered.qaPassed,
+      test_type: testType,
+      measured_duration_sec: rendered.measuredDurationSec,
+      qa_checks_json: rendered.qaChecks,
+      ...rendered,
+    };
   } catch (err: any) {
     const safeMsg = scrubSecrets(err?.message || 'Preview render failed').slice(0, 350);
     await withTransaction(
@@ -854,6 +1044,10 @@ function parseRevisionRow(rev: any) {
     conflicts_json: safeJson(rev.conflicts_json, []),
     limitations_json: safeJson(rev.limitations_json, []),
     diff_from_prev_json: safeJson(rev.diff_from_prev_json, []),
+    spec_14_domains_json: safeJson(rev.spec_14_domains_json, {}),
+    domain_states_json: safeJson(rev.domain_states_json, {}),
+    coverage_snapshot_json: safeJson(rev.coverage_snapshot_json, {}),
+    capability_snapshot_json: safeJson(rev.capability_snapshot_json, {}),
   };
 }
 
@@ -861,6 +1055,7 @@ function parsePreviewRow(prev: any) {
   return {
     ...prev,
     qa_report_json: safeJson(prev.qa_report_json, {}),
+    qa_checks_json: safeJson(prev.qa_checks_json, []),
   };
 }
 
@@ -959,6 +1154,7 @@ export async function createAstProposalTx(
       diffs: applied.diffs,
       beforeSummary: { contentHash: currentRev.content_hash },
       afterSummary: { contentHash: computeEditAstHash(applied.nextAst) },
+      unsupportedRequests: [],
       proposalSource: 'deterministic_planner',
       modelId: 'explicit-schema-patch-v1',
     };
@@ -970,7 +1166,7 @@ export async function createAstProposalTx(
   await tx.run(
     `INSERT INTO re_style_change_proposals
      (id, user_id, project_id, style_profile_id, base_revision_id, expected_base_hash, prompt_text, proposal_source, model_id, patch_ops_json, before_summary_json, after_summary_json, validation_errors_json, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'pending', ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
     [
       propId,
       params.userId,
@@ -984,6 +1180,7 @@ export async function createAstProposalTx(
       JSON.stringify(plan.ops),
       JSON.stringify({ ...plan.beforeSummary, diffs: plan.diffs }),
       JSON.stringify({ ...plan.afterSummary, diffs: plan.diffs }),
+      JSON.stringify(plan.unsupportedRequests ?? []),
       now(),
     ],
   );
@@ -995,8 +1192,10 @@ export async function createAstProposalTx(
       patch_ops_json: safeJson(proposal.patch_ops_json, []),
       before_summary_json: safeJson(proposal.before_summary_json, {}),
       after_summary_json: safeJson(proposal.after_summary_json, {}),
+      validation_errors_json: safeJson(proposal.validation_errors_json, []),
     },
     diffs: plan.diffs,
+    unsupportedRequests: plan.unsupportedRequests ?? [],
     nextAstPreview: plan.nextAst,
   };
 }
@@ -1052,10 +1251,20 @@ export async function decideAstProposalTx(
   const nextNum = Number(currentRev.revision_number) + 1;
   const newRevId = uid('rrev');
 
+  const nextAstDomainStates = safeJson<DomainStatesMap>(currentRev.domain_states_json, buildDefaultDomainStates());
+  const intelAfterDiff = computeRevisionIntelligence({
+    revisionId: newRevId,
+    editAst: nextAst,
+    domainStates: nextAstDomainStates,
+    conflicts: safeJson(currentRev.conflicts_json, []),
+    revisionCount: nextNum,
+    previewStale: Boolean(style.latest_preview_id),
+  });
+
   await tx.run(
     `INSERT INTO re_style_profile_revisions
-     (id, style_profile_id, user_id, parent_revision_id, revision_number, edit_ast_json, evidence_ledger_json, recurrence_report_json, conflicts_json, limitations_json, diff_from_prev_json, expected_base_hash, content_hash, created_by_kind, prompt_text, change_summary, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai_diff', ?, ?, ?)`,
+     (id, style_profile_id, user_id, parent_revision_id, revision_number, edit_ast_json, evidence_ledger_json, recurrence_report_json, conflicts_json, limitations_json, spec_14_domains_json, domain_states_json, coverage_snapshot_json, capability_snapshot_json, diff_from_prev_json, expected_base_hash, content_hash, created_by_kind, prompt_text, change_summary, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai_diff', ?, ?, ?)`,
     [
       newRevId,
       style.id,
@@ -1067,6 +1276,10 @@ export async function decideAstProposalTx(
       typeof currentRev.recurrence_report_json === 'string' ? currentRev.recurrence_report_json : JSON.stringify(currentRev.recurrence_report_json),
       typeof currentRev.conflicts_json === 'string' ? currentRev.conflicts_json : JSON.stringify(currentRev.conflicts_json),
       typeof currentRev.limitations_json === 'string' ? currentRev.limitations_json : JSON.stringify(currentRev.limitations_json),
+      JSON.stringify(intelAfterDiff.spec14Domains),
+      JSON.stringify(intelAfterDiff.domainStates),
+      JSON.stringify(intelAfterDiff.coverage),
+      JSON.stringify(intelAfterDiff.rendererReport),
       JSON.stringify(diffs),
       currentRev.content_hash,
       newHash,
@@ -1076,9 +1289,42 @@ export async function decideAstProposalTx(
     ],
   );
 
+  await persistRevisionEvidenceRowsTx(tx, {
+    userId: params.userId,
+    styleProfileId: style.id,
+    revisionId: newRevId,
+    propertyRecords: intelAfterDiff.propertyRecords,
+    rendererVersion: intelAfterDiff.rendererReport.rendererVersion,
+  });
+
   await tx.run(
-    `UPDATE re_style_profiles SET current_revision_id = ?, approved_revision_id = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
-    [newRevId, newRevId, ts, style.id, params.userId],
+    `UPDATE re_style_approvals SET status = 'superseded' WHERE style_profile_id = ? AND user_id = ? AND status = 'approved'`,
+    [style.id, params.userId],
+  );
+  await tx.run(
+    `UPDATE re_style_submissions SET status = 'changes_requested', review_notes = 'Superseded by newer style revision; regenerate 10-30s preview before resubmitting.', updated_at = ?
+     WHERE style_profile_id = ? AND user_id = ? AND status = 'pending_review'`,
+    [ts, style.id, params.userId],
+  );
+
+  await tx.run(
+    `INSERT INTO re_style_training_sessions (id, user_id, project_id, style_profile_id, active_revision_id, feedback_log_json, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+    [
+      uid('rts'),
+      params.userId,
+      style.project_id,
+      style.id,
+      newRevId,
+      JSON.stringify([{ action: 'approved_diff', prompt: proposal.prompt_text, revisionNumber: nextNum, createdAt: ts }]),
+      ts,
+      ts,
+    ],
+  );
+
+  await tx.run(
+    `UPDATE re_style_profiles SET current_revision_id = ?, approved_revision_id = ?, visibility = CASE WHEN visibility = 'submitted_review' THEN 'private' ELSE visibility END, milestone_pct = ?, milestones_json = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+    [newRevId, newRevId, intelAfterDiff.milestones.overallPct, JSON.stringify(intelAfterDiff.milestones), ts, style.id, params.userId],
   );
 
   await tx.run(
@@ -1114,11 +1360,23 @@ export async function rollbackStyleRevisionTx(
   const newRevId = uid('rrev');
   const nextNum = Number(currentRev.revision_number) + 1;
   const ts = now();
+  const domainStatesRollback = safeJson<DomainStatesMap>(
+    targetRev.domain_states_json,
+    safeJson<DomainStatesMap>(currentRev.domain_states_json, buildDefaultDomainStates()),
+  );
+  const intelRollback = computeRevisionIntelligence({
+    revisionId: newRevId,
+    editAst: restoredAst,
+    domainStates: domainStatesRollback,
+    conflicts: safeJson(targetRev.conflicts_json, []),
+    revisionCount: nextNum,
+    previewStale: Boolean(style.latest_preview_id),
+  });
 
   await tx.run(
     `INSERT INTO re_style_profile_revisions
-     (id, style_profile_id, user_id, parent_revision_id, revision_number, edit_ast_json, evidence_ledger_json, recurrence_report_json, conflicts_json, limitations_json, diff_from_prev_json, expected_base_hash, content_hash, created_by_kind, prompt_text, change_summary, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'restore', '', ?, ?)`,
+     (id, style_profile_id, user_id, parent_revision_id, revision_number, edit_ast_json, evidence_ledger_json, recurrence_report_json, conflicts_json, limitations_json, spec_14_domains_json, domain_states_json, coverage_snapshot_json, capability_snapshot_json, diff_from_prev_json, expected_base_hash, content_hash, created_by_kind, prompt_text, change_summary, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'restore', '', ?, ?)`,
     [
       newRevId,
       style.id,
@@ -1130,6 +1388,10 @@ export async function rollbackStyleRevisionTx(
       typeof targetRev.recurrence_report_json === 'string' ? targetRev.recurrence_report_json : JSON.stringify(targetRev.recurrence_report_json),
       typeof targetRev.conflicts_json === 'string' ? targetRev.conflicts_json : JSON.stringify(targetRev.conflicts_json),
       typeof targetRev.limitations_json === 'string' ? targetRev.limitations_json : JSON.stringify(targetRev.limitations_json),
+      JSON.stringify(intelRollback.spec14Domains),
+      JSON.stringify(intelRollback.domainStates),
+      JSON.stringify(intelRollback.coverage),
+      JSON.stringify(intelRollback.rendererReport),
       JSON.stringify(diffs),
       currentRev.content_hash,
       targetRev.content_hash,
@@ -1138,9 +1400,27 @@ export async function rollbackStyleRevisionTx(
     ],
   );
 
+  await persistRevisionEvidenceRowsTx(tx, {
+    userId: params.userId,
+    styleProfileId: style.id,
+    revisionId: newRevId,
+    propertyRecords: intelRollback.propertyRecords,
+    rendererVersion: intelRollback.rendererReport.rendererVersion,
+  });
+
   await tx.run(
-    `UPDATE re_style_profiles SET current_revision_id = ?, approved_revision_id = ?, updated_at = ? WHERE id = ?`,
-    [newRevId, newRevId, ts, style.id],
+    `UPDATE re_style_approvals SET status = 'superseded' WHERE style_profile_id = ? AND user_id = ? AND status = 'approved'`,
+    [style.id, params.userId],
+  );
+  await tx.run(
+    `UPDATE re_style_submissions SET status = 'changes_requested', review_notes = 'Style rolled back; regenerate 10-30s preview before resubmitting.', updated_at = ?
+     WHERE style_profile_id = ? AND user_id = ? AND status = 'pending_review'`,
+    [ts, style.id, params.userId],
+  );
+
+  await tx.run(
+    `UPDATE re_style_profiles SET current_revision_id = ?, approved_revision_id = ?, visibility = CASE WHEN visibility = 'submitted_review' THEN 'private' ELSE visibility END, milestone_pct = ?, milestones_json = ?, updated_at = ? WHERE id = ?`,
+    [newRevId, newRevId, intelRollback.milestones.overallPct, JSON.stringify(intelRollback.milestones), ts, style.id],
   );
 
   return parseRevisionRow(await tx.get(`SELECT * FROM re_style_profile_revisions WHERE id = ?`, [newRevId]));
@@ -1217,7 +1497,9 @@ export async function applyStyleToProjectTx(
           palette: ast.color.palette,
           targetBrightness: ast.color.targetBrightness,
           targetContrast: ast.color.targetContrast,
+          contrastBoost: ast.color.contrastBoost,
           saturationBoost: ast.color.saturationScale,
+          vignetteStrength: ast.color.vignetteStrength,
         }),
         JSON.stringify({
           placement: `${ast.captions.position}_safe`,
@@ -1241,6 +1523,13 @@ export async function applyStyleToProjectTx(
       ],
     );
     await tx.run(`UPDATE re_style_profiles SET linked_em_recipe_id = ?, updated_at = ? WHERE id = ?`, [recipeId, ts, style.id]);
+    await pinStyleRevisionOnProjectTx(tx, {
+      userId: params.userId,
+      projectId: proj.id,
+      styleProfileId: style.id,
+      revisionId: rev.id,
+      targetMode: 'edit',
+    });
     return { appliedMode: 'edit', targetId: recipeId, targetRevisionId: emRevId, compatibility };
   }
 
@@ -1273,6 +1562,13 @@ export async function applyStyleToProjectTx(
     ],
   );
   await tx.run(`UPDATE re_style_profiles SET linked_ref_profile_id = ?, updated_at = ? WHERE id = ?`, [refProfileId, ts, style.id]);
+  await pinStyleRevisionOnProjectTx(tx, {
+    userId: params.userId,
+    projectId: proj.id,
+    styleProfileId: style.id,
+    revisionId: rev.id,
+    targetMode: 'create',
+  });
   return { appliedMode: 'create', targetId: refProfileId, targetRevisionId: rev.id, compatibility };
 }
 
@@ -1440,13 +1736,15 @@ export async function submitStyleForPublicReviewTx(
 
   const passingPreview = await tx.get<any>(
     `SELECT * FROM re_style_previews
-     WHERE style_profile_id = ? AND style_revision_id = ? AND user_id = ? AND qa_passed = TRUE AND aspect_ratio = '9:16' AND target_duration_sec = 10
+     WHERE style_profile_id = ? AND style_revision_id = ? AND user_id = ? AND qa_passed = TRUE
+       AND aspect_ratio IN ('9:16', '16:9', '1:1', '4:5')
+       AND target_duration_sec >= 10 AND target_duration_sec <= 30
      ORDER BY created_at DESC LIMIT 1`,
     [style.id, rev.id, params.userId],
   );
   if (!passingPreview) {
     throw Object.assign(
-      new Error('Generate a passing 10s 9:16 FRAMORA original-demo preview on the current revision before submitting for public catalog review.'),
+      new Error('Generate a passing 10-30s FRAMORA original-demo preview on the current revision before submitting for public catalog review.'),
       { status: 409, code: 'RE_PREVIEW_REQUIRED_FOR_SUBMISSION' },
     );
   }
@@ -1487,7 +1785,7 @@ export async function reviewStyleSubmissionAdminTx(
     reviewerId: string;
     reviewerEmail: string;
     submissionId: string;
-    decision: 'approve_publish' | 'request_changes' | 'reject';
+    decision: 'approve_publish' | 'request_changes' | 'reject' | 'disable_published';
     reviewNotes?: string;
   },
 ) {
@@ -1495,6 +1793,25 @@ export async function reviewStyleSubmissionAdminTx(
   if (!sub) throw Object.assign(new Error('Submission not found'), { status: 404 });
 
   const ts = now();
+  if (params.decision === 'disable_published') {
+    const profile = await tx.get<any>(`SELECT * FROM re_style_profiles WHERE id = ?`, [sub.style_profile_id]);
+    if (profile?.published_style_id) {
+      await tx.get(
+        `SELECT transition_style_status(?, 'UNPUBLISHED', ?, ?, ?)`,
+        [profile.published_style_id, params.reviewerId, params.reviewerEmail, params.reviewNotes || `Admin unpublished RE submission ${sub.id}`],
+      );
+    }
+    await tx.run(
+      `UPDATE re_style_submissions SET status = 'rejected', reviewer_id = ?, review_notes = ?, reviewed_at = NOW(), updated_at = ? WHERE id = ?`,
+      [params.reviewerId, params.reviewNotes ?? 'Removed from public catalog by admin curator', ts, sub.id],
+    );
+    await tx.run(
+      `UPDATE re_style_profiles SET visibility = 'private', status = 'preview_ready', updated_at = ? WHERE id = ?`,
+      [ts, sub.style_profile_id],
+    );
+    return tx.get<any>(`SELECT * FROM re_style_submissions WHERE id = ?`, [sub.id]);
+  }
+
   if (params.decision !== 'approve_publish') {
     const nextSubStatus = params.decision === 'request_changes' ? 'changes_requested' : 'rejected';
     await tx.run(
@@ -1522,6 +1839,10 @@ export async function reviewStyleSubmissionAdminTx(
   const slug = `re-${sub.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}-${animStyleId.slice(-5)}`;
   const ast = validateEditAst(safeJson(rev.edit_ast_json, {}));
 
+  const sampleW = Number(preview.width || (preview.aspect_ratio === '16:9' ? 1280 : preview.aspect_ratio === '1:1' ? 1080 : preview.aspect_ratio === '4:5' ? 720 : 720));
+  const sampleH = Number(preview.height || (preview.aspect_ratio === '16:9' ? 720 : preview.aspect_ratio === '1:1' ? 1080 : preview.aspect_ratio === '4:5' ? 900 : 1280));
+  const sampleRatio = preview.aspect_ratio || '9:16';
+
   await tx.run(
     `INSERT INTO animation_styles
      (id, name, slug, category, description, capabilities, ratios, resolutions, thumbnail, example_video_key, example_status, status, version, evidence, tags, published, confidence, verified_at, verified_package_hash, verified_adapter_hash, style_origin, source_re_submission_id, created_at, updated_at)
@@ -1531,13 +1852,13 @@ export async function reviewStyleSubmissionAdminTx(
       sub.title,
       slug,
       sub.category || 'Reverse Engineered',
-      sub.description || 'Curated reverse-engineered style verified with 10s 9:16 original FRAMORA demo.',
+      sub.description || `Curated reverse-engineered style verified with ${preview.target_duration_sec || 10}s ${sampleRatio} original FRAMORA demo.`,
       JSON.stringify([
         { name: `${ast.pacing.tempo} (${ast.pacing.cutsPerMin} cuts/min)` },
-        { name: `10s 9:16 Demo Verified` },
+        { name: `${preview.target_duration_sec || 10}s ${sampleRatio} Demo Verified` },
       ]),
       JSON.stringify(['9:16', '16:9', '1:1', '4:5']),
-      JSON.stringify(['720x1280', '1080x1920']),
+      JSON.stringify([`${sampleW}x${sampleH}`, '720x1280', '1280x720', '1080x1080']),
       preview.poster_storage_key || null,
       preview.video_storage_key,
       JSON.stringify([{ revisionId: rev.id, contentHash: rev.content_hash, previewId: preview.id }]),
@@ -1550,12 +1871,12 @@ export async function reviewStyleSubmissionAdminTx(
     ],
   );
 
-  // Copy/link verified 10s demo MP4 into style_samples so publicStylesRouter serves signed stream cleanly
+  // Copy/link verified sample demo MP4 into style_samples so publicStylesRouter serves signed stream cleanly
   const sampleId = uid('smp');
   await tx.run(
     `INSERT INTO style_samples
      (id, style_id, user_id, storage_key, preview_key, poster_key, duration, width, height, fps, codec, is_primary, rights_confirmed, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 720, 1280, 30, 'h264', TRUE, TRUE, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 30, 'h264', TRUE, TRUE, ?, ?)`,
     [
       sampleId,
       animStyleId,
@@ -1563,7 +1884,9 @@ export async function reviewStyleSubmissionAdminTx(
       preview.video_storage_key,
       preview.video_storage_key,
       preview.poster_storage_key || null,
-      preview.measured_duration_sec || 10,
+      preview.measured_duration_sec || preview.target_duration_sec || 10,
+      sampleW,
+      sampleH,
       ts,
       ts,
     ],
@@ -1579,7 +1902,7 @@ export async function reviewStyleSubmissionAdminTx(
       JSON.stringify({
         verified: true,
         verificationBoundary: 'os_network_sandbox',
-        qa: { pass: true, durationSec: preview.measured_duration_sec, width: 720, height: 1280 },
+        qa: { pass: true, durationSec: preview.measured_duration_sec, width: sampleW, height: sampleH, aspectRatio: sampleRatio },
         demoPackId: preview.demo_pack_id,
         revisionHash: rev.content_hash,
       }),

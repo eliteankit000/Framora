@@ -1,6 +1,6 @@
 import { Worker } from 'node:worker_threads';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export interface PostgresClientOptions {
   workerPath?: string;
@@ -78,19 +78,36 @@ export class PostgresClientBridge {
     this.int32 = new Int32Array(this.sab, 0, 4);
     this.dataView = new Uint8Array(this.sab, 16);
     this.queryTimeoutMs = options.queryTimeoutMs ?? 30_000;
-    const startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
+    const startupTimeoutMs = options.startupTimeoutMs ?? 120_000;
 
     const defaultWorkerPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'pg-worker.mjs');
     const workerPath = options.workerPath ?? defaultWorkerPath;
     const migrationsDir = options.migrationsDir ?? path.resolve(process.cwd(), 'server', 'migrations');
 
-    this.worker = new Worker(workerPath, {
+    const workerUrl = pathToFileURL(path.resolve(workerPath)).href;
+    const workerEnv = { ...process.env };
+    delete workerEnv.NODE_OPTIONS;
+
+    // Launch .mjs worker via dynamic import in isolated eval so Node v24 + tsx loaders don't crash runMain
+    this.worker = new Worker(`import(${JSON.stringify(workerUrl)});`, {
+      eval: true,
       execArgv: [],
+      env: workerEnv,
       workerData: {
         sab: this.sab,
         migrationsDir,
         dataDir: options.dataDir,
       },
+    });
+
+    this.worker.on('error', (err) => {
+      if (Atomics.load(this.int32, 0) === 0) {
+        const out = Buffer.from(JSON.stringify({ error: (err as Error)?.message ?? String(err) }));
+        this.dataView.set(out);
+        this.int32[1] = out.length;
+        Atomics.store(this.int32, 0, -1);
+        Atomics.notify(this.int32, 0, 1);
+      }
     });
 
     // Synchronously wait for pg-worker to initialize & apply migrations (bounded)
@@ -107,6 +124,9 @@ export class PostgresClientBridge {
       void this.worker.terminate();
       throw new Error(`[pg-client] Worker startup failed: ${err.error || JSON.stringify(err)}`);
     }
+
+    // Do not keep standalone scripts/tests alive indefinitely once idle
+    this.worker.unref();
   }
 
   private dispatchSync(payloadObj: { sql?: string; params?: unknown[]; isExec?: boolean; txOp?: 'begin' | 'commit' | 'rollback' }): any {

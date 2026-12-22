@@ -3,7 +3,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { db, now } from '../../db.ts';
+import { db, now, STORAGE_DIR } from '../../db.ts';
+import { resolveContainedStoragePath } from '../media-probe-worker.ts';
 import { signSandboxAttestation } from './attestation.ts';
 
 const execFileAsync = promisify(execFile);
@@ -139,6 +140,9 @@ export function buildHardenedDockerArgs(
     args.push('--runtime', 'runsc');
   }
 
+  // Clear image ENTRYPOINT cleanly so Tier A/B command args execute without duplication
+  args.push('--entrypoint', '');
+
   args.push(config.image);
 
   // Command arguments inside container
@@ -249,7 +253,9 @@ export async function runInSandbox(
   const containerName = `framora-sandbox-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const startTime = Date.now();
 
-  const hostBase = path.resolve(process.cwd(), 'storage', 'sandbox', spec.runId);
+  const safeRunId = String(spec.runId).replace(/[^a-zA-Z0-9_.-]/g, '_');
+  const hostBase = resolveContainedStoragePath(`sandbox/${safeRunId}`, STORAGE_DIR)
+    ?? path.join(STORAGE_DIR, 'sandbox', safeRunId);
   const hostScratch = path.join(hostBase, 'scratch');
   const hostOutput = path.join(hostBase, 'output');
   const hostMount = path.join(hostBase, 'mount');

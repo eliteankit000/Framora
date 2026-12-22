@@ -98,8 +98,93 @@ def render_shot(spec, out_path):
     img.save(out_path, "PNG")
 
 
+def render_tier_a_bundle(adapter_path, input_path, output_mp4):
+    import argparse
+    import subprocess
+    _ = argparse  # imported for clarity
+    with open(adapter_path, encoding="utf-8") as af:
+        adapter = json.load(af)
+    with open(input_path, encoding="utf-8") as inf:
+        spec = json.load(inf)
+
+    dims = spec.get("resolution") or "720x1280"
+    try:
+        w_str, h_str = str(dims).lower().split("x", 1)
+        W, H = max(64, int(w_str)), max(64, int(h_str))
+    except Exception:
+        W, H = 720, 1280
+
+    style_name = adapter.get("styleName") or spec.get("styleId") or "FRAMORA"
+    palette = adapter.get("palette") or ["#111113", "#FAF9F6", "#D97757"]
+    if not isinstance(palette, list) or len(palette) == 0:
+        palette = ["#111113"]
+
+    shots = spec.get("shots") or [
+        {
+            "index": 0,
+            "file": "shot_000.png",
+            "width": W,
+            "height": H,
+            "palette": palette,
+            "accent": "#D97757",
+            "ink": "#FAF9F6",
+            "muted": "#A1A1AA",
+            "styleName": style_name,
+            "text": spec.get("prompt") or "Framora Verified Style Test",
+            "beat": "Style Verification",
+            "aspect": spec.get("aspectRatio") or "9:16",
+            "duration": float(spec.get("durationSec") or 3.0),
+            "totalShots": 1,
+        }
+    ]
+
+    work_dir = os.path.dirname(os.path.abspath(output_mp4)) or "/scratch"
+    frames_dir = os.path.join(work_dir, "frames")
+    os.makedirs(frames_dir, exist_ok=True)
+    concat_file = os.path.join(work_dir, "concat.txt")
+    with open(concat_file, "w", encoding="utf-8") as cf:
+        for idx, sh in enumerate(shots):
+            png_path = os.path.join(frames_dir, sh.get("file") or f"shot_{idx:03d}.png")
+            sh.setdefault("width", W)
+            sh.setdefault("height", H)
+            sh.setdefault("palette", palette)
+            sh.setdefault("index", idx)
+            render_shot(sh, png_path)
+            dur = max(0.5, float(sh.get("duration") or 2.0))
+            escaped = png_path.replace("'", "'\\''")
+            cf.write(f"file '{escaped}'\nduration {dur:.3f}\n")
+        if shots:
+            last_png = os.path.join(frames_dir, shots[-1].get("file") or f"shot_{len(shots)-1:03d}.png")
+            escaped = last_png.replace("'", "'\\''")
+            cf.write(f"file '{escaped}'\n")
+
+    total_dur = sum(max(0.5, float(sh.get("duration") or 2.0)) for sh in shots)
+    ffmpeg_cmd = [
+        "ffmpeg", "-y", "-nostdin",
+        "-f", "concat", "-safe", "0", "-i", concat_file,
+        "-f", "lavfi", "-t", f"{total_dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+        "-vf", f"scale={W}:{H},fps=30,format=yuv420p",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        "-shortest", output_mp4,
+    ]
+    subprocess.run(ffmpeg_cmd, check=True)
+    print(json.dumps({"ok": True, "shots": len(shots), "output": output_mp4}))
+
+
 def main():
-    spec_path, out_dir = sys.argv[1], sys.argv[2]
+    args = sys.argv[1:]
+    if any(a in ("--adapter", "--input", "--output") for a in args):
+        import argparse
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--adapter", required=True)
+        parser.add_argument("--input", required=True)
+        parser.add_argument("--output", required=True)
+        ns = parser.parse_args(args)
+        render_tier_a_bundle(ns.adapter, ns.input, ns.output)
+        return
+
+    spec_path, out_dir = args[0], args[1]
     with open(spec_path, encoding="utf-8") as fh:
         payload = json.load(fh)
     os.makedirs(out_dir, exist_ok=True)

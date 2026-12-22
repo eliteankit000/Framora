@@ -34,14 +34,26 @@ if (!isMainThread && parentPort) {
           url.searchParams.delete('sslmode');
           effectiveDatabaseUrl = url.toString();
         } catch {}
-        const pool = new Pool({ connectionString: effectiveDatabaseUrl, ssl: { rejectUnauthorized: false } });
+        const pool = new Pool({
+          connectionString: effectiveDatabaseUrl,
+          connectionTimeoutMillis: Number(process.env.PG_CONNECTION_TIMEOUT_MS ?? 10000),
+          idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS ?? 30000),
+          ssl: { rejectUnauthorized: false },
+        });
+        pool.on('error', (err) => {
+          console.error('[pg-worker] Unexpected idle client error:', err.message);
+        });
         await pool.query('SELECT 1');
         console.log('[pg-worker] Connected to external PostgreSQL database');
         let pinnedClient = null;
+        const onPinnedClientError = (err) => {
+          console.error('[pg-worker] Pinned client error:', err.message);
+        };
         dbBackend = {
           async beginTx() {
             if (pinnedClient) throw new Error('Nested transaction on pinned client is not supported');
             pinnedClient = await pool.connect();
+            pinnedClient.on('error', onPinnedClientError);
             await pinnedClient.query('BEGIN');
           },
           async commitTx() {
@@ -49,6 +61,7 @@ if (!isMainThread && parentPort) {
             try {
               await pinnedClient.query('COMMIT');
             } finally {
+              pinnedClient.off('error', onPinnedClientError);
               pinnedClient.release();
               pinnedClient = null;
             }
@@ -61,6 +74,7 @@ if (!isMainThread && parentPort) {
             } catch {
               errFlag = true;
             } finally {
+              pinnedClient.off('error', onPinnedClientError);
               pinnedClient.release(errFlag);
               pinnedClient = null;
             }

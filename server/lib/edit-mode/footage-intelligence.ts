@@ -89,6 +89,280 @@ export async function detectSilenceIntervals(filePath: string, noiseDb = '-36dB'
   return intervals;
 }
 
+export interface BlackInterval {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+}
+
+export function parseBlackDetectFromStderr(stderr: string): BlackInterval[] {
+  const intervals: BlackInterval[] = [];
+  for (const line of (stderr || '').split(/\r?\n/)) {
+    const m = line.match(/black_start:\s*([0-9.]+)\s+black_end:\s*([0-9.]+)\s+black_duration:\s*([0-9.]+)/);
+    if (m) {
+      const startSec = Number(Number(m[1]).toFixed(3));
+      const endSec = Number(Number(m[2]).toFixed(3));
+      const durationSec = Number(Number(m[3]).toFixed(3));
+      if (Number.isFinite(startSec) && Number.isFinite(endSec) && durationSec > 0) {
+        intervals.push({ startSec, endSec, durationSec });
+      }
+    }
+  }
+  return intervals;
+}
+
+export async function detectBlackFrames(filePath: string, minDuration = 0.25, pixTh = 0.1): Promise<BlackInterval[]> {
+  if (!HAS_FFMPEG) return [];
+  const res = await ffmpeg([
+    '-nostdin',
+    '-v', 'info',
+    '-i', filePath,
+    '-vf', `blackdetect=d=${minDuration}:pix_th=${pixTh}`,
+    '-f', 'null', '-',
+  ], { timeoutMs: 45_000 });
+  return parseBlackDetectFromStderr(res.stderr);
+}
+
+interface RealTranscriptionResult {
+  status: 'ready' | 'blocked';
+  provider: 'openai_whisper' | 'whisper_cli' | 'unavailable';
+  language: string;
+  fullText: string;
+  segments: Array<{ startSec: number; endSec: number; text: string }>;
+  words: Array<{ word: string; startSec: number; endSec: number; isFiller: boolean }>;
+  fillers: Array<{ word: string; startSec: number; endSec: number; isFiller: boolean }>;
+  blockedReason: string;
+}
+
+async function attemptRealSpeechTranscriptionOutsideTx(
+  mediaPath: string,
+  assetId: string,
+): Promise<RealTranscriptionResult> {
+  const openAiKey = (process.env.OPENAI_API_KEY || '').trim();
+  const whisperCliPath = (process.env.WHISPER_CLI_PATH || '').trim();
+  const fillerRegex = /^(um+|uh+|like|basically|actually|so)$/i;
+
+  if (!HAS_FFMPEG) {
+    return {
+      status: 'blocked',
+      provider: 'unavailable',
+      language: 'en',
+      fullText: '',
+      segments: [],
+      words: [],
+      fillers: [],
+      blockedReason: 'FFmpeg is required to extract audio before speech-to-text transcription.',
+    };
+  }
+
+  if (!openAiKey && (!whisperCliPath || !fs.existsSync(whisperCliPath))) {
+    return {
+      status: 'blocked',
+      provider: 'unavailable',
+      language: 'en',
+      fullText: '',
+      segments: [],
+      words: [],
+      fillers: [],
+      blockedReason:
+        'Automatic speech-to-text transcription requires OPENAI_API_KEY, WHISPER_CLI_PATH, or user-supplied .srt/.vtt captions.',
+    };
+  }
+
+  const audioScratchDir = path.resolve(process.cwd(), 'data', 'edit-scratch', 'audio');
+  await fsp.mkdir(audioScratchDir, { recursive: true });
+  const wavPath = path.join(audioScratchDir, `${assetId}-${Date.now()}.wav`);
+
+  try {
+    const extRes = await ffmpeg(
+      ['-y', '-i', mediaPath, '-vn', '-ac', '1', '-ar', '16000', '-f', 'wav', wavPath],
+      { timeoutMs: 60_000 },
+    );
+    if (extRes.code !== 0 || !fs.existsSync(wavPath) || fs.statSync(wavPath).size < 100) {
+      return {
+        status: 'blocked',
+        provider: openAiKey ? 'openai_whisper' : 'whisper_cli',
+        language: 'en',
+        fullText: '',
+        segments: [],
+        words: [],
+        fillers: [],
+        blockedReason: 'No decodable speech audio track found in media asset.',
+      };
+    }
+
+    if (openAiKey) {
+      const wavBuf = await fsp.readFile(wavPath);
+      const form = new FormData();
+      form.append('file', new Blob([wavBuf], { type: 'audio/wav' }), `${assetId}.wav`);
+      form.append('model', process.env.OPENAI_STT_MODEL || 'whisper-1');
+      form.append('response_format', 'verbose_json');
+      form.append('timestamp_granularities[]', 'segment');
+      form.append('timestamp_granularities[]', 'word');
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 45_000);
+      try {
+        const resp = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${openAiKey}` },
+          body: form,
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          return {
+            status: 'blocked',
+            provider: 'openai_whisper',
+            language: 'en',
+            fullText: '',
+            segments: [],
+            words: [],
+            fillers: [],
+            blockedReason: `Transcription provider returned HTTP ${resp.status}.`,
+          };
+        }
+        const json = (await resp.json()) as Record<string, any>;
+        const fullText = String(json.text || '').trim().slice(0, 100000);
+        const rawSegments: any[] = Array.isArray(json.segments) ? json.segments : [];
+        const rawWords: any[] = Array.isArray(json.words) ? json.words : [];
+
+        const segments = rawSegments
+          .map((s) => ({
+            startSec: Number(Number(s.start ?? 0).toFixed(3)),
+            endSec: Number(Number(s.end ?? s.start ?? 0).toFixed(3)),
+            text: String(s.text || '').trim(),
+          }))
+          .filter((s) => s.text.length > 0);
+
+        const words = rawWords
+          .map((w) => {
+            const word = String(w.word || '').trim();
+            return {
+              word,
+              startSec: Number(Number(w.start ?? 0).toFixed(3)),
+              endSec: Number(Number(w.end ?? w.start ?? 0).toFixed(3)),
+              isFiller: fillerRegex.test(word.replace(/[^a-zA-Z]/g, '')),
+            };
+          })
+          .filter((w) => w.word.length > 0);
+
+        const fillers = words.filter((w) => w.isFiller);
+        if (!fullText) {
+          return {
+            status: 'blocked',
+            provider: 'openai_whisper',
+            language: String(json.language || 'en'),
+            fullText: '',
+            segments: [],
+            words: [],
+            fillers: [],
+            blockedReason: 'Audio stream contained no intelligible speech words.',
+          };
+        }
+
+        return {
+          status: 'ready',
+          provider: 'openai_whisper',
+          language: String(json.language || 'en').slice(0, 16),
+          fullText,
+          segments: segments.length > 0 ? segments : [{ startSec: 0, endSec: 5, text: fullText }],
+          words,
+          fillers,
+          blockedReason: '',
+        };
+      } catch (err: any) {
+        return {
+          status: 'blocked',
+          provider: 'openai_whisper',
+          language: 'en',
+          fullText: '',
+          segments: [],
+          words: [],
+          fillers: [],
+          blockedReason: `Speech transcription request failed: ${String(err?.message || 'timeout').slice(0, 180)}`,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    // WHISPER_CLI_PATH deterministic invocation (shell-free via run helper)
+    const outDir = path.join(audioScratchDir, `wout-${assetId}`);
+    await fsp.mkdir(outDir, { recursive: true });
+    try {
+      const wRes = await run(
+        whisperCliPath,
+        [wavPath, '--output_format', 'json', '--output_dir', outDir],
+        { timeoutMs: 90_000 },
+      );
+      const outJsonPath = path.join(outDir, `${path.basename(wavPath, '.wav')}.json`);
+      if (wRes.code !== 0 || !fs.existsSync(outJsonPath)) {
+        return {
+          status: 'blocked',
+          provider: 'whisper_cli',
+          language: 'en',
+          fullText: '',
+          segments: [],
+          words: [],
+          fillers: [],
+          blockedReason: 'Local whisper CLI exited without generating JSON transcript.',
+        };
+      }
+      const parsed = JSON.parse(await fsp.readFile(outJsonPath, 'utf8')) as Record<string, any>;
+      const fullText = String(parsed.text || '').trim().slice(0, 100000);
+      const rawSegs: any[] = Array.isArray(parsed.segments) ? parsed.segments : [];
+      const segments = rawSegs
+        .map((s) => ({
+          startSec: Number(Number(s.start ?? 0).toFixed(3)),
+          endSec: Number(Number(s.end ?? s.start ?? 0).toFixed(3)),
+          text: String(s.text || '').trim(),
+        }))
+        .filter((s) => s.text.length > 0);
+      const words: Array<{ word: string; startSec: number; endSec: number; isFiller: boolean }> = [];
+      for (const s of rawSegs) {
+        if (Array.isArray(s.words)) {
+          for (const w of s.words) {
+            const word = String(w.word || '').trim();
+            if (!word) continue;
+            words.push({
+              word,
+              startSec: Number(Number(w.start ?? s.start ?? 0).toFixed(3)),
+              endSec: Number(Number(w.end ?? s.end ?? 0).toFixed(3)),
+              isFiller: fillerRegex.test(word.replace(/[^a-zA-Z]/g, '')),
+            });
+          }
+        }
+      }
+      if (!fullText) {
+        return {
+          status: 'blocked',
+          provider: 'whisper_cli',
+          language: String(parsed.language || 'en'),
+          fullText: '',
+          segments: [],
+          words: [],
+          fillers: [],
+          blockedReason: 'Audio stream contained no intelligible speech words.',
+        };
+      }
+      return {
+        status: 'ready',
+        provider: 'whisper_cli',
+        language: String(parsed.language || 'en').slice(0, 16),
+        fullText,
+        segments,
+        words,
+        fillers: words.filter((w) => w.isFiller),
+        blockedReason: '',
+      };
+    } finally {
+      await fsp.rm(outDir, { recursive: true, force: true }).catch(() => {});
+    }
+  } finally {
+    await fsp.rm(wavPath, { force: true }).catch(() => {});
+  }
+}
+
 export async function detectSceneCutTimestamps(filePath: string, threshold = 0.25): Promise<number[]> {
   if (!HAS_FFMPEG) return [];
   const res = await ffmpeg([
@@ -149,6 +423,30 @@ export async function registerEditMediaTx(
     isFlattenedWarning = true;
   }
 
+  const assetMeta = (() => {
+    try {
+      return typeof asset.meta === 'string' ? JSON.parse(asset.meta || '{}') : (asset.meta || {});
+    } catch {
+      return {};
+    }
+  })() as Record<string, any>;
+  const isCaptionAsset =
+    assetMeta?.originalKind === 'captions' ||
+    String(asset.detected_mime || asset.mime || '').toLowerCase() === 'text/vtt' ||
+    String(asset.detected_mime || asset.mime || '').toLowerCase() === 'application/x-subrip' ||
+    /\.(srt|vtt)$/i.test(String(asset.original_name || ''));
+  const parsedCaptions =
+    isCaptionAsset && typeof assetMeta?.captionText === 'string' && assetMeta.captionText.trim()
+      ? parseCaptionFileText(assetMeta.captionText)
+      : null;
+
+  const effectiveNotes =
+    params.notes && params.notes.trim()
+      ? params.notes.trim()
+      : isCaptionAsset
+        ? `Captions track (${parsedCaptions ? `${parsedCaptions.segments.length} cues` : 'uploaded'})`
+        : '';
+
   const checksum = asset.checksum || '';
   const dup = checksum
     ? await tx.get<{ asset_id: string }>(
@@ -158,26 +456,28 @@ export async function registerEditMediaTx(
     : null;
 
   const existing = await tx.get<any>(
-    `SELECT id FROM em_project_media WHERE project_id = ? AND asset_id = ? AND user_id = ?`,
+    `SELECT id, inspection_status FROM em_project_media WHERE project_id = ? AND asset_id = ? AND user_id = ?`,
     [params.projectId, asset.id, params.userId],
   );
   const ts = now();
   const id = existing?.id || uid('emmd');
+  const initialStatus = parsedCaptions ? 'ready' : (existing?.inspection_status || 'pending');
 
   if (existing) {
     await tx.run(
       `UPDATE em_project_media
-       SET media_role = ?, source_origin = ?, source_project_id = ?, is_flattened_warning = ?, rights_confirmed = ?, checksum_sha256 = ?, duplicate_of_asset_id = ?, notes = ?, updated_at = ?
+       SET media_role = ?, source_origin = ?, source_project_id = ?, inspection_status = ?, is_flattened_warning = ?, rights_confirmed = ?, checksum_sha256 = ?, duplicate_of_asset_id = ?, notes = ?, updated_at = ?
        WHERE id = ?`,
       [
         effectiveRole,
         effectiveOrigin,
         params.sourceProjectId ?? null,
+        initialStatus,
         isFlattenedWarning,
         Boolean(params.rightsConfirmed),
         checksum,
         dup?.asset_id ?? null,
-        params.notes ?? '',
+        effectiveNotes,
         ts,
         id,
       ],
@@ -186,7 +486,7 @@ export async function registerEditMediaTx(
     await tx.run(
       `INSERT INTO em_project_media
        (id, user_id, project_id, asset_id, media_role, source_origin, source_project_id, inspection_status, is_flattened_warning, rights_confirmed, checksum_sha256, duplicate_of_asset_id, notes, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         params.userId,
@@ -195,15 +495,27 @@ export async function registerEditMediaTx(
         effectiveRole,
         effectiveOrigin,
         params.sourceProjectId ?? null,
+        initialStatus,
         isFlattenedWarning,
         Boolean(params.rightsConfirmed),
         checksum,
         dup?.asset_id ?? null,
-        params.notes ?? '',
+        effectiveNotes,
         ts,
         ts,
       ],
     );
+  }
+
+  if (parsedCaptions && parsedCaptions.fullText) {
+    await attachTranscriptTx(tx, {
+      userId: params.userId,
+      projectId: params.projectId,
+      assetId: asset.id,
+      language: 'en',
+      fullText: parsedCaptions.fullText,
+      segments: parsedCaptions.segments,
+    });
   }
 
   const row = await tx.get<any>(`SELECT * FROM em_project_media WHERE id = ?`, [id]);
@@ -278,14 +590,19 @@ export async function analyzeProjectMediaOutsideTx(params: {
       let sharpnessScore = 0.75;
       let subjectSummary = row.original_name || 'Media asset';
 
+      let blackFrames: BlackInterval[] = [];
+      let clippingDetected = false;
+      let cameraMotion = 'static_locked';
+
       if (isVideo) {
-        const [ffp, pm, loud, silences, freezes, cuts] = await Promise.all([
+        const [ffp, pm, loud, silences, freezes, cuts, blacks] = await Promise.all([
           runFfprobeJson(local.absPath).catch(() => ({} as any)),
           probeMedia(local.absPath).catch(() => null),
           analyzeLoudness(local.absPath).catch(() => ({ integratedLufs: null, truePeakDbtp: null, lraLu: null, threshold: null })),
           detectSilenceIntervals(local.absPath).catch(() => []),
           detectFrozenFrames(local.absPath, '-60dB', 1.5).catch(() => []),
           detectSceneCutTimestamps(local.absPath, 0.25).catch(() => []),
+          detectBlackFrames(local.absPath, 0.25, 0.1).catch(() => []),
         ]);
 
         const streams = (ffp as any)?.streams ?? [];
@@ -294,12 +611,17 @@ export async function analyzeProjectMediaOutsideTx(params: {
         const duration = Number((ffp as any)?.format?.duration ?? pm?.duration ?? 0);
         const width = Number(vStream?.width ?? pm?.width ?? 0);
         const height = Number(vStream?.height ?? pm?.height ?? 0);
+        const rotationTag = Number(vStream?.tags?.rotate ?? 0);
+
+        blackFrames = blacks;
+        clippingDetected = loud.truePeakDbtp !== null && loud.truePeakDbtp >= -0.1;
 
         probeData = {
           duration: Number(duration.toFixed(3)),
           width,
           height,
           fps: pm?.fps ?? 30,
+          rotation: Number.isFinite(rotationTag) ? rotationTag : 0,
           videoCodec: vStream?.codec_name ?? pm?.videoCodec ?? null,
           pixelFormat: vStream?.pix_fmt ?? null,
           audioCodec: aStream?.codec_name ?? pm?.audioCodec ?? null,
@@ -307,9 +629,10 @@ export async function analyzeProjectMediaOutsideTx(params: {
           sampleRate: aStream?.sample_rate ? Number(aStream.sample_rate) : null,
           channels: aStream?.channels ?? null,
           bitrate: pm?.bitrate ?? null,
+          blackFrames,
           checksum,
         };
-        loudnessData = loud as Record<string, unknown>;
+        loudnessData = { ...loud, clippingDetected } as Record<string, unknown>;
         silenceIntervals = silences;
         frozenIntervals = freezes.map((f) => ({ ...f }));
 
@@ -341,30 +664,35 @@ export async function analyzeProjectMediaOutsideTx(params: {
             if (pyRes.code === 0 && fs.existsSync(metricsOut)) {
               const m = JSON.parse(fs.readFileSync(metricsOut, 'utf8'));
               const meanLum = Number(m?.brightness?.mean ?? 0.5);
+              const meanDiff = Number(m?.frameDifference?.mean ?? 0.05);
               lightingQuality = meanLum < 0.22 ? 'underexposed' : meanLum > 0.85 ? 'overexposed' : 'balanced';
               sharpnessScore = Number(Math.min(1, Number(m?.edgeDensity?.mean ?? 0.15) * 4).toFixed(3));
               stabilityScore = Number(Math.max(0.25, 1 - Number(m?.frameDifference?.max ?? 0.15)).toFixed(3));
+              cameraMotion = meanDiff > 0.18 ? 'handheld_dynamic' : meanDiff > 0.04 ? 'smooth_motion' : 'static_locked';
               probeData.visualMetrics = m;
+              probeData.cameraMotion = cameraMotion;
             }
           }
         }
 
         if (aStream && loud.integratedLufs !== null) {
           audioQuality =
-            loud.integratedLufs < -32
-              ? 'quiet_speech'
-              : loud.truePeakDbtp !== null && loud.truePeakDbtp > -0.5
-                ? 'hot_peak_needs_normalization'
-                : 'clean_speech';
+            clippingDetected
+              ? 'clipping_hot_peak'
+              : loud.integratedLufs < -32
+                ? 'quiet_speech'
+                : loud.truePeakDbtp !== null && loud.truePeakDbtp > -0.5
+                  ? 'hot_peak_needs_normalization'
+                  : 'clean_speech';
         } else {
           audioQuality = aStream ? 'unmeasured' : 'no_audio';
         }
 
         cameraType = width > 0 && height > width
-          ? 'vertical_handheld_or_social'
+          ? `vertical_${cameraMotion}`
           : row.media_role === 'b_roll'
-            ? 'b_roll_wide_or_detail'
-            : 'talking_head_or_primary';
+            ? `broll_${cameraMotion}`
+            : `primary_${cameraMotion}`;
 
         // Build scene segments grounded in cuts (or equal windows if no hard cut)
         const boundaryPts = [0, ...cuts.filter((c) => c > 0.2 && c < duration - 0.2), duration].filter(
@@ -375,6 +703,7 @@ export async function analyzeProjectMediaOutsideTx(params: {
         }
 
         const totalFreezes = freezes.reduce((acc, f) => acc + f.durationSec, 0);
+        const totalBlackSec = blackFrames.reduce((acc, b) => acc + b.durationSec, 0);
         for (let i = 0; i < boundaryPts.length - 1; i++) {
           const sSec = Number(boundaryPts[i].toFixed(3));
           const eSec = Number(boundaryPts[i + 1].toFixed(3));
@@ -382,23 +711,45 @@ export async function analyzeProjectMediaOutsideTx(params: {
           const segSilence = silences
             .filter((sl) => sl.startSec < eSec && sl.endSec > sSec)
             .reduce((acc, sl) => acc + Math.min(eSec, sl.endSec) - Math.max(sSec, sl.startSec), 0);
+          const segBlack = blackFrames.some((bl) => bl.startSec < eSec && bl.endSec > sSec);
           const speechRatio = Math.max(0, 1 - segSilence / dSec);
           const qualityScore = Number(
-            Math.max(0.2, Math.min(1, 0.55 * speechRatio + 0.25 * sharpnessScore + 0.2 * stabilityScore - (totalFreezes > 1 ? 0.15 : 0))).toFixed(3),
+            Math.max(
+              0.15,
+              Math.min(
+                1,
+                0.5 * speechRatio +
+                  0.25 * sharpnessScore +
+                  0.2 * stabilityScore -
+                  (totalFreezes > 1 ? 0.12 : 0) -
+                  (segBlack || totalBlackSec > 0.5 ? 0.2 : 0),
+              ),
+            ).toFixed(3),
           );
+          const cameraFraming =
+            width > height
+              ? row.media_role === 'b_roll'
+                ? 'wide'
+                : 'medium'
+              : height > width
+                ? 'medium_close_up'
+                : 'close_up';
+          const confidence = Number((0.68 + Math.min(0.27, speechRatio * 0.15 + sharpnessScore * 0.12)).toFixed(2));
           segments.push({
             segmentIndex: i,
             startSec: sSec,
             endSec: eSec,
             durationSec: dSec,
-            segmentKind: row.media_role === 'b_roll' ? 'broll_candidate' : segSilence / dSec > 0.75 ? 'silence' : 'scene',
-            cameraFraming: width > height ? 'wide_landscape' : 'vertical_portrait',
-            visualSummary: `${row.media_role.replace(/_/g, ' ')} segment ${i + 1} (${dSec.toFixed(1)}s) from ${row.original_name}`,
+            segmentKind: segBlack ? 'black_frame_issue' : row.media_role === 'b_roll' ? 'broll_candidate' : segSilence / dSec > 0.75 ? 'silence' : 'scene',
+            cameraFraming,
+            cameraMotion,
+            confidence,
+            visualSummary: `${row.media_role.replace(/_/g, ' ')} shot ${i + 1} (${cameraFraming}, ${cameraMotion}, ${dSec.toFixed(1)}s) from ${row.original_name}`,
             energyScore: Number((0.4 + speechRatio * 0.5).toFixed(3)),
             qualityScore,
             takeGroup: row.media_role === 'raw_footage' ? 'take_main' : row.media_role,
             isBestTake: i === 0,
-            tags: [row.media_role, cameraType, lightingQuality, audioQuality],
+            tags: [row.media_role, cameraFraming, cameraMotion, lightingQuality, audioQuality],
             thumbnailPath: thumbnails[Math.min(i, Math.max(0, thumbnails.length - 1))] ?? '',
           });
         }
@@ -450,9 +801,13 @@ export async function analyzeProjectMediaOutsideTx(params: {
         }
         subjectSummary = `Audio track (${row.media_role}) · ${duration.toFixed(2)}s`;
       } else if (isImage) {
+        const imgProbe = await runFfprobeJson(local.absPath).catch(() => ({} as any));
+        const iStream = ((imgProbe as any)?.streams || []).find((s: any) => typeof s?.width === 'number' && s.width > 0);
+        const imgW = iStream?.width ? Number(iStream.width) : null;
+        const imgH = iStream?.height ? Number(iStream.height) : null;
         cameraType = 'still_graphic';
         lightingQuality = 'balanced';
-        probeData = { mime, checksum, width: 1080, height: 1920, duration: 3 };
+        probeData = { mime, checksum, width: imgW, height: imgH, duration: 3 };
         segments.push({
           segmentIndex: 0,
           startSec: 0,
@@ -460,6 +815,8 @@ export async function analyzeProjectMediaOutsideTx(params: {
           durationSec: 3,
           segmentKind: 'shot',
           cameraFraming: 'still',
+          cameraMotion: 'static_locked',
+          confidence: 0.9,
           visualSummary: `Graphic / overlay ${row.original_name}`,
           energyScore: 0.6,
           qualityScore: 0.9,
@@ -471,8 +828,8 @@ export async function analyzeProjectMediaOutsideTx(params: {
         subjectSummary = `Visual asset (${row.media_role}) · ${row.original_name}`;
       }
 
-      // Check transcription capability honestly without fabricating speech words
-      const txProviderConfigured = Boolean(process.env.OPENAI_API_KEY || process.env.WHISPER_CLI_PATH);
+      const realTranscription: RealTranscriptionResult | null =
+        isVideo || isAudio ? await attemptRealSpeechTranscriptionOutsideTx(local.absPath, row.asset_id) : null;
 
       await withTransaction(
         { tenantId: params.userId, userId: params.userId, roleContext: 'api', purpose: 'em_save_media_analysis' },
@@ -541,34 +898,72 @@ export async function analyzeProjectMediaOutsideTx(params: {
                 Boolean(seg.isBestTake),
                 JSON.stringify(seg.tags),
                 seg.thumbnailPath,
-                JSON.stringify({ silenceIntervalsCount: silenceIntervals.length }),
+                JSON.stringify({
+                  silenceIntervalsCount: silenceIntervals.length,
+                  blackFramesCount: blackFrames.length,
+                  confidence: typeof seg.confidence === 'number' ? seg.confidence : 0.78,
+                  cameraMotion: seg.cameraMotion || cameraMotion,
+                }),
                 ts,
               ],
             );
           }
 
-          const existingTr = await tx.get<any>(
-            `SELECT id, status FROM em_transcripts WHERE project_id = ? AND asset_id = ? AND user_id = ?`,
-            [params.projectId, row.asset_id, params.userId],
-          );
-          if (!existingTr) {
-            await tx.run(
-              `INSERT INTO em_transcripts
-               (id, user_id, project_id, media_id, asset_id, status, provider, language, full_text, pause_markers_json, blocked_reason, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'unavailable', 'en', '', ?, ?, ?, ?)`,
-              [
-                uid('emtr'),
-                params.userId,
-                params.projectId,
-                row.id,
-                row.asset_id,
-                txProviderConfigured ? 'blocked' : 'blocked',
-                JSON.stringify(silenceIntervals),
-                'Automatic speech-to-text transcription requires configured transcription credentials (OPENAI_API_KEY / WHISPER_CLI_PATH) or user-supplied captions.',
-                ts,
-                ts,
-              ],
+          if (realTranscription) {
+            const existingTr = await tx.get<any>(
+              `SELECT id, status, provider FROM em_transcripts WHERE project_id = ? AND asset_id = ? AND user_id = ?`,
+              [params.projectId, row.asset_id, params.userId],
             );
+            // Preserve user-supplied ready caption tracks when real STT didn't produce a fresh transcript
+            const keepUserCaptions =
+              existingTr && existingTr.status === 'ready' && existingTr.provider === 'uploaded_captions' && realTranscription.status !== 'ready';
+            if (!keepUserCaptions) {
+              const trId = existingTr?.id || uid('emtr');
+              if (existingTr) {
+                await tx.run(
+                  `UPDATE em_transcripts
+                   SET status = ?, provider = ?, language = ?, full_text = ?, segments_json = ?, words_json = ?, pause_markers_json = ?, filler_markers_json = ?, blocked_reason = ?, updated_at = ?
+                   WHERE id = ?`,
+                  [
+                    realTranscription.status,
+                    realTranscription.provider,
+                    realTranscription.language,
+                    realTranscription.fullText,
+                    JSON.stringify(realTranscription.segments),
+                    JSON.stringify(realTranscription.words),
+                    JSON.stringify(silenceIntervals),
+                    JSON.stringify(realTranscription.fillers),
+                    realTranscription.blockedReason,
+                    ts,
+                    trId,
+                  ],
+                );
+              } else {
+                await tx.run(
+                  `INSERT INTO em_transcripts
+                   (id, user_id, project_id, media_id, asset_id, status, provider, language, full_text, segments_json, words_json, pause_markers_json, filler_markers_json, blocked_reason, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                  [
+                    trId,
+                    params.userId,
+                    params.projectId,
+                    row.id,
+                    row.asset_id,
+                    realTranscription.status,
+                    realTranscription.provider,
+                    realTranscription.language,
+                    realTranscription.fullText,
+                    JSON.stringify(realTranscription.segments),
+                    JSON.stringify(realTranscription.words),
+                    JSON.stringify(silenceIntervals),
+                    JSON.stringify(realTranscription.fillers),
+                    realTranscription.blockedReason,
+                    ts,
+                    ts,
+                  ],
+                );
+              }
+            }
           }
 
           await executeBoundedEditAgentTx({
@@ -725,16 +1120,25 @@ export async function attachTranscriptTx(
 
 export async function searchProjectMediaTx(
   tx: TxClient,
-  params: { userId: string; projectId: string; query: string },
+  params: {
+    userId: string;
+    projectId: string;
+    query: string;
+    roleFilter?: string | null;
+    framingFilter?: string | null;
+    minQuality?: number | null;
+    bestOnly?: boolean;
+  },
 ) {
-  const tokens = params.query
+  const tokens = (params.query || '')
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter((t) => t.length >= 2);
-  if (tokens.length === 0) return [];
+  const hasFilters = Boolean(params.roleFilter || params.framingFilter || params.bestOnly || typeof params.minQuality === 'number');
+  if (tokens.length === 0 && !hasFilters) return [];
 
   const segments = await tx.all<any>(
-    `SELECT s.*, a.original_name, m.media_role, m.camera_type, m.lighting_quality, m.audio_quality
+    `SELECT s.*, a.original_name, m.media_role, m.camera_type, m.lighting_quality, m.audio_quality, m.thumbnail_paths_json
      FROM em_media_segments s
      JOIN project_assets a ON a.id = s.asset_id
      JOIN em_project_media m ON m.id = s.media_id
@@ -743,9 +1147,10 @@ export async function searchProjectMediaTx(
     [params.projectId, params.userId],
   );
   const transcripts = await tx.all<any>(
-    `SELECT t.*, a.original_name
+    `SELECT t.*, a.original_name, m.media_role, m.thumbnail_paths_json
      FROM em_transcripts t
      JOIN project_assets a ON a.id = t.asset_id
+     JOIN em_project_media m ON m.id = t.media_id
      WHERE t.project_id = ? AND t.user_id = ? AND t.status = 'ready'`,
     [params.projectId, params.userId],
   );
@@ -753,50 +1158,433 @@ export async function searchProjectMediaTx(
   const matches: Array<{
     mediaId: string;
     assetId: string;
+    segmentId: string | null;
     originalName: string;
+    mediaRole: string;
     startSec: number;
     endSec: number;
     matchReason: string;
     score: number;
+    matchSource: 'visual_segment' | 'transcript' | 'combined';
     isBestTake: boolean;
+    cameraFraming: string | null;
+    qualityScore: number | null;
+    thumbnailUrl: string | null;
   }> = [];
 
   for (const seg of segments) {
-    const hay = `${seg.visual_summary} ${seg.camera_framing} ${seg.media_role} ${seg.tags_json}`.toLowerCase();
-    const hits = tokens.filter((t) => hay.includes(t));
-    if (hits.length > 0 || (tokens.includes('best') && seg.is_best_take)) {
+    if (params.roleFilter && seg.media_role !== params.roleFilter) continue;
+    if (params.framingFilter && seg.camera_framing !== params.framingFilter) continue;
+    if (params.bestOnly && !seg.is_best_take) continue;
+    const qScore = Number(seg.quality_score ?? 0);
+    if (typeof params.minQuality === 'number' && qScore < params.minQuality) continue;
+
+    let thumbPaths: string[] = [];
+    try {
+      thumbPaths = typeof seg.thumbnail_paths_json === 'string' ? JSON.parse(seg.thumbnail_paths_json || '[]') : (seg.thumbnail_paths_json || []);
+    } catch {}
+    const thumbIdx = thumbPaths.findIndex((p) => p === seg.thumbnail_path);
+    const thumbnailUrl =
+      thumbIdx >= 0
+        ? `/api/edit/projects/${encodeURIComponent(params.projectId)}/media/${encodeURIComponent(String(seg.media_id))}/thumbnail/${thumbIdx}`
+        : null;
+
+    if (tokens.length === 0) {
       matches.push({
         mediaId: seg.media_id,
         assetId: seg.asset_id,
+        segmentId: seg.id,
         originalName: seg.original_name,
+        mediaRole: seg.media_role,
         startSec: Number(seg.start_sec),
         endSec: Number(seg.end_sec),
-        matchReason: `Segment match (${hits.join(', ') || 'best take'}) · ${seg.visual_summary}`,
-        score: Number((hits.length / tokens.length + (seg.is_best_take ? 0.2 : 0)).toFixed(3)),
+        matchReason: `Filtered match (${seg.camera_framing}${seg.is_best_take ? ' · best take' : ''}) · ${seg.visual_summary}`,
+        score: Number((qScore + (seg.is_best_take ? 0.25 : 0)).toFixed(3)),
+        matchSource: 'visual_segment',
         isBestTake: Boolean(seg.is_best_take),
+        cameraFraming: seg.camera_framing || null,
+        qualityScore: qScore,
+        thumbnailUrl,
+      });
+      continue;
+    }
+
+    const hay = `${seg.visual_summary} ${seg.camera_framing} ${seg.media_role} ${seg.lighting_quality} ${seg.audio_quality} ${seg.tags_json}`.toLowerCase();
+    const hits = tokens.filter((t) => hay.includes(t));
+    if (hits.length > 0 || (tokens.includes('best') && seg.is_best_take) || (tokens.includes('broll') && seg.media_role === 'b_roll')) {
+      matches.push({
+        mediaId: seg.media_id,
+        assetId: seg.asset_id,
+        segmentId: seg.id,
+        originalName: seg.original_name,
+        mediaRole: seg.media_role,
+        startSec: Number(seg.start_sec),
+        endSec: Number(seg.end_sec),
+        matchReason: `Segment match (${hits.join(', ') || seg.media_role}) · ${seg.visual_summary}`,
+        score: Number((hits.length / tokens.length + (seg.is_best_take ? 0.2 : 0) + qScore * 0.15).toFixed(3)),
+        matchSource: 'visual_segment',
+        isBestTake: Boolean(seg.is_best_take),
+        cameraFraming: seg.camera_framing || null,
+        qualityScore: qScore,
+        thumbnailUrl,
       });
     }
   }
 
-  for (const tr of transcripts) {
-    const segs = typeof tr.segments_json === 'string' ? JSON.parse(tr.segments_json || '[]') : (tr.segments_json || []);
-    for (const s of segs) {
-      const txt = String(s.text || '').toLowerCase();
-      const hits = tokens.filter((t) => txt.includes(t));
-      if (hits.length > 0) {
-        matches.push({
-          mediaId: tr.media_id,
-          assetId: tr.asset_id,
-          originalName: tr.original_name,
-          startSec: Number(s.startSec ?? 0),
-          endSec: Number(s.endSec ?? 0),
-          matchReason: `Transcript speech match (${hits.join(', ')}): "${String(s.text).slice(0, 80)}"`,
-          score: Number((0.4 + hits.length / tokens.length).toFixed(3)),
-          isBestTake: false,
-        });
+  if (tokens.length > 0) {
+    for (const tr of transcripts) {
+      if (params.roleFilter && tr.media_role !== params.roleFilter) continue;
+      const segs = typeof tr.segments_json === 'string' ? JSON.parse(tr.segments_json || '[]') : (tr.segments_json || []);
+      let thumbPaths: string[] = [];
+      try {
+        thumbPaths = typeof tr.thumbnail_paths_json === 'string' ? JSON.parse(tr.thumbnail_paths_json || '[]') : (tr.thumbnail_paths_json || []);
+      } catch {}
+      const thumbnailUrl =
+        thumbPaths.length > 0
+          ? `/api/edit/projects/${encodeURIComponent(params.projectId)}/media/${encodeURIComponent(String(tr.media_id))}/thumbnail/0`
+          : null;
+
+      for (const s of segs) {
+        const txt = String(s.text || '').toLowerCase();
+        const hits = tokens.filter((t) => txt.includes(t));
+        if (hits.length > 0) {
+          matches.push({
+            mediaId: tr.media_id,
+            assetId: tr.asset_id,
+            segmentId: null,
+            originalName: tr.original_name,
+            mediaRole: tr.media_role,
+            startSec: Number(s.startSec ?? 0),
+            endSec: Number(s.endSec ?? 0),
+            matchReason: `Transcript speech match (${hits.join(', ')}): "${String(s.text).slice(0, 80)}"`,
+            score: Number((0.4 + hits.length / tokens.length).toFixed(3)),
+            matchSource: 'transcript',
+            isBestTake: false,
+            cameraFraming: null,
+            qualityScore: null,
+            thumbnailUrl,
+          });
+        }
       }
     }
   }
 
-  return matches.sort((a, b) => b.score - a.score).slice(0, 20);
+  return matches.sort((a, b) => b.score - a.score).slice(0, 24);
+}
+
+export async function updateMediaSegmentTx(
+  tx: TxClient,
+  params: {
+    userId: string;
+    projectId: string;
+    segmentId: string;
+    segmentKind?: string;
+    cameraFraming?: string;
+    visualSummary?: string;
+    isBestTake?: boolean;
+    tags?: string[];
+  },
+) {
+  const seg = await tx.get<any>(
+    `SELECT * FROM em_media_segments WHERE id = ? AND project_id = ? AND user_id = ?`,
+    [params.segmentId, params.projectId, params.userId],
+  );
+  if (!seg) throw Object.assign(new Error('Media segment not found'), { status: 404 });
+
+  let meta: Record<string, any> = {};
+  try {
+    meta = typeof seg.metadata_json === 'string' ? JSON.parse(seg.metadata_json || '{}') : (seg.metadata_json || {});
+  } catch {}
+  meta.userCorrected = true;
+  meta.confidence = 1;
+  meta.correctedAt = now();
+
+  const nextBest = params.isBestTake !== undefined ? Boolean(params.isBestTake) : Boolean(seg.is_best_take);
+  if (params.isBestTake === true) {
+    await tx.run(
+      `UPDATE em_media_segments SET is_best_take = FALSE WHERE media_id = ? AND user_id = ? AND id <> ?`,
+      [seg.media_id, params.userId, seg.id],
+    );
+  }
+
+  await tx.run(
+    `UPDATE em_media_segments
+     SET segment_kind = ?,
+         camera_framing = ?,
+         visual_summary = ?,
+         is_best_take = ?,
+         tags_json = ?,
+         metadata_json = ?
+     WHERE id = ? AND user_id = ?`,
+    [
+      params.segmentKind ?? seg.segment_kind,
+      params.cameraFraming ?? seg.camera_framing,
+      params.visualSummary ?? seg.visual_summary,
+      nextBest,
+      params.tags ? JSON.stringify(params.tags) : seg.tags_json,
+      JSON.stringify(meta),
+      seg.id,
+      params.userId,
+    ],
+  );
+
+  return tx.get<any>(`SELECT * FROM em_media_segments WHERE id = ?`, [seg.id]);
+}
+
+export async function resolveAuthorizedThumbnailPathTx(
+  tx: TxClient,
+  params: {
+    userId: string;
+    projectId: string;
+    mediaIdOrAssetId: string;
+    thumbIndex: number;
+    rootDir?: string;
+  },
+): Promise<{ absPath: string; mediaId: string; assetId: string }> {
+  const media = await tx.get<any>(
+    `SELECT id, asset_id, project_id, thumbnail_paths_json
+     FROM em_project_media
+     WHERE project_id = ? AND user_id = ? AND (id = ? OR asset_id = ?)
+     LIMIT 1`,
+    [params.projectId, params.userId, params.mediaIdOrAssetId, params.mediaIdOrAssetId],
+  );
+  if (!media) throw Object.assign(new Error('Project media not found'), { status: 404 });
+
+  let thumbPaths: string[] = [];
+  try {
+    thumbPaths = typeof media.thumbnail_paths_json === 'string'
+      ? JSON.parse(media.thumbnail_paths_json || '[]')
+      : (media.thumbnail_paths_json || []);
+  } catch {}
+
+  const idx = Math.trunc(params.thumbIndex);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= thumbPaths.length) {
+    throw Object.assign(new Error('Thumbnail not found'), { status: 404 });
+  }
+
+  const rawRel = String(thumbPaths[idx] || '');
+  if (!rawRel || rawRel.includes('\0') || path.isAbsolute(rawRel) || /^[A-Za-z]:/.test(rawRel)) {
+    throw Object.assign(new Error('Invalid thumbnail path'), { status: 403 });
+  }
+
+  const baseRoot = path.resolve(params.rootDir || process.cwd());
+  const expectedDir = path.resolve(baseRoot, 'data', 'edit-scratch', 'frames', media.project_id, media.asset_id);
+  const candidate = path.resolve(baseRoot, rawRel);
+  const rel = path.relative(expectedDir, candidate);
+
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw Object.assign(new Error('Thumbnail path escapes containment'), { status: 403 });
+  }
+  if (!fs.existsSync(candidate) || fs.lstatSync(candidate).isSymbolicLink()) {
+    throw Object.assign(new Error('Thumbnail file missing or disallowed'), { status: 404 });
+  }
+
+  return { absPath: candidate, mediaId: media.id, assetId: media.asset_id };
+}
+
+function parseTimestampToSec(raw: string): number {
+  const clean = raw.trim().replace(',', '.');
+  const parts = clean.split(':').map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) return Number((parts[0] * 3600 + parts[1] * 60 + parts[2]).toFixed(3));
+  if (parts.length === 2) return Number((parts[0] * 60 + parts[1]).toFixed(3));
+  return Number((parts[0] || 0).toFixed(3));
+}
+
+export function parseCaptionFileText(rawText: string): {
+  fullText: string;
+  segments: Array<{ startSec: number; endSec: number; text: string }>;
+} {
+  const normalized = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const blocks = normalized.split(/\n{2,}/);
+  const segments: Array<{ startSec: number; endSec: number; text: string }> = [];
+
+  for (const block of blocks) {
+    const lines = block
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+    if (/^WEBVTT/i.test(lines[0]) || /^NOTE\b/i.test(lines[0])) continue;
+
+    let timeIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeIdx === -1) continue;
+    const [rawStart, rawEndPart] = lines[timeIdx].split('-->');
+    const rawEnd = (rawEndPart || '').trim().split(/\s+/)[0] || '';
+    const startSec = parseTimestampToSec(rawStart);
+    const endSec = Math.max(startSec + 0.1, parseTimestampToSec(rawEnd));
+    const cueText = lines
+      .slice(timeIdx + 1)
+      .join(' ')
+      .replace(/<[^>]+>/g, '')
+      .trim();
+    if (!cueText) continue;
+    segments.push({ startSec, endSec, text: cueText });
+  }
+
+  if (segments.length === 0) {
+    const fallbackText = normalized
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l && !/^WEBVTT/i.test(l) && !/^\d+$/.test(l))
+      .join(' ')
+      .trim();
+    return {
+      fullText: fallbackText.slice(0, 100000),
+      segments: fallbackText ? [{ startSec: 0, endSec: 5, text: fallbackText.slice(0, 2000) }] : [],
+    };
+  }
+
+  return {
+    fullText: segments.map((s) => s.text).join(' ').slice(0, 100000),
+    segments: segments.slice(0, 2000),
+  };
+}
+
+export async function getEditProjectMediaRowsTx(tx: TxClient, userId: string, projectId: string) {
+  return tx.all<any>(
+    `SELECT m.*, a.original_name, a.mime, a.detected_mime, a.size, a.duration, a.width, a.height, a.storage_key
+     FROM em_project_media m
+     JOIN project_assets a ON a.id = m.asset_id
+     WHERE m.project_id = ? AND m.user_id = ?
+     ORDER BY m.created_at DESC`,
+    [projectId, userId],
+  );
+}
+
+export async function listEditProjectsForPickerTx(tx: TxClient, userId: string) {
+  const projects = await tx.all<any>(
+    `SELECT id, COALESCE(NULLIF(TRIM(title), ''), name) AS title, aspect_ratio, target_duration_sec, updated_at
+     FROM projects
+     WHERE user_id = ? AND deleted_at IS NULL AND is_archived = FALSE
+     ORDER BY updated_at DESC
+     LIMIT 24`,
+    [userId],
+  );
+
+  const out: Array<{
+    id: string;
+    title: string;
+    aspectRatio: string;
+    targetDurationSec: number;
+    mediaCount: number;
+    analyzedMediaCount: number;
+    currentStage: string;
+    updatedAt?: string;
+  }> = [];
+
+  for (const p of projects) {
+    const stats = await tx.get<{ total: number; ready: number }>(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN inspection_status = 'ready' THEN 1 ELSE 0 END) AS ready
+       FROM em_project_media WHERE project_id = ? AND user_id = ?`,
+      [p.id, userId],
+    );
+    const hasSb = await tx.get<any>(
+      `SELECT id, status FROM em_edit_storyboards WHERE project_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 1`,
+      [p.id, userId],
+    );
+    const hasJob = await tx.get<any>(
+      `SELECT status FROM em_edit_jobs WHERE project_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 1`,
+      [p.id, userId],
+    );
+    const stage = hasJob
+      ? String(hasJob.status)
+      : hasSb
+        ? (hasSb.status === 'approved' ? 'plan_approved' : 'storyboard_draft')
+        : Number(stats?.ready ?? 0) > 0
+          ? 'footage_ready'
+          : 'media_intake';
+
+    out.push({
+      id: String(p.id),
+      title: String(p.title || 'Untitled Project'),
+      aspectRatio: String(p.aspect_ratio || '9:16'),
+      targetDurationSec: Number(p.target_duration_sec || 30),
+      mediaCount: Number(stats?.total ?? 0),
+      analyzedMediaCount: Number(stats?.ready ?? 0),
+      currentStage: stage,
+      updatedAt: p.updated_at ? String(p.updated_at) : undefined,
+    });
+  }
+
+  return out;
+}
+
+export async function updateEditMediaIntakeTx(
+  tx: TxClient,
+  params: {
+    userId: string;
+    projectId: string;
+    mediaIdOrAssetId: string;
+    mediaRole?: EditMediaRole;
+    rightsConfirmed?: boolean;
+    notes?: string;
+  },
+) {
+  const proj = await tx.get<any>(
+    `SELECT id FROM projects WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+    [params.projectId, params.userId],
+  );
+  if (!proj) throw Object.assign(new Error('Project not found'), { status: 404 });
+
+  const existing = await tx.get<any>(
+    `SELECT * FROM em_project_media WHERE project_id = ? AND user_id = ? AND (id = ? OR asset_id = ?) LIMIT 1`,
+    [params.projectId, params.userId, params.mediaIdOrAssetId, params.mediaIdOrAssetId],
+  );
+  if (!existing) throw Object.assign(new Error('Project media record not found'), { status: 404 });
+
+  const nextRole: EditMediaRole = params.mediaRole || existing.media_role;
+  let nextOrigin = existing.source_origin;
+  let nextFlattenedWarning = Boolean(existing.is_flattened_warning);
+
+  if (params.mediaRole !== undefined) {
+    if (nextRole === 'flattened_video' || (nextRole === 'existing_framora_video' && existing.source_origin !== 'native_framora_project')) {
+      nextOrigin = 'flattened_import';
+      nextFlattenedWarning = true;
+    } else if (existing.source_origin !== 'native_framora_project') {
+      nextOrigin = 'uploaded';
+      nextFlattenedWarning = false;
+    }
+  }
+
+  const nextRights = params.rightsConfirmed !== undefined ? Boolean(params.rightsConfirmed) : Boolean(existing.rights_confirmed);
+  const nextNotes = params.notes !== undefined ? params.notes : (existing.notes ?? '');
+
+  await tx.run(
+    `UPDATE em_project_media
+     SET media_role = ?, source_origin = ?, is_flattened_warning = ?, rights_confirmed = ?, notes = ?, updated_at = ?
+     WHERE id = ? AND user_id = ?`,
+    [nextRole, nextOrigin, nextFlattenedWarning, nextRights, nextNotes, now(), existing.id, params.userId],
+  );
+
+  return tx.get<any>(
+    `SELECT m.*, a.original_name, a.mime, a.detected_mime, a.size, a.duration, a.width, a.height, a.storage_key
+     FROM em_project_media m
+     JOIN project_assets a ON a.id = m.asset_id
+     WHERE m.id = ? AND m.user_id = ?`,
+    [existing.id, params.userId],
+  );
+}
+
+export async function removeEditMediaIntakeTx(
+  tx: TxClient,
+  params: { userId: string; projectId: string; mediaIdOrAssetId: string },
+) {
+  const proj = await tx.get<any>(
+    `SELECT id FROM projects WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+    [params.projectId, params.userId],
+  );
+  if (!proj) throw Object.assign(new Error('Project not found'), { status: 404 });
+
+  const existing = await tx.get<any>(
+    `SELECT id, asset_id FROM em_project_media WHERE project_id = ? AND user_id = ? AND (id = ? OR asset_id = ?) LIMIT 1`,
+    [params.projectId, params.userId, params.mediaIdOrAssetId, params.mediaIdOrAssetId],
+  );
+  if (!existing) throw Object.assign(new Error('Project media record not found'), { status: 404 });
+
+  await tx.run(`DELETE FROM em_media_segments WHERE media_id = ? AND user_id = ?`, [existing.id, params.userId]);
+  await tx.run(`DELETE FROM em_transcripts WHERE media_id = ? AND user_id = ?`, [existing.id, params.userId]);
+  await tx.run(`DELETE FROM em_project_media WHERE id = ? AND user_id = ?`, [existing.id, params.userId]);
+  return { deletedId: existing.id, assetId: existing.asset_id };
 }

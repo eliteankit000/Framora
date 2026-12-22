@@ -116,12 +116,22 @@ def compute_frame_metrics(img):
     hist /= max(1.0, float(np.sum(hist)))
 
     rgb32 = np.asarray(rgb.resize((64, 64)), dtype=np.float32) / 255.0
+    black_p05 = float(np.percentile(luma, 5))
+    white_p95 = float(np.percentile(luma, 95))
+    dhash_arr = np.asarray(img.convert("L").resize((9, 8)), dtype=np.float32)
+    dhash_bits = (dhash_arr[:, 1:] > dhash_arr[:, :-1]).ravel()
+    dhash_int = 0
+    for b_idx, bit in enumerate(dhash_bits):
+        if bit:
+            dhash_int |= (1 << b_idx)
 
     return {
         "brightness": brightness_mean,
         "contrast": contrast_rms,
         "saturation": sat_mean,
         "warmth": warmth,
+        "blackP05": black_p05,
+        "whiteP95": white_p95,
         "edgeDensity": edge_density,
         "sharpness": sharpness,
         "vignetteDelta": vignette_delta,
@@ -132,6 +142,7 @@ def compute_frame_metrics(img):
         "bandEdges": {"top": top_edge, "center": center_edge, "lower": lower_edge},
         "hist": hist,
         "rgb32": rgb32,
+        "dhash": dhash_int,
     }
 
 
@@ -202,6 +213,9 @@ def analyze_video_frames(frames_dir, out_json, contact_out, motion_out, fps_samp
     palettes = []
     hist_diffs = []
     motion_series = []
+    freeze_frame_count = 0
+    cur_freeze_run = 0
+    max_freeze_run = 0
     prev = None
 
     palette_stride = max(1, n // 6)
@@ -213,6 +227,13 @@ def analyze_video_frames(frames_dir, out_json, contact_out, motion_out, fps_samp
             pixel_diff = float(np.mean(np.abs(m["rgb32"] - prev["rgb32"])))
             hist_diffs.append({"index": i, "timeSec": timestamps[i], "histDiff": hist_l1, "pixelDiff": pixel_diff})
             motion_series.append({"timeSec": timestamps[i], "energy": round(pixel_diff, 4)})
+            if pixel_diff < 0.004:
+                freeze_frame_count += 1
+                cur_freeze_run += 1
+                if cur_freeze_run > max_freeze_run:
+                    max_freeze_run = cur_freeze_run
+            else:
+                cur_freeze_run = 0
         if i % palette_stride == 0:
             palettes.extend(quantize_palette_np(img, 5))
         prev = m
@@ -223,6 +244,8 @@ def analyze_video_frames(frames_dir, out_json, contact_out, motion_out, fps_samp
             "contrast": m["contrast"],
             "saturation": m["saturation"],
             "warmth": m["warmth"],
+            "blackP05": m["blackP05"],
+            "whiteP95": m["whiteP95"],
             "edgeDensity": m["edgeDensity"],
             "sharpness": m["sharpness"],
             "vignetteDelta": m["vignetteDelta"],
@@ -231,6 +254,7 @@ def analyze_video_frames(frames_dir, out_json, contact_out, motion_out, fps_samp
             "splitH": m["splitH"],
             "splitV": m["splitV"],
             "bandEdges": m["bandEdges"],
+            "dhash": m["dhash"],
         })
 
     # Combine ffmpeg scene cuts with numpy histogram cut spikes
@@ -316,6 +340,25 @@ def analyze_video_frames(frames_dir, out_json, contact_out, motion_out, fps_samp
     mean_sharp = float(np.mean([x["sharpness"] for x in frame_data]))
     mean_vig = float(np.mean([x["vignetteDelta"] for x in frame_data]))
     mean_motion = float(np.mean([x["energy"] for x in motion_series])) if motion_series else 0.0
+    mean_black_p05 = float(np.mean([x["blackP05"] for x in frame_data]))
+    mean_white_p95 = float(np.mean([x["whiteP95"] for x in frame_data]))
+    grade_consistency_std = float(np.std([x["brightness"] for x in frame_data]) + np.std([x["warmth"] for x in frame_data])) * 0.5
+    monochrome_detected = bool(mean_sat < 0.04)
+
+    flash_events_count = sum(1 for c in merged_cuts if c["transitionType"] == "flash_cut")
+    step_sec = (duration_sec / max(1, n - 1)) if n > 1 else (1.0 / max(1.0, fps_sample))
+    max_freeze_run_sec = round(max_freeze_run * step_sec, 3)
+
+    shot_hashes = []
+    for sh in shots[:60]:
+        in_sh = [fd["dhash"] for fd in frame_data if sh["startSec"] <= fd["timeSec"] <= sh["endSec"]]
+        if in_sh:
+            shot_hashes.append(in_sh[len(in_sh) // 2])
+    repeated_shot_pairs = 0
+    for si in range(len(shot_hashes)):
+        for sj in range(si + 2, len(shot_hashes)):
+            if (shot_hashes[si] ^ shot_hashes[sj]).bit_count() <= 10:
+                repeated_shot_pairs += 1
 
     letterbox_ratio = float(np.mean([1.0 if x["letterbox"] else 0.0 for x in frame_data]))
     pillarbox_ratio = float(np.mean([1.0 if x["pillarbox"] else 0.0 for x in frame_data]))
@@ -355,10 +398,20 @@ def analyze_video_frames(frames_dir, out_json, contact_out, motion_out, fps_samp
             "sharpnessMean": round(mean_sharp, 5),
             "vignetteStrength": round(mean_vig, 4),
             "motionEnergyMean": round(mean_motion, 4),
+            "blackPointP05": round(mean_black_p05, 4),
+            "whitePointP95": round(mean_white_p95, 4),
+            "gradeConsistencyStd": round(grade_consistency_std, 4),
+            "monochromeDetected": monochrome_detected,
             "letterboxDetected": letterbox_ratio >= 0.4,
             "pillarboxDetected": pillarbox_ratio >= 0.4,
             "splitScreenDetected": split_ratio >= 0.4,
             "palette": global_palette,
+        },
+        "timefx": {
+            "freezeFramesCount": int(freeze_frame_count),
+            "maxFreezeRunSec": max_freeze_run_sec,
+            "flashEventsCount": int(flash_events_count),
+            "repeatedShotPairsCount": int(repeated_shot_pairs),
         },
         "typographyHeuristic": {
             "status": "inferred",
@@ -404,6 +457,30 @@ def analyze_audio_wav(wav_path, out_json):
         if len(seg) > 0:
             envelope.append(round(float(np.sqrt(np.mean(seg ** 2))), 4))
 
+    # 16-bin energy curve + energy spikes + dynamic range in dB
+    curve_bins = min(16, max(4, len(samples)))
+    curve_chunk = max(1, len(samples) // curve_bins)
+    energy_curve = []
+    for b in range(curve_bins):
+        seg = samples[b * curve_chunk:(b + 1) * curve_chunk]
+        if len(seg) > 0:
+            energy_curve.append(round(float(np.sqrt(np.mean(seg ** 2))), 4))
+
+    energy_spikes_sec = []
+    if envelope:
+        env_arr = np.array(envelope, dtype=np.float32)
+        env_thr = float(np.mean(env_arr) + 1.5 * np.std(env_arr))
+        for b_idx, val in enumerate(envelope):
+            if val > env_thr and val > 0.05:
+                energy_spikes_sec.append(round((b_idx / max(1, len(envelope))) * duration_sec, 3))
+    env_nonzero = [v for v in envelope if v > 1e-4]
+    if len(env_nonzero) >= 2:
+        p95_rms = float(np.percentile(env_nonzero, 95))
+        p10_rms = max(1e-4, float(np.percentile(env_nonzero, 10)))
+        dynamic_range_db = round(max(0.0, min(60.0, 20.0 * math.log10(p95_rms / p10_rms))), 2)
+    else:
+        dynamic_range_db = 0.0
+
     # Spectral flux onset envelope using Hann-windowed STFT (hop=512 @ 16kHz -> ~31.25 Hz frames)
     win_len = 1024
     hop = 512
@@ -422,6 +499,7 @@ def analyze_audio_wav(wav_path, out_json):
     mid_ratio = 0.0
     presence_ratio = 0.0
     onset_count = 0
+    onset_timestamps_sec = []
 
     if len(mags) >= 4:
         mag_mat = np.stack(mags, axis=0)  # (T, F)
@@ -439,8 +517,9 @@ def analyze_audio_wav(wav_path, out_json):
         if HAS_SCIPY and len(flux_norm) >= 16:
             peaks, _ = find_peaks(flux_norm, height=0.8, distance=max(2, int((sr / hop) * 0.22)))
             onset_count = int(len(peaks))
-            # Autocorrelation BPM in 70..175 BPM range
             frame_rate = sr / hop
+            onset_timestamps_sec = [round(float(p / frame_rate), 3) for p in peaks[:120]]
+            # Autocorrelation BPM in 70..175 BPM range
             ac = np.correlate(flux_norm, flux_norm, mode="full")[len(flux_norm) - 1:]
             min_lag = max(2, int(frame_rate * 60.0 / 175.0))
             max_lag = min(len(ac) - 1, int(frame_rate * 60.0 / 70.0))
@@ -455,6 +534,9 @@ def analyze_audio_wav(wav_path, out_json):
         "durationSec": round(duration_sec, 3),
         "sampleRate": sr,
         "waveformEnvelope": envelope,
+        "energyCurve": energy_curve,
+        "energySpikesSec": energy_spikes_sec[:24],
+        "dynamicRangeDb": dynamic_range_db,
         "spectralBands": {
             "subBassRatio": sub_bass_ratio,
             "midSpeechRatio": mid_ratio,
@@ -466,12 +548,96 @@ def analyze_audio_wav(wav_path, out_json):
             "bpmEstimate": bpm_estimate,
             "bpmConfidence": bpm_confidence,
             "onsetCount": onset_count,
+            "onsetTimestampsSec": onset_timestamps_sec,
         },
     }
     os.makedirs(os.path.dirname(out_json), exist_ok=True)
     with open(out_json, "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=2)
     print(json.dumps({"ok": True, "durationSec": result["durationSec"], "bpm": bpm_estimate}))
+
+
+def _sanitize_transcript_text(raw):
+    clean = "".join(ch for ch in (raw or "") if ch >= " " and ch not in "<>`")
+    return " ".join(clean.split())[:180]
+
+
+def transcribe_audio_wav(wav_path, out_json, duration_sec=0.0):
+    os.makedirs(os.path.dirname(out_json), exist_ok=True)
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as exc:
+        out = {
+            "available": False,
+            "language": None,
+            "wordCount": 0,
+            "first3SecWordCount": 0,
+            "speakingWpm": 0.0,
+            "overallWpm": 0.0,
+            "pauseCount": 0,
+            "segments": [],
+            "reason": f"faster_whisper import unavailable: {str(exc)[:140]}",
+        }
+        with open(out_json, "w", encoding="utf-8") as fh:
+            json.dump(out, fh, indent=2)
+        print(json.dumps({"ok": True, "available": False}))
+        return
+
+    try:
+        # Strictly offline: local_files_only=True prevents any outbound network download
+        model = WhisperModel("tiny", device="cpu", compute_type="int8", local_files_only=True)
+        seg_iter, info = model.transcribe(wav_path, beam_size=1, vad_filter=False)
+        segments = []
+        word_count = 0
+        first_3s_words = 0
+        active_sec = 0.0
+        pause_count = 0
+        prev_end = None
+        for seg in seg_iter:
+            txt = _sanitize_transcript_text(getattr(seg, "text", ""))
+            st = round(float(getattr(seg, "start", 0.0)), 3)
+            en = round(float(getattr(seg, "end", st)), 3)
+            if not txt:
+                continue
+            words = txt.split()
+            word_count += len(words)
+            if st <= 3.0:
+                first_3s_words += len(words)
+            active_sec += max(0.05, en - st)
+            if prev_end is not None and (st - prev_end) >= 0.45:
+                pause_count += 1
+            prev_end = en
+            if len(segments) < 40:
+                segments.append({"startSec": st, "endSec": en, "text": txt, "wordCount": len(words)})
+        total_dur = max(float(duration_sec or 0.0), prev_end or 0.0, 0.5)
+        speaking_wpm = round((word_count / max(0.5, active_sec)) * 60.0, 1) if word_count > 0 else 0.0
+        overall_wpm = round((word_count / max(0.5, total_dur)) * 60.0, 1) if word_count > 0 else 0.0
+        out = {
+            "available": True,
+            "language": getattr(info, "language", None),
+            "languageProbability": round(float(getattr(info, "language_probability", 0.0)), 3) if getattr(info, "language_probability", None) is not None else None,
+            "wordCount": int(word_count),
+            "first3SecWordCount": int(first_3s_words),
+            "speakingWpm": speaking_wpm,
+            "overallWpm": overall_wpm,
+            "pauseCount": int(pause_count),
+            "segments": segments,
+        }
+    except Exception as exc:
+        out = {
+            "available": False,
+            "language": None,
+            "wordCount": 0,
+            "first3SecWordCount": 0,
+            "speakingWpm": 0.0,
+            "overallWpm": 0.0,
+            "pauseCount": 0,
+            "segments": [],
+            "reason": f"local whisper model unavailable: {str(exc)[:140]}",
+        }
+    with open(out_json, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=2)
+    print(json.dumps({"ok": True, "available": out["available"], "wordCount": out["wordCount"]}))
 
 
 if __name__ == "__main__":
@@ -491,5 +657,12 @@ if __name__ == "__main__":
     elif cmd == "audio":
         payload = json.loads(sys.argv[2])
         analyze_audio_wav(payload["wavPath"], payload["outJson"])
+    elif cmd == "transcribe":
+        payload = json.loads(sys.argv[2])
+        transcribe_audio_wav(
+            payload["wavPath"],
+            payload["outJson"],
+            duration_sec=float(payload.get("durationSec", 0.0)),
+        )
     else:
         raise SystemExit(f"unknown subcommand: {cmd}")

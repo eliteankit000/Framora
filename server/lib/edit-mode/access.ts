@@ -3,6 +3,9 @@ import { now, uid, withTransaction, type TxClient } from '../../db.ts';
 import type { SessionUser } from '../auth.ts';
 import { CLOUD_RENDER_WORKER_CONFIGURED } from '../render-capability.ts';
 import { HAS_FFMPEG } from '../media.ts';
+import { EDIT_RENDERER_CAPABILITIES } from './director-storyboard.ts';
+import { SUPPORTED_REFRAME_MODES } from './intelligence-engine.ts';
+import { canUnlockModeInWorkspace } from '../workspace-mode-access.ts';
 
 export interface EditModeAccessResult {
   authorized: boolean;
@@ -152,11 +155,12 @@ export async function resolveEditModeAccessTx(
 
 export async function getEditModeCapabilitiesTx(
   tx: TxClient,
-  user: Pick<SessionUser, 'id' | 'email' | 'role'> | null | undefined,
+  user: (Pick<SessionUser, 'id' | 'email' | 'role'> & { email_verified?: number | boolean }) | null | undefined,
 ) {
   const access = await resolveEditModeAccessTx(tx, user);
   return {
     ...access,
+    canUnlockInWorkspace: canUnlockModeInWorkspace(user, access),
     providers: {
       openaiConfigured: Boolean(process.env.AI_WORKER_OPENAI_CONFIGURED === 'true' || process.env.OPENAI_API_KEY),
       transcriptionConfigured: Boolean(process.env.OPENAI_API_KEY || process.env.WHISPER_CLI_PATH),
@@ -164,6 +168,9 @@ export async function getEditModeCapabilitiesTx(
       cloudRenderConfigured: CLOUD_RENDER_WORKER_CONFIGURED,
       ffmpegAvailable: HAS_FFMPEG,
     },
+    supportedAspectRatios: ['16:9', '9:16', '1:1'],
+    rendererAspectRatios: [...EDIT_RENDERER_CAPABILITIES.supportedAspectRatios],
+    reframeModes: SUPPORTED_REFRAME_MODES.map((m) => ({ ...m })),
   };
 }
 

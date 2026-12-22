@@ -130,16 +130,32 @@ export function computeEditAstHash(ast: FramoraEditAst): string {
   return sha256Canonical(ast);
 }
 
+export type RePreviewAspectRatio = '9:16' | '16:9' | '1:1' | '4:5';
+
+export const RE_PREVIEW_ASPECT_DIMENSIONS: Record<
+  RePreviewAspectRatio,
+  { width: number; height: number; format: string }
+> = {
+  '9:16': { width: 720, height: 1280, format: 'short' },
+  '16:9': { width: 1280, height: 720, format: 'youtube' },
+  '1:1': { width: 1080, height: 1080, format: 'square' },
+  '4:5': { width: 720, height: 900, format: 'portrait' },
+};
+
 /**
  * Compiles validated Edit AST into strictly bounded engine rules.
  * Never outputs raw shell commands, arbitrary filter strings, or filesystem paths.
  */
-export function compileEditAstForPreview(ast: FramoraEditAst): {
+export function compileEditAstForPreview(
+  ast: FramoraEditAst,
+  options?: { aspectRatio?: RePreviewAspectRatio; durationSec?: number },
+): {
   astHash: string;
-  previewDurationSec: 10;
-  aspectRatio: '9:16';
-  width: 720;
-  height: 1280;
+  previewDurationSec: number;
+  aspectRatio: RePreviewAspectRatio;
+  format: string;
+  width: number;
+  height: number;
   fps: 30;
   shotCount: number;
   shotDurationsSec: number[];
@@ -150,12 +166,16 @@ export function compileEditAstForPreview(ast: FramoraEditAst): {
   captionZone: FramoraEditAst['captions']['position'];
 } {
   const valid = validateEditAst(ast);
-  const totalSec = 10;
-  const rawBeats = Math.round(totalSec / Math.max(0.8, Math.min(3.5, valid.pacing.avgShotSec)));
-  const shotCount = Math.max(3, Math.min(7, rawBeats));
+  const rawRatio = options?.aspectRatio ?? valid.framing.preferredAspectRatio ?? '9:16';
+  const aspectRatio: RePreviewAspectRatio = rawRatio in RE_PREVIEW_ASPECT_DIMENSIONS ? rawRatio : '9:16';
+  const dims = RE_PREVIEW_ASPECT_DIMENSIONS[aspectRatio];
 
-  // Deterministic integer-frame durations summing strictly to 300 frames (10.00s @ 30fps)
-  const totalFrames = 300;
+  const totalSec = Math.max(10, Math.min(30, Math.round(Number(options?.durationSec ?? 10) || 10)));
+  const rawBeats = Math.round(totalSec / Math.max(0.8, Math.min(3.5, valid.pacing.avgShotSec)));
+  const shotCount = Math.max(3, Math.min(12, rawBeats));
+
+  // Deterministic integer-frame durations summing strictly to totalSec * 30 frames @ 30fps
+  const totalFrames = totalSec * 30;
   const baseFrames = Math.floor(totalFrames / shotCount);
   const remFrames = totalFrames - baseFrames * shotCount;
   const shotDurationsSec = Array.from({ length: shotCount }, (_, idx) => {
@@ -165,7 +185,7 @@ export function compileEditAstForPreview(ast: FramoraEditAst): {
     return Number((frames / 30).toFixed(4));
   });
 
-  // Normalize exact sum on last beat so totalFrames === 300
+  // Normalize exact sum on last beat so totalFrames === totalSec * 30
   const sumExceptLast = shotDurationsSec.slice(0, -1).reduce((a, b) => a + Math.round(b * 30), 0);
   shotDurationsSec[shotCount - 1] = Number(((totalFrames - sumExceptLast) / 30).toFixed(4));
 
@@ -193,10 +213,11 @@ export function compileEditAstForPreview(ast: FramoraEditAst): {
 
   return {
     astHash: computeEditAstHash(valid),
-    previewDurationSec: 10,
-    aspectRatio: '9:16',
-    width: 720,
-    height: 1280,
+    previewDurationSec: totalSec,
+    aspectRatio,
+    format: dims.format,
+    width: dims.width,
+    height: dims.height,
     fps: 30,
     shotCount,
     shotDurationsSec,

@@ -41,11 +41,29 @@ export const UPLOAD_LIMITS = {
     allowedExts: ['.txt', '.md'],
     allowedMimes: ['text/plain', 'text/markdown'],
   },
+  captions: {
+    maxSize: 2 * 1024 * 1024, // 2 MB
+    maxCount: 5,
+    allowedExts: ['.srt', '.vtt'],
+    allowedMimes: ['application/x-subrip', 'text/vtt', 'text/plain'],
+  },
   voiceover: {
     maxSize: 50 * 1024 * 1024, // 50 MB
     maxCount: 1,
     maxDurationSec: 300, // 5 min
-    allowedMimes: ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/m4a'],
+    allowedMimes: ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/m4a', 'audio/ogg'],
+  },
+  music: {
+    maxSize: 50 * 1024 * 1024, // 50 MB
+    maxCount: 5,
+    maxDurationSec: 600,
+    allowedMimes: ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/m4a', 'audio/ogg'],
+  },
+  sound_effect: {
+    maxSize: 25 * 1024 * 1024, // 25 MB
+    maxCount: 10,
+    maxDurationSec: 120,
+    allowedMimes: ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/m4a', 'audio/ogg'],
   },
   reference_video: {
     maxSize: 150 * 1024 * 1024, // 150 MB
@@ -59,13 +77,84 @@ export const UPLOAD_LIMITS = {
     maxDurationSec: 180, // 3 min
     allowedMimes: ['video/mp4', 'video/quicktime', 'video/webm'],
   },
+  raw_footage: {
+    maxSize: 150 * 1024 * 1024, // 150 MB
+    maxCount: 10,
+    maxDurationSec: 600,
+    allowedMimes: ['video/mp4', 'video/quicktime', 'video/webm'],
+  },
   reference_image: {
     maxSize: 25 * 1024 * 1024, // 25 MB
     maxCount: 10,
     allowedMimes: ['image/jpeg', 'image/png', 'image/webp'],
   },
+  image_graphic: {
+    maxSize: 25 * 1024 * 1024, // 25 MB
+    maxCount: 15,
+    allowedMimes: ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/svg+xml'],
+  },
+  logo_watermark: {
+    maxSize: 10 * 1024 * 1024, // 10 MB
+    maxCount: 5,
+    allowedMimes: ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml'],
+  },
+  font_file: {
+    maxSize: 15 * 1024 * 1024, // 15 MB
+    maxCount: 5,
+    allowedExts: ['.ttf', '.otf', '.woff', '.woff2'],
+    allowedMimes: ['font/ttf', 'font/otf', 'font/woff', 'font/woff2', 'application/font-woff', 'application/x-font-ttf'],
+  },
   totalUserQuota: 500 * 1024 * 1024, // 500 MB per user
 };
+
+const EDIT_VALID_UPLOAD_KINDS = new Set([
+  'script',
+  'captions',
+  'voiceover',
+  'music',
+  'sound_effect',
+  'reference_image',
+  'image_graphic',
+  'logo_watermark',
+  'reference_video',
+  'broll',
+  'raw_footage',
+  'font_file',
+  'other',
+]);
+
+function isPlainTextBufferSafe(buf: Buffer): boolean {
+  const sample = buf.subarray(0, 8192);
+  if (sample.includes(0)) return false;
+  for (let i = 0; i < sample.length; i++) {
+    const b = sample[i];
+    if (b < 32 && b !== 9 && b !== 10 && b !== 13) return false;
+  }
+  const text = buf.subarray(0, 65536).toString('utf8');
+  if (/<\s*(script|iframe|object|embed)\b|<!doctype\s+html/i.test(text)) return false;
+  return true;
+}
+
+function inspectSvgSafety(buf: Buffer): 'safe' | 'unsafe' | 'not_svg' {
+  if (buf.subarray(0, 4096).includes(0)) return 'not_svg';
+  const text = buf.toString('utf8').trimStart();
+  if (!/^(?:<\?xml[\s\S]*?\?>\s*)?<svg[\s>]/i.test(text)) return 'not_svg';
+  if (/<\s*(?:script|foreignObject|iframe|object|embed)\b|\bon[a-z]+\s*=|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html/i.test(text)) {
+    return 'unsafe';
+  }
+  return 'safe';
+}
+
+function sniffFontMime(buf: Buffer): string | null {
+  if (buf.length < 4) return null;
+  if (buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00) return 'font/ttf';
+  const ascii = buf.subarray(0, 4).toString('ascii');
+  if (ascii === 'true') return 'font/ttf';
+  if (ascii === 'OTTO') return 'font/otf';
+  if (ascii === 'wOFF') return 'font/woff';
+  if (ascii === 'wOF2') return 'font/woff2';
+  return null;
+}
 
 export function generateSignedAssetUrl(assetId: string, userId: string, expiresInSec = 900): string {
   const exp = Math.floor(Date.now() / 1000) + expiresInSec;
@@ -118,8 +207,7 @@ storageRouter.post('/storage/upload-intent', requireVerifiedEmail, requireUpload
   if (!size || typeof size !== 'number' || !Number.isFinite(size) || size <= 0) {
     return res.status(400).json({ error: 'Valid file size is required' });
   }
-  const validKinds = ['script', 'voiceover', 'broll', 'reference_image', 'reference_video', 'other'];
-  const uploadKind = validKinds.includes(kind) ? kind : 'other';
+  const uploadKind = EDIT_VALID_UPLOAD_KINDS.has(kind) ? kind : 'other';
 
   if (uploadKind === 'script') {
     const ext = path.extname(filename).toLowerCase();
@@ -129,19 +217,41 @@ storageRouter.post('/storage/upload-intent', requireVerifiedEmail, requireUpload
     if (size > UPLOAD_LIMITS.script.maxSize) {
       return res.status(400).json({ error: 'Script file exceeds maximum limit of 1MB' });
     }
-  } else if (uploadKind === 'voiceover') {
-    if (size > UPLOAD_LIMITS.voiceover.maxSize) {
-      return res.status(400).json({ error: 'Voice-over audio exceeds maximum limit of 50MB' });
+  } else if (uploadKind === 'captions') {
+    const ext = path.extname(filename).toLowerCase();
+    if (!UPLOAD_LIMITS.captions.allowedExts.includes(ext)) {
+      return res.status(400).json({ error: 'Only .srt and .vtt caption files are supported' });
     }
-  } else if (uploadKind === 'broll') {
-    if (size > UPLOAD_LIMITS.broll.maxSize) {
-      return res.status(400).json({ error: 'B-roll video exceeds maximum limit of 150MB' });
+    if (size > UPLOAD_LIMITS.captions.maxSize) {
+      return res.status(400).json({ error: 'Caption file exceeds maximum limit of 2MB' });
     }
-  } else if (uploadKind === 'reference_video') {
-    if (size > UPLOAD_LIMITS.reference_video.maxSize) {
-      return res.status(400).json({ error: 'Reference video exceeds maximum limit of 150MB' });
+  } else if (uploadKind === 'font_file') {
+    const ext = path.extname(filename).toLowerCase();
+    if (!UPLOAD_LIMITS.font_file.allowedExts.includes(ext)) {
+      return res.status(400).json({ error: 'Only .ttf, .otf, .woff, and .woff2 font files are supported' });
     }
-  } else if (uploadKind === 'reference_image') {
+    if (size > UPLOAD_LIMITS.font_file.maxSize) {
+      return res.status(400).json({ error: 'Font file exceeds maximum limit of 15MB' });
+    }
+  } else if (uploadKind === 'voiceover' || uploadKind === 'music') {
+    const limit = uploadKind === 'voiceover' ? UPLOAD_LIMITS.voiceover.maxSize : UPLOAD_LIMITS.music.maxSize;
+    if (size > limit) {
+      return res.status(400).json({ error: `Audio exceeds maximum limit of ${Math.round(limit / (1024 * 1024))}MB` });
+    }
+  } else if (uploadKind === 'sound_effect') {
+    if (size > UPLOAD_LIMITS.sound_effect.maxSize) {
+      return res.status(400).json({ error: 'Sound effect exceeds maximum limit of 25MB' });
+    }
+  } else if (uploadKind === 'broll' || uploadKind === 'raw_footage' || uploadKind === 'reference_video') {
+    const maxVid = UPLOAD_LIMITS.raw_footage.maxSize;
+    if (size > maxVid) {
+      return res.status(400).json({ error: 'Video exceeds maximum limit of 150MB' });
+    }
+  } else if (uploadKind === 'logo_watermark') {
+    if (size > UPLOAD_LIMITS.logo_watermark.maxSize) {
+      return res.status(400).json({ error: 'Logo/watermark image exceeds maximum limit of 10MB' });
+    }
+  } else if (uploadKind === 'reference_image' || uploadKind === 'image_graphic') {
     if (size > UPLOAD_LIMITS.reference_image.maxSize) {
       return res.status(400).json({ error: 'Image exceeds maximum limit of 25MB' });
     }
@@ -449,12 +559,24 @@ storageRouter.post('/storage/confirm-upload/:ticketId', requireVerifiedEmail, re
     }
   }
 
-  let detectedMime = headerBuf.length > 0 ? sniffMime(headerBuf) : null;
-  if (!detectedMime && ticket.kind === 'script') {
-    detectedMime = ticket.expectedMime;
+  let detectedMime = headerBuf.length > 0 ? (sniffMime(headerBuf) || sniffFontMime(headerBuf)) : null;
+  const origExt = path.extname(ticket.originalName || ticket.filename || '').toLowerCase();
+  const isScriptTicket =
+    ticket.kind === 'script' ||
+    (ticket.kind === 'other' && (origExt === '.txt' || origExt === '.md') && (ticket.expectedMime === 'text/plain' || ticket.expectedMime === 'text/markdown'));
+  const isCaptionTicket =
+    ticket.kind === 'captions' ||
+    (ticket.kind === 'other' && (origExt === '.srt' || origExt === '.vtt'));
+  const isFontTicket =
+    ticket.kind === 'font_file' ||
+    (ticket.kind === 'other' && ['.ttf', '.otf', '.woff', '.woff2'].includes(origExt));
+
+  if (!detectedMime && (isScriptTicket || isCaptionTicket)) {
+    detectedMime = isCaptionTicket ? (origExt === '.vtt' ? 'text/vtt' : 'application/x-subrip') : ticket.expectedMime;
   }
 
   let scriptContent: string | undefined;
+  let captionContent: string | undefined;
   const failCleanup = async () => {
     await provider.deleteObject(ticket.storageKey).catch(() => {});
     if (ticket.scratchPath && fs.existsSync(ticket.scratchPath)) {
@@ -466,36 +588,73 @@ storageRouter.post('/storage/confirm-upload/:ticketId', requireVerifiedEmail, re
     );
   };
 
-  if (ticket.kind === 'script') {
+  if (isScriptTicket) {
     try {
       const fullBuf = ticket.scratchPath && fs.existsSync(ticket.scratchPath)
         ? fs.readFileSync(ticket.scratchPath)
         : Buffer.from(await provider.getObject(ticket.storageKey));
-      const rawText = fullBuf.toString('utf8');
-      if (rawText.includes('\0')) {
+      if (!isPlainTextBufferSafe(fullBuf)) {
         await failCleanup();
-        return res.status(400).json({ error: 'Uploaded script file contains invalid binary characters' });
+        return res.status(400).json({ error: 'Uploaded script file contains invalid or disallowed characters' });
       }
-      scriptContent = rawText.slice(0, 50000);
+      scriptContent = fullBuf.toString('utf8').slice(0, 50000);
       detectedMime = 'text/plain';
     } catch {
       await failCleanup();
       return res.status(400).json({ error: 'Could not read text from uploaded script file' });
     }
-  } else if (ticket.kind === 'voiceover') {
+  } else if (isCaptionTicket) {
+    try {
+      const fullBuf = ticket.scratchPath && fs.existsSync(ticket.scratchPath)
+        ? fs.readFileSync(ticket.scratchPath)
+        : Buffer.from(await provider.getObject(ticket.storageKey));
+      if (!isPlainTextBufferSafe(fullBuf)) {
+        await failCleanup();
+        return res.status(400).json({ error: 'Uploaded caption file contains invalid or disallowed content' });
+      }
+      captionContent = fullBuf.toString('utf8').slice(0, 100000);
+      detectedMime = origExt === '.vtt' ? 'text/vtt' : 'application/x-subrip';
+    } catch {
+      await failCleanup();
+      return res.status(400).json({ error: 'Could not read caption text from uploaded file' });
+    }
+  } else if (isFontTicket) {
+    if (!detectedMime || !detectedMime.startsWith('font/')) {
+      await failCleanup();
+      return res.status(400).json({ error: 'Corrupt or unsupported font file. Provide TTF, OTF, WOFF, or WOFF2.' });
+    }
+  } else if (ticket.kind === 'voiceover' || ticket.kind === 'music' || ticket.kind === 'sound_effect') {
     if (!detectedMime || (!detectedMime.startsWith('audio/') && detectedMime !== 'video/mp4')) {
       await failCleanup();
-      return res.status(400).json({ error: 'Corrupt or unsupported audio content. Please provide an MP3 or WAV file.' });
+      return res.status(400).json({ error: 'Corrupt or unsupported audio content. Please provide an MP3, WAV, M4A, or OGG file.' });
     }
-  } else if (ticket.kind === 'reference_video' || ticket.kind === 'broll') {
+  } else if (ticket.kind === 'reference_video' || ticket.kind === 'broll' || ticket.kind === 'raw_footage') {
     if (!detectedMime || !detectedMime.startsWith('video/')) {
       await failCleanup();
-      return res.status(400).json({ error: 'Corrupt or unsupported video content. Please provide an MP4 or WebM video.' });
+      return res.status(400).json({ error: 'Corrupt or unsupported video content. Please provide an MP4, MOV, or WebM video.' });
     }
-  } else if (ticket.kind === 'reference_image') {
+  } else if (ticket.kind === 'reference_image' || ticket.kind === 'image_graphic' || ticket.kind === 'logo_watermark') {
+    if (!detectedMime) {
+      let fullBuf = Buffer.alloc(0);
+      try {
+        fullBuf = ticket.scratchPath && fs.existsSync(ticket.scratchPath)
+          ? fs.readFileSync(ticket.scratchPath)
+          : Buffer.from(await provider.getObject(ticket.storageKey));
+      } catch {
+        fullBuf = Buffer.alloc(0);
+      }
+      const svgState = inspectSvgSafety(fullBuf);
+      if (svgState === 'unsafe') {
+        await failCleanup();
+        return res.status(422).json({ error: 'Unsafe SVG script or interactive content rejected' });
+      }
+      if (svgState === 'safe') {
+        detectedMime = 'image/svg+xml';
+      }
+    }
     if (!detectedMime || !detectedMime.startsWith('image/')) {
       await failCleanup();
-      return res.status(400).json({ error: 'Corrupt or unsupported image content. Please provide a JPEG, PNG, or WebP image.' });
+      return res.status(400).json({ error: 'Corrupt or unsupported image content. Please provide JPEG, PNG, WebP, or safe SVG.' });
     }
   }
 
@@ -536,7 +695,13 @@ storageRouter.post('/storage/confirm-upload/:ticketId', requireVerifiedEmail, re
     try { fs.unlinkSync(ticket.scratchPath); } catch {}
   }
 
-  const isMediaNeedingProbe = ticket.kind === 'voiceover' || ticket.kind === 'reference_video' || ticket.kind === 'broll';
+  const isMediaNeedingProbe =
+    ticket.kind === 'voiceover' ||
+    ticket.kind === 'music' ||
+    ticket.kind === 'sound_effect' ||
+    ticket.kind === 'reference_video' ||
+    ticket.kind === 'broll' ||
+    ticket.kind === 'raw_footage';
   const initialStatus = isMediaNeedingProbe ? 'processing' : 'ready';
 
   await withTransaction(
@@ -551,7 +716,7 @@ storageRouter.post('/storage/confirm-upload/:ticketId', requireVerifiedEmail, re
         scanStatus,
         scannerName: scanScanner,
         signatureName: scanSignature,
-        finalMeta: { originalKind: ticket.kind, scriptText: scriptContent },
+        finalMeta: { originalKind: ticket.kind, scriptText: scriptContent, captionText: captionContent },
         enqueueMediaProbe: isMediaNeedingProbe,
         probeJobId: isMediaNeedingProbe ? uid('mpj') : undefined,
       }),
@@ -570,6 +735,7 @@ storageRouter.post('/storage/confirm-upload/:ticketId', requireVerifiedEmail, re
       height: 0,
       status: initialStatus,
       scriptText: scriptContent,
+      captionText: captionContent,
       downloadUrl: signedDownloadUrl,
     },
   });
@@ -631,22 +797,38 @@ storageRouter.post('/storage/upload', requireVerifiedEmail, requireUploadsEnable
   const kind = (req.body?.kind as string) || 'reference_image';
 
   const ALLOWED_DIRECT_MIMES = new Set([
-    'image/jpeg', 'image/png', 'image/webp', 'image/gif',
+    'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/svg+xml',
     'video/mp4', 'video/quicktime', 'video/webm',
     'audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/m4a', 'audio/ogg',
-    'text/plain', 'text/markdown',
+    'text/plain', 'text/markdown', 'text/vtt', 'application/x-subrip',
+    'font/ttf', 'font/otf', 'font/woff', 'font/woff2',
   ]);
-  const sniffed = sniffMime(req.file.buffer.subarray(0, 64));
+  const directExt = path.extname(req.file.originalname || '').toLowerCase();
+  const sniffed = sniffMime(req.file.buffer.subarray(0, 64)) || sniffFontMime(req.file.buffer.subarray(0, 16));
+  const svgCheck = sniffed ? 'not_svg' : inspectSvgSafety(req.file.buffer);
+  if (svgCheck === 'unsafe') {
+    return res.status(422).json({ error: 'Unsafe SVG script or event handler attributes rejected' });
+  }
   const isTextScript =
     kind === 'script' &&
-    (req.file.mimetype === 'text/plain' || req.file.mimetype === 'text/markdown') &&
-    !req.file.buffer.subarray(0, 1024).includes(0);
+    (req.file.mimetype === 'text/plain' || req.file.mimetype === 'text/markdown' || directExt === '.txt' || directExt === '.md') &&
+    isPlainTextBufferSafe(req.file.buffer);
+  const isCaptionText =
+    kind === 'captions' &&
+    (directExt === '.srt' || directExt === '.vtt' || req.file.mimetype === 'text/vtt' || req.file.mimetype === 'application/x-subrip' || req.file.mimetype === 'text/plain') &&
+    isPlainTextBufferSafe(req.file.buffer);
   const claimedBinaryMedia =
     req.file.mimetype.startsWith('video/') || req.file.mimetype.startsWith('audio/') || req.file.mimetype.startsWith('image/');
-  const detected = sniffed || (isTextScript ? req.file.mimetype : null);
+  const detected =
+    sniffed ||
+    (svgCheck === 'safe' ? 'image/svg+xml' : null) ||
+    (isCaptionText ? (directExt === '.vtt' ? 'text/vtt' : 'application/x-subrip') : null) ||
+    (isTextScript ? (req.file.mimetype === 'text/markdown' || directExt === '.md' ? 'text/markdown' : 'text/plain') : null);
   if (!detected || !ALLOWED_DIRECT_MIMES.has(detected)) {
     return res.status(claimedBinaryMedia ? 415 : 400).json({ error: 'Unsupported or unrecognized file signature' });
   }
+  const captionText = isCaptionText ? req.file.buffer.toString('utf8').slice(0, 100000) : undefined;
+  const scriptText = isTextScript ? req.file.buffer.toString('utf8').slice(0, 50000) : undefined;
 
   const scan = scanBufferForMalware(req.file.buffer, req.file.originalname || 'upload');
   if (scan.status === 'infected') {
@@ -714,7 +896,11 @@ storageRouter.post('/storage/upload', requireVerifiedEmail, requireUploadsEnable
           storageKey,
           initialStatus,
           scan.status,
-          JSON.stringify({ originalKind: kind }),
+          JSON.stringify({
+            originalKind: kind,
+            ...(scriptText ? { scriptText } : {}),
+            ...(captionText ? { captionText } : {}),
+          }),
         ],
       );
       await tx.run(

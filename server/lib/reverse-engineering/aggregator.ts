@@ -184,6 +184,24 @@ export function aggregateMultiVideoAnalysis(
     }
   }
 
+  const monochromeCount = sources.filter((s) => s.visual.monochromeDetected).length;
+  if (sources.length >= 2 && monochromeCount > 0 && monochromeCount < sources.length) {
+    conflicts.push({
+      dimension: 'monochrome_vs_color',
+      severity: 'info',
+      message: `${monochromeCount}/${sources.length} references are monochrome while others retain chromatic saturation.`,
+      sourceValues: sources.map((s) => ({
+        sourceId: s.sourceId,
+        filename: s.filename,
+        role: s.role,
+        value: s.visual.monochromeDetected ? 'monochrome' : `chromatic (sat=${s.visual.saturationMean.toFixed(2)})`,
+      })),
+      resolution: `Anchored chroma scaling on ${colorLead.filename} (${colorLead.role} role).`,
+    });
+  } else if (monochromeCount === sources.length && sources.length > 0) {
+    recurringTraits.push('Monochrome grayscale palette detected consistently across references.');
+  }
+
   // Outlier flags for letterbox / split screen
   const letterboxCount = sources.filter((s) => s.visual.letterboxDetected).length;
   const letterboxPreferred = letterboxCount > sources.length / 2;
@@ -299,6 +317,28 @@ export function aggregateMultiVideoAnalysis(
     },
   });
 
+  const beatRatios = audioSources
+    .map((s) => s.audio.beatAlignedCutRatio)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const avgBeatSync = beatRatios.length
+    ? Number((beatRatios.reduce((a, b) => a + b, 0) / beatRatios.length).toFixed(2))
+    : null;
+  const asrSources = audioSources.filter((s) => s.speechAsr?.available && (s.speechAsr?.wordCount ?? 0) > 0);
+  const medianWpm = asrSources.length
+    ? Number(median(asrSources.map((s) => s.speechAsr?.speakingWpm ?? 0), 0).toFixed(1))
+    : null;
+  const freezeTotal = sources.reduce((acc, s) => acc + (s.timefx?.freezeFramesCount ?? 0), 0);
+  const repeatedTotal = sources.reduce((acc, s) => acc + (s.timefx?.repeatedShotPairsCount ?? 0), 0);
+  if (freezeTotal > 0) {
+    recurringTraits.push(`Detected ${freezeTotal} static/freeze hold frame(s) across references.`);
+  }
+  if (repeatedTotal > 0) {
+    recurringTraits.push(`Detected ${repeatedTotal} recurring visual callback shot pair(s).`);
+  }
+  if (avgBeatSync !== null && avgBeatSync >= 0.45) {
+    recurringTraits.push(`Beat-aligned editing detected (${Math.round(avgBeatSync * 100)}% of cuts near spectral onsets).`);
+  }
+
   const evidenceLedger: EvidenceLedgerEntry[] = [
     {
       dimension: 'pacing',
@@ -341,7 +381,7 @@ export function aggregateMultiVideoAnalysis(
     {
       dimension: 'audio_rhythm',
       claim: audioLead
-        ? `Integrated loudness ~${editAst.audio.targetLufs} LUFS${editAst.audio.estimatedBpm ? `, estimated ~${editAst.audio.estimatedBpm} BPM (unverified)` : ''}`
+        ? `Integrated loudness ~${editAst.audio.targetLufs} LUFS${editAst.audio.estimatedBpm ? `, estimated ~${editAst.audio.estimatedBpm} BPM (unverified)` : ''}${avgBeatSync !== null ? `, ${Math.round(avgBeatSync * 100)}% beat-aligned cuts` : ''}`
         : 'No audio track detected across reference files',
       state: audioLead ? 'inferred' : 'unavailable',
       confidence: audioLead ? 0.68 : 0,
@@ -352,10 +392,31 @@ export function aggregateMultiVideoAnalysis(
         filename: s.filename,
         role: s.role,
         valueSummary: s.audio.present
-          ? `${s.audio.integratedLufs ?? 'n/a'} LUFS${s.audio.rhythm.bpmEstimate ? ` · ~${s.audio.rhythm.bpmEstimate} BPM` : ''}`
+          ? `${s.audio.integratedLufs ?? 'n/a'} LUFS${s.audio.rhythm.bpmEstimate ? ` · ~${s.audio.rhythm.bpmEstimate} BPM` : ''}${typeof s.audio.beatAlignedCutRatio === 'number' ? ` · ${Math.round(s.audio.beatAlignedCutRatio * 100)}% sync` : ''}`
           : 'no audio track',
       })),
       needsReview: true,
+    },
+    {
+      dimension: 'voice_delivery',
+      claim: medianWpm !== null
+        ? `Offline ASR measured ~${medianWpm} speaking WPM (${asrSources[0]?.speechAsr?.first3SecWordCount ?? 0} words in opening 3s)`
+        : audioLead
+          ? 'No spoken speech detected or offline Whisper model unavailable'
+          : 'No audio stream available for speech ASR',
+      state: medianWpm !== null ? 'measured' : 'unavailable',
+      confidence: medianWpm !== null ? 0.84 : 0,
+      recurrence: medianWpm !== null ? (asrSources.length > 1 ? 'consensus' : 'single_source') : 'not_measurable',
+      citations: sources.map((s) => ({
+        sourceId: s.sourceId,
+        assetId: s.assetId,
+        filename: s.filename,
+        role: s.role,
+        valueSummary: s.speechAsr?.available && s.speechAsr.wordCount > 0
+          ? `${s.speechAsr.wordCount} words · ${s.speechAsr.speakingWpm} WPM · ${s.speechAsr.pauseCount} pauses`
+          : 'no speech ASR',
+      })),
+      needsReview: medianWpm === null,
     },
     {
       dimension: 'typography_and_captions',

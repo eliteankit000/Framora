@@ -32,6 +32,17 @@ import {
   submitStyleForPublicReviewTx,
 } from '../lib/reverse-engineering/service.ts';
 import { AstPatchOpSchema, validateEditAst } from '../lib/reverse-engineering/edit-ast.ts';
+import {
+  addResourcesToSetTx,
+  approveStyleRevisionTx,
+  assertTestLabRenderAuthorizedTx,
+  getStyleProgressAndIntelligenceTx,
+  pinStyleRevisionOnProjectTx,
+  saveStyleMetadataTx,
+  updateSetResourceTx,
+  updateStyleDomainsTx,
+} from '../lib/reverse-engineering/foundry-service.ts';
+import { FocusSelectionSchema } from '../lib/reverse-engineering/resource-intake.ts';
 import { FRAMORA_ORIGINAL_DEMO_PACK } from '../lib/reverse-engineering/preview-renderer.ts';
 
 export const reverseEngineeringRouter = Router();
@@ -150,7 +161,7 @@ reverseEngineeringRouter.get('/reverse-engineering/admin/submissions', requireAu
 
 reverseEngineeringRouter.post('/reverse-engineering/admin/submissions/:submissionId/review', requireAuth, requireAdmin, requireVerifiedEmail, async (req, res) => {
   const parsed = z.object({
-    decision: z.enum(['approve_publish', 'request_changes', 'reject']),
+    decision: z.enum(['approve_publish', 'request_changes', 'reject', 'disable_published']),
     reviewNotes: z.string().max(1000).optional(),
   }).strict().safeParse(req.body ?? {});
   if (!parsed.success) return res.status(400).json({ error: 'Invalid review decision', code: 'INVALID_REVIEW' });
@@ -205,6 +216,10 @@ reverseEngineeringRouter.post('/reverse-engineering/sets', requireVerifiedEmail,
       z.object({
         assetId: z.string().min(1),
         role: z.enum(['overall', 'pacing', 'color', 'typography', 'transitions', 'audio', 'camera']).optional().default('overall'),
+        resourceType: z.enum(['video', 'image', 'audio', 'script', 'document', 'instruction', 'production_asset', 'style_package', 'other']).optional(),
+        userLabel: z.string().max(120).optional(),
+        purposeNote: z.string().max(500).optional(),
+        focusSelection: FocusSelectionSchema.optional(),
         rightsConfirmed: z.boolean(),
       }),
     ).min(1).max(8),
@@ -368,12 +383,22 @@ reverseEngineeringRouter.get('/reverse-engineering/styles/:styleId', async (req,
   }
 });
 
+const PreviewOptionsSchema = z.object({
+  aspectRatio: z.enum(['9:16', '16:9', '1:1', '4:5']).optional(),
+  durationSec: z.number().int().min(10).max(30).optional(),
+  testType: z.enum(['style_showcase', 'typography_test', 'motion_test', 'audio_test', 'full_scene_test', 'script_to_video_test']).optional(),
+}).strict();
+
 reverseEngineeringRouter.post('/reverse-engineering/styles/:styleId/preview', requireVerifiedEmail, async (req, res) => {
   if (process.env.NODE_ENV === 'production') {
     return res.status(503).json({
       error: 'Synchronous preview generation is restricted to worker queues in production.',
       code: 'PREVIEW_WORKER_ONLY',
     });
+  }
+  const parsed = PreviewOptionsSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid sample video options (duration 10-30s)', code: 'INVALID_PREVIEW_OPTIONS' });
   }
   try {
     const detail = await withTransaction(
@@ -393,6 +418,9 @@ reverseEngineeringRouter.post('/reverse-engineering/styles/:styleId/preview', re
       revisionNumber: detail.currentRevision.revision_number,
       revisionContentHash: detail.currentRevision.content_hash,
       editAst: ast,
+      testType: parsed.data.testType ?? 'style_showcase',
+      aspectRatio: parsed.data.aspectRatio ?? ast.framing?.preferredAspectRatio ?? '9:16',
+      durationSec: parsed.data.durationSec ?? 10,
     });
     return res.status(201).json({ preview });
   } catch (err) {
@@ -595,6 +623,227 @@ reverseEngineeringRouter.get('/reverse-engineering/templates/:templateId', async
     );
     if (!detail) return res.status(404).json({ error: 'Personal template not found', code: 'RE_TEMPLATE_NOT_FOUND' });
     return res.json(detail);
+  } catch (err) {
+    return safeReError(res, err);
+  }
+});
+
+/* --------------------- Style Foundry: Progressive Intake, Intelligence, Coverage Gate, Save & Pinning --------------------- */
+
+reverseEngineeringRouter.post('/reverse-engineering/sets/:setId/resources', requireVerifiedEmail, async (req, res) => {
+  const parsed = z.object({
+    resources: z.array(
+      z.object({
+        assetId: z.string().min(1),
+        role: z.enum(['overall', 'pacing', 'color', 'typography', 'transitions', 'audio', 'camera']).optional().default('overall'),
+        resourceType: z.enum(['video', 'image', 'audio', 'script', 'document', 'instruction', 'production_asset', 'style_package', 'other']).optional(),
+        userLabel: z.string().max(120).optional(),
+        purposeNote: z.string().max(500).optional(),
+        focusSelection: FocusSelectionSchema.optional(),
+        rightsConfirmed: z.boolean(),
+      }),
+    ).min(1).max(8),
+  }).strict().safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid resource payload', code: 'INVALID_RESOURCES' });
+
+  try {
+    const added = await withTransaction(
+      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 're_add_resources' },
+      (tx) => addResourcesToSetTx(tx, { userId: req.user!.id, setId: String(req.params.setId), resources: parsed.data.resources }),
+    );
+    return res.status(201).json({ resources: added });
+  } catch (err) {
+    return safeReError(res, err);
+  }
+});
+
+reverseEngineeringRouter.patch('/reverse-engineering/sets/:setId/resources/:sourceId', requireVerifiedEmail, async (req, res) => {
+  const parsed = z.object({
+    userLabel: z.string().max(120).optional(),
+    purposeNote: z.string().max(500).optional(),
+    role: z.enum(['overall', 'pacing', 'color', 'typography', 'transitions', 'audio', 'camera']).optional(),
+    focusSelection: FocusSelectionSchema.optional(),
+    lifecycleState: z.enum(['active', 'removed']).optional(),
+  }).strict().safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid resource update', code: 'INVALID_RESOURCE_UPDATE' });
+
+  try {
+    const resource = await withTransaction(
+      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 're_update_resource' },
+      (tx) => updateSetResourceTx(tx, {
+        userId: req.user!.id,
+        setId: String(req.params.setId),
+        sourceId: String(req.params.sourceId),
+        ...parsed.data,
+      }),
+    );
+    return res.json({ resource });
+  } catch (err) {
+    return safeReError(res, err);
+  }
+});
+
+reverseEngineeringRouter.get('/reverse-engineering/styles/:styleId/progress', async (req, res) => {
+  try {
+    const data = await withTransaction(
+      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 're_get_progress' },
+      (tx) => getStyleProgressAndIntelligenceTx(tx, req.user!.id, String(req.params.styleId)),
+    );
+    if (!data) return res.status(404).json({ error: 'Style profile not found', code: 'RE_STYLE_NOT_FOUND' });
+    return res.json(data);
+  } catch (err) {
+    return safeReError(res, err);
+  }
+});
+
+reverseEngineeringRouter.patch('/reverse-engineering/styles/:styleId/domains', requireVerifiedEmail, async (req, res) => {
+  const parsed = z.object({
+    domain: z.enum([
+      'visual_identity', 'camera_system', 'animation_system', 'production_geometry',
+      'character_system', 'materials_lighting', 'editing_language', 'typography_graphics',
+      'effects_compositing', 'sound_design', 'music_direction', 'voice_sync',
+      'timeline_scene_rules', 'rendering_qa',
+    ]),
+    state: z.enum(['detected', 'inferred', 'missing', 'not_applicable', 'user_skipped', 'unsupported', 'unverified']),
+    skipReason: z.string().max(240).optional(),
+    expectedBaseHash: z.string().optional(),
+  }).strict().safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid domain applicability payload', code: 'INVALID_DOMAIN_UPDATE' });
+
+  try {
+    const out = await withTransaction(
+      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 're_update_domain_state' },
+      (tx) => updateStyleDomainsTx(tx, {
+        userId: req.user!.id,
+        styleProfileId: String(req.params.styleId),
+        ...parsed.data,
+      }),
+    );
+    return res.json(out);
+  } catch (err) {
+    return safeReError(res, err);
+  }
+});
+
+reverseEngineeringRouter.post('/reverse-engineering/styles/:styleId/approve-revision', requireVerifiedEmail, async (req, res) => {
+  const parsed = z.object({
+    expectedRevisionId: z.string().optional(),
+    expectedContentHash: z.string().optional(),
+    acknowledgedLimitations: z.array(z.string().max(400)).max(30).optional(),
+  }).strict().safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid revision approval payload', code: 'INVALID_APPROVAL' });
+
+  try {
+    const approval = await withTransaction(
+      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 're_approve_revision' },
+      (tx) => approveStyleRevisionTx(tx, {
+        userId: req.user!.id,
+        styleProfileId: String(req.params.styleId),
+        ...parsed.data,
+      }),
+    );
+    return res.status(201).json({ approval });
+  } catch (err) {
+    return safeReError(res, err);
+  }
+});
+
+reverseEngineeringRouter.post('/reverse-engineering/styles/:styleId/test-runs', requireVerifiedEmail, async (req, res) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(503).json({
+      error: 'Synchronous preview generation is restricted to worker queues in production.',
+      code: 'PREVIEW_WORKER_ONLY',
+    });
+  }
+  const parsed = PreviewOptionsSchema.safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid Test Lab request', code: 'INVALID_TEST_RUN' });
+  const testType = parsed.data.testType ?? 'style_showcase';
+
+  try {
+    const auth = await withTransaction(
+      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 're_check_test_lab_gate' },
+      (tx) => assertTestLabRenderAuthorizedTx(tx, {
+        userId: req.user!.id,
+        styleProfileId: String(req.params.styleId),
+        testType,
+      }),
+    );
+    const ast = validateEditAst(auth.rev.edit_ast_json);
+    const preview = await createAndRenderStylePreview({
+      userId: req.user!.id,
+      projectId: auth.style.project_id,
+      styleProfileId: auth.style.id,
+      styleName: auth.style.name,
+      revisionId: auth.rev.id,
+      revisionNumber: auth.rev.revision_number,
+      revisionContentHash: auth.rev.content_hash,
+      editAst: ast,
+      testType,
+      approvalId: auth.approval.id,
+      aspectRatio: parsed.data.aspectRatio ?? ast.framing?.preferredAspectRatio ?? '9:16',
+      durationSec: parsed.data.durationSec ?? 10,
+    });
+    return res.status(201).json({ preview });
+  } catch (err) {
+    return safeReError(res, err);
+  }
+});
+
+reverseEngineeringRouter.post('/reverse-engineering/styles/:styleId/save', requireVerifiedEmail, async (req, res) => {
+  const parsed = z.object({
+    name: z.string().trim().min(2).max(120),
+    productionType: z.enum(['2d', '3d', '2.5d']),
+    styleCategory: z.string().trim().min(1).max(80),
+    description: z.string().max(1000).optional(),
+    preferredTargetMode: z.enum(['create', 'edit']).nullable().optional(),
+    visibilityIntent: z.enum(['private', 'public_review']).optional(),
+  }).strict().safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Provide style name, production type (2D/3D/2.5D), and category', code: 'INVALID_SAVE_STYLE' });
+
+  try {
+    const style = await withTransaction(
+      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 're_save_style_metadata' },
+      (tx) => saveStyleMetadataTx(tx, {
+        userId: req.user!.id,
+        styleProfileId: String(req.params.styleId),
+        ...parsed.data,
+      }),
+    );
+    return res.json({ style });
+  } catch (err) {
+    return safeReError(res, err);
+  }
+});
+
+reverseEngineeringRouter.post('/reverse-engineering/projects/:projectId/pin-style', requireVerifiedEmail, async (req, res) => {
+  const parsed = z.object({
+    styleProfileId: z.string().min(1),
+    revisionId: z.string().optional(),
+    targetMode: z.enum(['create', 'edit']),
+  }).strict().safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid pin style payload', code: 'INVALID_PIN' });
+
+  try {
+    const pin = await withTransaction(
+      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 're_pin_project_style' },
+      async (tx) => {
+        const applied = await applyStyleToProjectTx(tx, {
+          userId: req.user!.id,
+          styleProfileId: parsed.data.styleProfileId,
+          projectId: String(req.params.projectId),
+          targetMode: parsed.data.targetMode,
+        });
+        const pinInfo = await pinStyleRevisionOnProjectTx(tx, {
+          userId: req.user!.id,
+          projectId: String(req.params.projectId),
+          styleProfileId: parsed.data.styleProfileId,
+          revisionId: parsed.data.revisionId,
+          targetMode: parsed.data.targetMode,
+        });
+        return { ...applied, pin: pinInfo };
+      },
+    );
+    return res.status(201).json(pin);
   } catch (err) {
     return safeReError(res, err);
   }

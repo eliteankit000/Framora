@@ -37,9 +37,9 @@ export interface DurableUploadTicket {
 }
 
 export function mapUploadKindToAssetKind(kind: string): 'voiceover' | 'reference_video' | 'reference_image' | 'skill_package' | 'other' {
-  if (kind === 'voiceover') return 'voiceover';
-  if (kind === 'reference_video' || kind === 'broll') return 'reference_video';
-  if (kind === 'reference_image') return 'reference_image';
+  if (kind === 'voiceover' || kind === 'music' || kind === 'sound_effect') return 'voiceover';
+  if (kind === 'reference_video' || kind === 'broll' || kind === 'raw_footage') return 'reference_video';
+  if (kind === 'reference_image' || kind === 'image_graphic' || kind === 'logo_watermark') return 'reference_image';
   if (kind === 'skill_package') return 'skill_package';
   return 'other';
 }

@@ -16,6 +16,154 @@ export interface ReferenceInputItem {
   role: ReferenceRole;
 }
 
+export interface ReferenceEvidenceRecord {
+  assetId: string;
+  filename: string;
+  role: ReferenceRole | string;
+  durationSec: number;
+  cutCount: number;
+  avgShotSec: number;
+  cutsPerMin: number;
+  cutTimestamps?: number[];
+  metrics?: any;
+  loudness?: any;
+}
+
+export function synthesizeStyleRecipeRules(
+  evidence: ReferenceEvidenceRecord[],
+  applicationMode: StyleApplicationMode = 'close_style_match',
+) {
+  const conflicts: string[] = [];
+  let pacingRef: ReferenceEvidenceRecord | null = null;
+  let transitionsRef: ReferenceEvidenceRecord | null = null;
+  let colorRef: ReferenceEvidenceRecord | null = null;
+  let soundRef: ReferenceEvidenceRecord | null = null;
+  let typographyRef: ReferenceEvidenceRecord | null = null;
+
+  const cutRates: number[] = [];
+  const brightnessMeans: number[] = [];
+  const saturationMeans: number[] = [];
+  const lufsValues: number[] = [];
+
+  for (const rec of evidence) {
+    if (Number.isFinite(rec.cutsPerMin) && rec.cutCount > 0) cutRates.push(rec.cutsPerMin);
+    if (rec.metrics?.brightness?.mean !== undefined) brightnessMeans.push(Number(rec.metrics.brightness.mean));
+    if (rec.metrics?.saturation?.mean !== undefined) saturationMeans.push(Number(rec.metrics.saturation.mean));
+    if (typeof rec.loudness?.integratedLufs === 'number' && Number.isFinite(rec.loudness.integratedLufs)) {
+      lufsValues.push(Number(rec.loudness.integratedLufs));
+    }
+
+    if (rec.role === 'rhythm' || (!pacingRef && rec.role === 'overall') || !pacingRef) pacingRef = rec;
+    if (rec.role === 'transitions' || (!transitionsRef && (rec.role === 'rhythm' || rec.role === 'overall')) || !transitionsRef) {
+      transitionsRef = rec;
+    }
+    if (rec.role === 'color' || (!colorRef && rec.role === 'overall') || !colorRef) colorRef = rec;
+    if (rec.role === 'sound' || (!soundRef && rec.role === 'overall') || !soundRef) soundRef = rec;
+    if (rec.role === 'typography' || (!typographyRef && rec.role === 'overall') || !typographyRef) typographyRef = rec;
+  }
+
+  if (cutRates.length >= 2 && Math.max(...cutRates) - Math.min(...cutRates) > 15) {
+    conflicts.push(
+      `Pacing conflict across references: cut density varies from ${Math.min(...cutRates)} to ${Math.max(...cutRates)} cuts/min. Role assignment '${pacingRef?.role}' takes priority.`,
+    );
+  }
+  if (brightnessMeans.length >= 2 && Math.max(...brightnessMeans) - Math.min(...brightnessMeans) > 0.35) {
+    conflicts.push(
+      `Exposure conflict across references: luminance ranges from ${Math.min(...brightnessMeans).toFixed(2)} to ${Math.max(...brightnessMeans).toFixed(2)}. Color role takes priority.`,
+    );
+  }
+  if (saturationMeans.length >= 2 && Math.max(...saturationMeans) - Math.min(...saturationMeans) > 0.35) {
+    conflicts.push(
+      `Saturation conflict across references: chroma ranges from ${Math.min(...saturationMeans).toFixed(2)} to ${Math.max(...saturationMeans).toFixed(2)}. Color role takes priority.`,
+    );
+  }
+  if (lufsValues.length >= 2 && Math.max(...lufsValues) - Math.min(...lufsValues) > 4.0) {
+    conflicts.push(
+      `Loudness conflict across audio references (${Math.min(...lufsValues).toFixed(1)} to ${Math.max(...lufsValues).toFixed(1)} LUFS). Audio role takes priority.`,
+    );
+  }
+
+  const baseAvgShotSec = Math.max(0.5, Number(pacingRef?.avgShotSec ?? 2.2));
+  const avgShotSec =
+    applicationMode === 'enhanced_style'
+      ? Number(Math.max(0.6, baseAvgShotSec * 0.9).toFixed(2))
+      : applicationMode === 'original_interpretation'
+        ? Number((baseAvgShotSec * 1.15).toFixed(2))
+        : baseAvgShotSec;
+
+  const tempo = avgShotSec <= 1.8 ? 'fast_social' : avgShotSec <= 3.5 ? 'balanced_modern' : 'cinematic_deliberate';
+
+  const pacingRules = {
+    avgShotSec,
+    cutsPerMin: Number(pacingRef?.cutsPerMin ?? 24),
+    tempo,
+    silenceGapMaxSec: applicationMode === 'enhanced_style' ? 0.2 : tempo === 'fast_social' ? 0.25 : 0.45,
+    hookMaxSec: tempo === 'fast_social' ? 2.5 : 4.0,
+  };
+  const cutRhythm = {
+    beatSnapEnabled: true,
+    allowJumpCuts: true,
+    minClipDurationSec: 0.75,
+    maxClipDurationSec: applicationMode === 'original_interpretation' ? avgShotSec * 3.0 : avgShotSec * 2.2,
+  };
+  const transShotAvg = Number(transitionsRef?.avgShotSec ?? avgShotSec);
+  const transitionRules = {
+    primary: transShotAvg <= 2.4 ? 'hard_cut' : 'crossfade',
+    crossfadeDurationSec: transShotAvg <= 2.4 ? 0.15 : 0.35,
+    allowed: ['cut', 'crossfade', 'slide', 'wipe'],
+  };
+  const baseSatBoost = Number(colorRef?.metrics?.saturation?.mean ?? 0.3) > 0.4 ? 1.1 : 1.0;
+  const colorGrade = {
+    palette: colorRef?.metrics?.palette ?? [
+      { hex: '#141413', share: 0.4 },
+      { hex: '#FAF9F6', share: 0.4 },
+      { hex: '#D97757', share: 0.2 },
+    ],
+    targetBrightness: Number(colorRef?.metrics?.brightness?.mean ?? 0.5),
+    targetContrast: Number(colorRef?.metrics?.contrast?.mean ?? 0.18),
+    saturationBoost:
+      applicationMode === 'enhanced_style' ? Number((baseSatBoost + 0.12).toFixed(2)) : baseSatBoost,
+  };
+  const typographyCaption = {
+    placement: typographyRef?.role === 'typography' ? 'center_kinetic_safe' : 'lower_third_safe',
+    fontStyle: 'clean_sans_bold',
+    maxWordsPerLine: tempo === 'fast_social' ? 4 : 5,
+    highlightAccent: true,
+  };
+  const rawLufs = Number(soundRef?.loudness?.integratedLufs ?? -14);
+  const audioMixRules = {
+    targetLufs: applicationMode === 'enhanced_style' ? Math.max(-14, Math.min(-13.5, rawLufs)) : rawLufs,
+    maxTruePeakDbtp: -1.0,
+    duckingDb: -16,
+    voicePriority: true,
+  };
+  const brollFrequency = {
+    intervalSec: tempo === 'fast_social' ? 3.0 : 5.0,
+    minCoverageRatio: applicationMode === 'original_interpretation' ? 0.25 : 0.35,
+  };
+  const hookStructure = {
+    openWithActionOrStatement: true,
+    captionLeadInSec: 0.2,
+  };
+  const confidence = Number(
+    (evidence.length > 0 ? Math.max(0.55, 0.9 - conflicts.length * 0.1) : 0.5).toFixed(2),
+  );
+
+  return {
+    conflicts,
+    confidence,
+    avgShotSec,
+    pacingRules,
+    cutRhythm,
+    transitionRules,
+    colorGrade,
+    typographyCaption,
+    audioMixRules,
+    brollFrequency,
+    hookStructure,
+  };
+}
+
 export async function analyzeReferenceStyleOutsideTx(params: {
   userId: string;
   projectId?: string | null;
@@ -41,23 +189,17 @@ export async function analyzeReferenceStyleOutsideTx(params: {
       const loaded: Array<any> = [];
       for (const ref of params.references) {
         const a = await tx.get<any>(
-          `SELECT * FROM project_assets WHERE id = ? AND user_id = ? AND scan_status = 'clean'`,
+          `SELECT * FROM project_assets WHERE id = ? AND user_id = ? AND scan_status = 'clean' AND status NOT IN ('quarantine', 'rejected')`,
           [ref.assetId, params.userId],
         );
-        if (!a) throw Object.assign(new Error(`Authorized reference asset ${ref.assetId} not found`), { status: 404 });
+        if (!a) throw Object.assign(new Error(`Authorized clean reference asset ${ref.assetId} not found`), { status: 404 });
         loaded.push({ ...a, role: ref.role });
       }
       return loaded;
     },
   );
 
-  const evidence: Array<Record<string, unknown>> = [];
-  const conflicts: Array<string> = [];
-  let pacingRef: any = null;
-  let colorRef: any = null;
-  let soundRef: any = null;
-  const cutRates: number[] = [];
-  const brightnessMeans: number[] = [];
+  const evidence: ReferenceEvidenceRecord[] = [];
 
   for (const a of assets) {
     let local: { absPath: string; isTemp: boolean } | null = null;
@@ -65,7 +207,7 @@ export async function analyzeReferenceStyleOutsideTx(params: {
       local = await resolveAssetToLocalPath({ id: a.id, storage_key: a.storage_key, original_name: a.original_name });
       const workDir = path.resolve(process.cwd(), 'data', 'edit-scratch', 'refs', params.userId, a.id);
       await fsp.mkdir(workDir, { recursive: true });
-      const kind = String(a.mime || '').startsWith('image/') ? 'reference_image' : 'reference_video';
+      const kind = String(a.detected_mime || a.mime || '').startsWith('image/') ? 'reference_image' : 'reference_video';
 
       const profile = await analyzeReferenceAsset({
         absPath: local.absPath,
@@ -78,31 +220,24 @@ export async function analyzeReferenceStyleOutsideTx(params: {
 
       const cuts = kind === 'reference_video' ? await detectSceneCutTimestamps(local.absPath, 0.25).catch(() => []) : [];
       const loudness = kind === 'reference_video' ? await analyzeLoudness(local.absPath).catch(() => null) : null;
-      const duration = Math.max(1, Number((profile as any)?.probe?.duration ?? 5));
+      const duration = Math.max(1, Number((profile as any)?.probe?.duration ?? a.duration ?? 5));
       const cutCount = Math.max(cuts.length, Number((profile as any)?.cuts?.count ?? 0));
       const avgShotSec = Number((duration / Math.max(1, cutCount + 1)).toFixed(2));
       const cutsPerMin = Number(((cutCount / duration) * 60).toFixed(1));
       const metrics = (profile as any)?.metrics ?? null;
 
-      if (Number.isFinite(cutsPerMin)) cutRates.push(cutsPerMin);
-      if (metrics?.brightness?.mean !== undefined) brightnessMeans.push(Number(metrics.brightness.mean));
-
-      const rec = {
+      evidence.push({
         assetId: a.id,
-        filename: a.original_name,
+        filename: a.original_name || a.id,
         role: a.role,
         durationSec: duration,
         cutCount,
         avgShotSec,
         cutsPerMin,
+        cutTimestamps: cuts.slice(0, 24),
         metrics,
         loudness,
-      };
-      evidence.push(rec);
-
-      if (a.role === 'rhythm' || a.role === 'overall' || !pacingRef) pacingRef = rec;
-      if (a.role === 'color' || a.role === 'overall' || !colorRef) colorRef = rec;
-      if (a.role === 'sound' || a.role === 'overall' || !soundRef) soundRef = rec;
+      });
     } finally {
       if (local?.isTemp && fs.existsSync(local.absPath)) {
         try { fs.unlinkSync(local.absPath); } catch {}
@@ -110,64 +245,21 @@ export async function analyzeReferenceStyleOutsideTx(params: {
     }
   }
 
-  if (cutRates.length >= 2 && Math.max(...cutRates) - Math.min(...cutRates) > 15) {
-    conflicts.push(
-      `Pacing conflict across references: cut density varies from ${Math.min(...cutRates)} to ${Math.max(...cutRates)} cuts/min. Role assignment '${pacingRef?.role}' takes priority.`,
-    );
-  }
-  if (brightnessMeans.length >= 2 && Math.max(...brightnessMeans) - Math.min(...brightnessMeans) > 0.35) {
-    conflicts.push(
-      `Color exposure conflict across references: luminance ranges from ${Math.min(...brightnessMeans).toFixed(2)} to ${Math.max(...brightnessMeans).toFixed(2)}. Color role takes priority.`,
-    );
-  }
-
-  const avgShotSec = Number(pacingRef?.avgShotSec ?? 2.2);
-  const tempo = avgShotSec <= 1.8 ? 'fast_social' : avgShotSec <= 3.5 ? 'balanced_modern' : 'cinematic_deliberate';
-
-  const pacingRules = {
+  const applicationMode: StyleApplicationMode = params.applicationMode || 'close_style_match';
+  const synth = synthesizeStyleRecipeRules(evidence, applicationMode);
+  const {
+    conflicts,
+    confidence,
     avgShotSec,
-    cutsPerMin: Number(pacingRef?.cutsPerMin ?? 24),
-    tempo,
-    silenceGapMaxSec: tempo === 'fast_social' ? 0.25 : 0.45,
-    hookMaxSec: tempo === 'fast_social' ? 2.5 : 4.0,
-  };
-  const cutRhythm = {
-    beatSnapEnabled: true,
-    allowJumpCuts: true,
-    minClipDurationSec: 0.75,
-    maxClipDurationSec: avgShotSec * 2.2,
-  };
-  const transitionRules = {
-    primary: tempo === 'fast_social' ? 'hard_cut' : 'crossfade',
-    crossfadeDurationSec: tempo === 'fast_social' ? 0.15 : 0.35,
-    allowed: ['cut', 'crossfade', 'slide', 'wipe'],
-  };
-  const colorGrade = {
-    palette: colorRef?.metrics?.palette ?? [{ hex: '#141413', share: 0.4 }, { hex: '#FAF9F6', share: 0.4 }, { hex: '#6244C5', share: 0.2 }],
-    targetBrightness: Number(colorRef?.metrics?.brightness?.mean ?? 0.5),
-    targetContrast: Number(colorRef?.metrics?.contrast?.mean ?? 0.18),
-    saturationBoost: Number(colorRef?.metrics?.saturation?.mean ?? 0.3) > 0.4 ? 1.1 : 1.0,
-  };
-  const typographyCaption = {
-    placement: 'lower_third_safe',
-    fontStyle: 'clean_sans_bold',
-    maxWordsPerLine: 5,
-    highlightAccent: true,
-  };
-  const audioMixRules = {
-    targetLufs: Number(soundRef?.loudness?.integratedLufs ?? -14),
-    maxTruePeakDbtp: -1.0,
-    duckingDb: -16,
-    voicePriority: true,
-  };
-  const brollFrequency = {
-    intervalSec: tempo === 'fast_social' ? 3.0 : 5.0,
-    minCoverageRatio: 0.35,
-  };
-  const hookStructure = {
-    openWithActionOrStatement: true,
-    captionLeadInSec: 0.2,
-  };
+    pacingRules,
+    cutRhythm,
+    transitionRules,
+    colorGrade,
+    typographyCaption,
+    audioMixRules,
+    brollFrequency,
+    hookStructure,
+  } = synth;
 
   return withTransaction(
     { tenantId: params.userId, userId: params.userId, roleContext: 'api', purpose: 'em_save_style_recipe' },
@@ -260,6 +352,9 @@ export async function addStyleRecipeRevisionTx(
   params: {
     userId: string;
     styleId: string;
+    name?: string;
+    description?: string;
+    applicationMode?: StyleApplicationMode;
     pacingRules?: Record<string, unknown>;
     cutRhythm?: Record<string, unknown>;
     transitionRules?: Record<string, unknown>;
@@ -281,6 +376,7 @@ export async function addStyleRecipeRevisionTx(
   const parseJ = (v: any) => (typeof v === 'string' ? JSON.parse(v || '{}') : v || {});
 
   const nextNum = Number(latest?.revision_number ?? 0) + 1;
+  const nextAppMode = params.applicationMode || style.application_mode || 'close_style_match';
   const pacingRules = { ...parseJ(latest?.pacing_rules_json), ...(params.pacingRules ?? {}) };
   const cutRhythm = { ...parseJ(latest?.cut_rhythm_json), ...(params.cutRhythm ?? {}) };
   const transitionRules = { ...parseJ(latest?.transition_rules_json), ...(params.transitionRules ?? {}) };
@@ -290,7 +386,15 @@ export async function addStyleRecipeRevisionTx(
   const brollFrequency = { ...parseJ(latest?.broll_frequency_json), ...(params.brollFrequency ?? {}) };
   const hookStructure = { ...parseJ(latest?.hook_structure_json), ...(params.hookStructure ?? {}) };
   const contentHash = sha256Canonical({
-    pacingRules, cutRhythm, transitionRules, colorGrade, typographyCaption, audioMixRules, brollFrequency, hookStructure,
+    applicationMode: nextAppMode,
+    pacingRules,
+    cutRhythm,
+    transitionRules,
+    colorGrade,
+    typographyCaption,
+    audioMixRules,
+    brollFrequency,
+    hookStructure,
   });
 
   const revId = uid('emstrev');
@@ -322,10 +426,115 @@ export async function addStyleRecipeRevisionTx(
     ],
   );
   await tx.run(
-    `UPDATE em_style_recipes SET current_revision_id = ?, approved_revision_id = COALESCE(?, approved_revision_id), updated_at = ? WHERE id = ?`,
-    [revId, params.approve ? revId : null, ts, style.id],
+    `UPDATE em_style_recipes
+     SET name = ?,
+         description = ?,
+         application_mode = ?,
+         current_revision_id = ?,
+         approved_revision_id = COALESCE(?, approved_revision_id),
+         updated_at = ?
+     WHERE id = ?`,
+    [
+      params.name ?? style.name,
+      params.description ?? style.description,
+      nextAppMode,
+      revId,
+      params.approve ? revId : null,
+      ts,
+      style.id,
+    ],
   );
   return tx.get<any>(`SELECT * FROM em_style_recipe_revisions WHERE id = ?`, [revId]);
+}
+
+export async function restoreStyleRecipeRevisionTx(
+  tx: TxClient,
+  params: { userId: string; styleId: string; revisionId: string },
+) {
+  const style = await tx.get<any>(`SELECT * FROM em_style_recipes WHERE id = ? AND user_id = ?`, [params.styleId, params.userId]);
+  if (!style) throw Object.assign(new Error('Style recipe not found'), { status: 404 });
+
+  const targetRev = await tx.get<any>(
+    `SELECT * FROM em_style_recipe_revisions WHERE id = ? AND style_recipe_id = ? AND user_id = ?`,
+    [params.revisionId, style.id, params.userId],
+  );
+  if (!targetRev) throw Object.assign(new Error('Target revision not found'), { status: 404 });
+
+  const latest = await tx.get<any>(
+    `SELECT revision_number FROM em_style_recipe_revisions WHERE style_recipe_id = ? AND user_id = ? ORDER BY revision_number DESC LIMIT 1`,
+    [style.id, params.userId],
+  );
+  const nextNum = Number(latest?.revision_number ?? 0) + 1;
+  const revId = uid('emstrev');
+  const ts = now();
+  const str = (v: any, fb: string) => (typeof v === 'string' ? v : JSON.stringify(v ?? JSON.parse(fb)));
+
+  await tx.run(
+    `INSERT INTO em_style_recipe_revisions
+     (id, style_recipe_id, user_id, revision_number, reference_roles_json, pacing_rules_json, cut_rhythm_json, transition_rules_json, color_grade_json, typography_caption_json, audio_mix_rules_json, broll_frequency_json, hook_structure_json, source_evidence_json, conflicts_json, confidence_score, content_hash, change_summary, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      revId,
+      style.id,
+      params.userId,
+      nextNum,
+      str(targetRev.reference_roles_json, '[]'),
+      str(targetRev.pacing_rules_json, '{}'),
+      str(targetRev.cut_rhythm_json, '{}'),
+      str(targetRev.transition_rules_json, '{}'),
+      str(targetRev.color_grade_json, '{}'),
+      str(targetRev.typography_caption_json, '{}'),
+      str(targetRev.audio_mix_rules_json, '{}'),
+      str(targetRev.broll_frequency_json, '{}'),
+      str(targetRev.hook_structure_json, '{}'),
+      str(targetRev.source_evidence_json, '[]'),
+      str(targetRev.conflicts_json, '[]'),
+      Number(targetRev.confidence_score ?? 0.8),
+      targetRev.content_hash,
+      `Restored snapshot from v${targetRev.revision_number}`,
+      ts,
+    ],
+  );
+
+  await tx.run(
+    `UPDATE em_style_recipes SET current_revision_id = ?, approved_revision_id = ?, updated_at = ? WHERE id = ?`,
+    [revId, revId, ts, style.id],
+  );
+
+  return {
+    style: await tx.get<any>(`SELECT * FROM em_style_recipes WHERE id = ?`, [style.id]),
+    revision: await tx.get<any>(`SELECT * FROM em_style_recipe_revisions WHERE id = ?`, [revId]),
+  };
+}
+
+export async function applyStyleRecipeToProjectTx(
+  tx: TxClient,
+  params: { userId: string; projectId: string; styleId: string },
+) {
+  const proj = await tx.get<any>(
+    `SELECT id FROM projects WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+    [params.projectId, params.userId],
+  );
+  if (!proj) throw Object.assign(new Error('Project not found'), { status: 404 });
+
+  const style = await tx.get<any>(
+    `SELECT * FROM em_style_recipes WHERE id = ? AND user_id = ? AND is_archived = FALSE`,
+    [params.styleId, params.userId],
+  );
+  if (!style) throw Object.assign(new Error('Active style recipe not found'), { status: 404 });
+
+  const ts = now();
+  await tx.run(`UPDATE projects SET pinned_style_profile_id = NULL, updated_at = ? WHERE id = ? AND user_id = ?`, [
+    ts,
+    proj.id,
+    params.userId,
+  ]);
+  await tx.run(
+    `UPDATE em_style_recipes SET project_id = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+    [proj.id, ts, style.id, params.userId],
+  );
+
+  return tx.get<any>(`SELECT * FROM em_style_recipes WHERE id = ? AND user_id = ?`, [style.id, params.userId]);
 }
 
 export async function cloneStyleRecipeTx(

@@ -1,12 +1,51 @@
 import { z } from 'zod';
 import { now, uid, withTransaction, type TxClient } from '../../db.ts';
 import { sha256Canonical } from '../canonical-hash.ts';
+import { BILLING_COMMERCIAL_CONFIGURED, getCreditBalanceTx } from '../credits.ts';
+import { getDailyTtsUsageTx } from './voiceover.ts';
 import { CLOUD_RENDER_WORKER_CONFIGURED, RENDERING_UNAVAILABLE_MESSAGE } from '../render-capability.ts';
 import { executeBoundedAgentTx, type AgentName } from './agents.ts';
-import { runEvidenceBackedResearchTx } from './research.ts';
-import { generateStructuredScriptTx } from './scripts.ts';
-import { generateStoryboardTx } from './storyboard-graph.ts';
-import { upsertAssetMetadataTx } from './visuals-assets.ts';
+import {
+  executeResearchExternal,
+  prepareResearchRunTx,
+  runEvidenceBackedResearchTx,
+  type ExternalResearchExecutionResult,
+  type PreparedResearchRun,
+} from './research.ts';
+import {
+  DURATION_PRESETS,
+  WRITING_STYLE_CATALOG,
+  calibrateScriptLength,
+  computeScriptRevisionDiff,
+  generateStructuredScriptTx,
+  prepareScriptGenerationTx,
+  executeScriptWriterExternal,
+  type ExternalScriptWriterOutput,
+  type PreparedScriptGeneration,
+} from './scripts.ts';
+import {
+  ELEVENLABS_MODEL_CAPABILITIES,
+  listElevenLabsVoices,
+} from './voiceover.ts';
+import { generateStoryboardOutsideTx, generateStoryboardTx, computeExecutionLevels, computeStoryboardRevisionDiff } from './storyboard-graph.ts';
+import {
+  PLATFORM_EXPORT_CONFIGS,
+  formatPlatformExportRecord,
+  getRenderMonitorDashboardTx,
+  getTimelineStateWithCursorTx,
+  runRenderPreflightTx,
+} from './timeline-exports.ts';
+import {
+  ASSET_CATEGORIES,
+  COPYRIGHT_SAFEGUARD_NOTICE,
+  listAssetsWithUsageTx,
+  upsertAssetMetadataTx,
+  VISUAL_APPLICATION_MODES,
+  visualProfileToEditAst,
+} from './visuals-assets.ts';
+import { loadPinnedReStyleForProjectTx } from '../reverse-engineering/foundry-service.ts';
+import { buildServerCreateGenerativeArtifacts } from '../generative-ui.ts';
+import { SUGGESTED_NICHES, computeBrandRevisionDiff } from './brand.ts';
 import type { AssistantResponder, ResponderContext, ResponderResult } from '../assistant-responder.ts';
 
 function wpmForLang(lang: string): number {
@@ -43,19 +82,52 @@ export interface ResolvedCreateContext {
   project: { id: string; name: string; format: string; language: string; aspect_ratio: string } | null;
   brandProfile: { id: string; name: string; niche: string; status: string; approved_revision_id: string | null } | null;
   activeCampaign: { id: string; title: string; niche?: string; primary_platform: string } | null;
+  campaignsCount: number;
   ideasCount: number;
   selectedIdea: { id: string; title: string; status: string } | null;
   writingStyle: { id: string; name: string; base_style: string } | null;
   latestScript: { id: string; title: string; actual_count: number; target_count: number; version: number } | null;
-  latestScriptRevision: { id: string; revision_number: number; qa_status: string; is_approved: boolean; content_hash: string } | null;
-  latestVoiceover: { id: string; status: string; voice_name: string; measured_duration_sec: number } | null;
+  latestScriptRevision: { id: string; revision_number: number; qa_status: string; is_approved: boolean; content_hash: string; target_duration_sec?: number | null } | null;
+  latestVoiceover: { id: string; status: string; voice_name: string; voice_id?: string; model_id?: string; qa_status?: string; combined_asset_id?: string | null; content_hash?: string; measured_duration_sec: number } | null;
   visualStyle: { id: string; name: string; is_approved: boolean } | null;
+  pinnedReStyle: {
+    id: string;
+    name: string;
+    productionType: string | null;
+    revisionNumber: number;
+    contentHash: string;
+    tempo: string;
+    palette: Array<{ hex: string; share: number }>;
+  } | null;
+  availableReStyles: Array<{
+    id: string;
+    name: string;
+    productionType: string | null;
+    preferredTargetMode: string | null;
+    revisionNumber: number;
+    contentHash: string;
+  }>;
   storyboard: { id: string; status: string; current_revision_id: string | null; approved_revision_id: string | null } | null;
   latestApproval: { id: string; plan_id: string; plan_revision_id: string; plan_hash: string; approval_status: string } | null;
   latestRenderJob: { id: string; status: string; progress: number; stage: string | null } | null;
   timeline: { id: string; current_revision_id: string | null; duration_ms: number } | null;
   exportsCount: number;
   currentStage: string;
+  quotaAndEstimate?: {
+    isEstimate: boolean;
+    billingCommercialConfigured: boolean;
+    availableCredits: number;
+    reservedCredits: number;
+    aiTokensUsedToday: number;
+    aiDailyTokenLimit: number;
+    ttsCharsUsedToday: number;
+    ttsDailyCharLimit: number;
+    storageBytesUsed: number;
+    storageQuotaBytes: number;
+    activeRenders: number;
+    maxConcurrentRenders: number;
+    note: string;
+  };
 }
 
 export interface CreateProposedAction {
@@ -63,7 +135,7 @@ export interface CreateProposedAction {
   intent: CreateIntentType;
   title: string;
   description: string;
-  studioTab: string;
+  studioTab?: string;
   endpoint: string;
   method: 'POST' | 'PATCH' | 'GET';
   payload: Record<string, unknown>;
@@ -106,6 +178,7 @@ export async function resolveCreateContextTx(
     ? await tx.get<any>(`SELECT id, title, niche, primary_platform FROM cm_campaigns WHERE user_id = ? AND (project_id = ? OR project_id IS NULL) ORDER BY updated_at DESC LIMIT 1`, [userId, pid])
     : await tx.get<any>(`SELECT id, title, niche, primary_platform FROM cm_campaigns WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1`, [userId]);
 
+  const campaignsCountRow = await tx.get<{ c: number }>(`SELECT COUNT(*)::int AS c FROM cm_campaigns WHERE user_id = ?`, [userId]);
   const ideasCountRow = await tx.get<{ c: number }>(`SELECT COUNT(*)::int AS c FROM cm_research_ideas WHERE user_id = ?`, [userId]);
   const selectedIdea = await tx.get<any>(
     `SELECT id, title, status FROM cm_research_ideas WHERE user_id = ? AND status IN ('SELECTED', 'IN_PRODUCTION', 'SAVED') ORDER BY updated_at DESC LIMIT 1`,
@@ -120,14 +193,45 @@ export async function resolveCreateContextTx(
     ? await tx.get<any>(`SELECT id, title, actual_count, target_count, version FROM scripts WHERE project_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 1`, [pid, userId])
     : null;
   const latestScriptRevision = latestScript
-    ? await tx.get<any>(`SELECT id, revision_number, qa_status, is_approved, content_hash FROM cm_script_revisions WHERE script_id = ? AND user_id = ? ORDER BY revision_number DESC LIMIT 1`, [latestScript.id, userId])
+    ? await tx.get<any>(`SELECT id, revision_number, qa_status, is_approved, content_hash, target_duration_sec FROM cm_script_revisions WHERE script_id = ? AND user_id = ? ORDER BY revision_number DESC LIMIT 1`, [latestScript.id, userId])
     : null;
   const latestVoiceover = pid
-    ? await tx.get<any>(`SELECT id, status, voice_name, measured_duration_sec FROM cm_voiceover_sessions WHERE project_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 1`, [pid, userId])
+    ? await tx.get<any>(`SELECT id, status, voice_name, voice_id, model_id, qa_status, combined_asset_id, content_hash, measured_duration_sec FROM cm_voiceover_sessions WHERE project_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 1`, [pid, userId])
     : null;
   const visualStyle = pid
     ? await tx.get<any>(`SELECT id, name, is_approved FROM cm_visual_style_profiles WHERE user_id = ? AND (project_id = ? OR project_id IS NULL) ORDER BY updated_at DESC LIMIT 1`, [userId, pid])
     : null;
+  const pinnedRe = await loadPinnedReStyleForProjectTx(tx, userId, pid);
+  const reStyleRows = pid
+    ? await tx.all<any>(
+        `SELECT sp.id, sp.name, sp.production_type, sp.preferred_target_mode,
+                r.revision_number, r.content_hash
+         FROM re_style_profiles sp
+         LEFT JOIN re_style_profile_revisions r ON r.id = COALESCE(sp.approved_revision_id, sp.current_revision_id)
+         WHERE sp.user_id = ? AND sp.is_archived = FALSE
+           AND (sp.project_id = ? OR sp.project_id IS NULL)
+         ORDER BY sp.updated_at DESC
+         LIMIT 5`,
+        [userId, pid],
+      )
+    : await tx.all<any>(
+        `SELECT sp.id, sp.name, sp.production_type, sp.preferred_target_mode,
+                r.revision_number, r.content_hash
+         FROM re_style_profiles sp
+         LEFT JOIN re_style_profile_revisions r ON r.id = COALESCE(sp.approved_revision_id, sp.current_revision_id)
+         WHERE sp.user_id = ? AND sp.is_archived = FALSE
+         ORDER BY sp.updated_at DESC
+         LIMIT 5`,
+        [userId],
+      );
+  const availableReStyles = reStyleRows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    productionType: row.production_type ?? null,
+    preferredTargetMode: row.preferred_target_mode ?? null,
+    revisionNumber: Number(row.revision_number ?? 1),
+    contentHash: String(row.content_hash ?? ''),
+  }));
   const storyboard = pid
     ? await tx.get<any>(`SELECT id, status, current_revision_id, approved_revision_id FROM cm_storyboards WHERE project_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 1`, [pid, userId])
     : null;
@@ -162,10 +266,48 @@ export async function resolveCreateContextTx(
   else if (latestScriptRevision || latestScript) currentStage = 'script_studio';
   else if (brandProfile) currentStage = 'research_and_brief';
 
+  let quotaAndEstimate: ResolvedCreateContext['quotaAndEstimate'] = undefined;
+  try {
+    const tokRow = await tx.get<{ total_tokens: number }>(
+      `SELECT COALESCE(SUM(tokens_used), 0)::int AS total_tokens FROM cm_agent_executions WHERE user_id = ? AND created_at >= NOW() - INTERVAL '24 hours'`,
+      [userId],
+    );
+    const storageRow = await tx.get<{ total_bytes: number | string }>(
+      `SELECT COALESCE(SUM(size), 0) AS total_bytes FROM project_assets WHERE user_id = ?`,
+      [userId],
+    );
+    const rndRow = await tx.get<{ c: number | string }>(
+      `SELECT COUNT(*)::int AS c FROM render_jobs WHERE user_id = ? AND status IN ('queued','validating','preparing','aligning','planning','storyboarding','rendering','mixing','mastering','quality_checking','uploading')`,
+      [userId],
+    );
+    const tts = await getDailyTtsUsageTx(tx, userId);
+    const bal = await getCreditBalanceTx(tx, userId);
+    quotaAndEstimate = {
+      isEstimate: true,
+      billingCommercialConfigured: BILLING_COMMERCIAL_CONFIGURED,
+      availableCredits: Number(bal.available_balance ?? 0),
+      reservedCredits: Number(bal.reserved_balance ?? 0),
+      aiTokensUsedToday: Number(tokRow?.total_tokens ?? 0),
+      aiDailyTokenLimit: Number.parseInt(process.env.CREATE_MODE_MAX_DAILY_TOKENS || '250000', 10),
+      ttsCharsUsedToday: tts.charsUsedToday,
+      ttsDailyCharLimit: tts.dailyLimitChars,
+      storageBytesUsed: Number(storageRow?.total_bytes ?? 0),
+      storageQuotaBytes: Number.parseInt(process.env.CREATE_MODE_MAX_USER_STORAGE_BYTES || String(500 * 1024 * 1024), 10),
+      activeRenders: Number(rndRow?.c ?? 0),
+      maxConcurrentRenders: Number.parseInt(process.env.MAX_ACTIVE_RENDERS_PER_USER || '4', 10),
+      note: BILLING_COMMERCIAL_CONFIGURED
+        ? 'Usage estimate before settlement.'
+        : 'Estimated usage counters only; commercial pricing/settlement awaits approved schedule.',
+    };
+  } catch {
+    quotaAndEstimate = undefined;
+  }
+
   return {
     project,
     brandProfile,
     activeCampaign,
+    campaignsCount: Number(campaignsCountRow?.c ?? 0),
     ideasCount: Number(ideasCountRow?.c ?? 0),
     selectedIdea,
     writingStyle,
@@ -173,12 +315,25 @@ export async function resolveCreateContextTx(
     latestScriptRevision: latestScriptRevision ? { ...latestScriptRevision, is_approved: Boolean(latestScriptRevision.is_approved) } : null,
     latestVoiceover,
     visualStyle: visualStyle ? { ...visualStyle, is_approved: Boolean(visualStyle.is_approved) } : null,
+    pinnedReStyle: pinnedRe
+      ? {
+          id: pinnedRe.style.id,
+          name: pinnedRe.style.name,
+          productionType: pinnedRe.style.production_type ?? null,
+          revisionNumber: pinnedRe.revision.revision_number,
+          contentHash: pinnedRe.revision.content_hash,
+          tempo: pinnedRe.editAst.pacing.tempo,
+          palette: pinnedRe.editAst.color.palette,
+        }
+      : null,
+    availableReStyles,
     storyboard,
     latestApproval,
     latestRenderJob,
     timeline,
     exportsCount: Number(exportsCountRow?.c ?? 0),
     currentStage,
+    quotaAndEstimate,
   };
 }
 
@@ -210,15 +365,15 @@ export function classifyCreatePrompt(rawPrompt: string): {
 
   for (const clause of clauses.length > 0 ? clauses : [prompt]) {
     const cl = clause.toLowerCase();
-    if (/(?:find|research|discover|trending|trend|topics?|ideas?|content gaps?|competitor)/i.test(cl)) {
-      pushUnique('research_topics');
-    } else if (/(?:select|choose|pick|save).*(?:idea|topic)|idea\s*#?\d+/i.test(cl)) {
+    if (/(?:select|choose|pick|save).*(?:idea|topic)|idea\s*#?\d+/i.test(cl)) {
       pushUnique('idea_select');
+    } else if (/(?:find|research|discover|trending|trend|topics?|ideas?|content gaps?|competitor)/i.test(cl)) {
+      pushUnique('research_topics');
     } else if (/(?:brand profile|brand identity|analyze brand|niche|brand guide|company profile|brand voice)/i.test(cl)) {
       pushUnique('brand_intelligence');
     } else if (/(?:campaign brief|create brief|video brief|campaign plan)/i.test(cl)) {
       pushUnique('campaign_brief');
-    } else if (/(?:writing style|writing direction|style profile|tone of voice)/i.test(cl)) {
+    } else if (/(?:writing style|writing direction|style profile|tone of voice|calibrate.*script|word count target|words per minute|\bwpm\b|pause intensity)/i.test(cl)) {
       pushUnique('writing_style');
     } else if (/(?:approve|lock).*(?:script)/i.test(cl)) {
       pushUnique('script_approve');
@@ -321,6 +476,30 @@ export async function runCreateModeOrchestratorTx(
     prompt: string;
     attachments?: string[];
     attachmentRoles?: Record<string, string>;
+    attachmentRightsConfirmed?: Record<string, boolean>;
+    preGeneratedScript?: {
+      prepared: PreparedScriptGeneration;
+      externalOutput: ExternalScriptWriterOutput;
+    } | null;
+    preComputedResearch?: {
+      prep: PreparedResearchRun;
+      ext: ExternalResearchExecutionResult;
+    } | null;
+    preGeneratedStoryboard?: {
+      storyboardId: string;
+      revisionId: string;
+      planRevisionId: string;
+      planHash: string;
+      hierarchy: any;
+      qaReport?: any;
+      generationSource?: string;
+      source?: string;
+    } | null;
+    preFetchedVoiceCatalog?: {
+      configured: boolean;
+      voices: any[];
+      message?: string;
+    } | null;
     selectionContext?: Record<string, unknown>;
     aspectRatio?: string;
     autoExecuteSafeActions?: boolean;
@@ -342,7 +521,14 @@ export async function runCreateModeOrchestratorTx(
   activeAbortControllers.set(runId, controller);
 
   try {
-    // Register any attached assets from Composer into project asset metadata safely
+    const unconfirmedRightsAssets: Array<{
+      assetId: string;
+      name: string;
+      kind: string;
+      category: string;
+    }> = [];
+
+    // Register any attached assets from Composer into project asset metadata without auto-forging rights confirmation
     if (params.attachments && params.attachments.length > 0) {
       for (const assetId of params.attachments) {
         const asset = await tx.get<any>(`SELECT id, kind, original_name FROM project_assets WHERE id = ? AND user_id = ?`, [assetId, params.userId]);
@@ -354,12 +540,21 @@ export async function runCreateModeOrchestratorTx(
               : asset.kind === 'reference_image'
                 ? 'images'
                 : 'other';
+          const rightsConfirmed = Boolean(params.attachmentRightsConfirmed?.[asset.id]);
+          if (!rightsConfirmed) {
+            unconfirmedRightsAssets.push({
+              assetId: asset.id,
+              name: String(asset.original_name || asset.id),
+              kind: String(asset.kind || 'other'),
+              category: cat,
+            });
+          }
           await upsertAssetMetadataTx(tx, {
             userId: params.userId,
             assetId: asset.id,
             category: cat,
             displayName: asset.original_name,
-            rightsConfirmed: true,
+            rightsConfirmed,
           }).catch(() => {});
         }
       }
@@ -426,6 +621,7 @@ export async function runCreateModeOrchestratorTx(
             requestedCount,
             platform: researchPlatform,
             enableNetworkSignals: false,
+            preComputed: params.preComputedResearch ?? undefined,
           }).catch(() => null);
           if (researchOut && Array.isArray(researchOut.ideas)) {
             executedResearch = true;
@@ -436,8 +632,8 @@ export async function runCreateModeOrchestratorTx(
                 id: idea.id,
                 title: idea.title,
                 angle: idea.original_angle || '',
-                score: Number(idea.final_score ?? 0),
-                evidenceSource: idea.evidence_source || 'Public signals + brand gap synthesis',
+                score: Number(idea.scores?.overall ?? 0),
+                evidenceSource: idea.scores?.rationale || 'Public signals + brand gap synthesis',
                 status: idea.status,
               })),
             };
@@ -453,7 +649,6 @@ export async function runCreateModeOrchestratorTx(
           description: niche
             ? `Consult public topic signals for "${niche}" with evidence logs, duplicate checks, and multi-agent scoring.`
             : `Run multi-agent topic discovery from your prompt with transparent evidence & source dates.`,
-          studioTab: 'research',
           endpoint: '/api/create/research/run',
           method: 'POST',
           payload: {
@@ -473,22 +668,45 @@ export async function runCreateModeOrchestratorTx(
         if (!executedResearch) {
           lines.push(`- **Research:** Ready to run bounded research (${requestedCount} topics${niche ? ` in "${niche}"` : ''}) with transparent source evidence and no fabricated analytics.`);
         }
-        suggestedActions.push('Write a script for the top idea', 'Open Create Studio');
+        suggestedActions.push('Write a script for the top idea', 'Review campaign brief');
       } else if (intent === 'idea_select') {
-        const latestIdeas = await tx.all<any>(
-          `SELECT id, title, status, final_score FROM cm_research_ideas WHERE user_id = ? ORDER BY created_at DESC LIMIT 5`,
-          [params.userId],
-        );
-        const targetIdea = latestIdeas[0];
+        const latestIdeas = pid
+          ? await tx.all<any>(
+              `SELECT id, title, status, scores_json, created_at FROM cm_research_ideas WHERE user_id = ? AND (project_id = ? OR project_id IS NULL) ORDER BY created_at DESC LIMIT 15`,
+              [params.userId, pid],
+            )
+          : await tx.all<any>(
+              `SELECT id, title, status, scores_json, created_at FROM cm_research_ideas WHERE user_id = ? ORDER BY created_at DESC LIMIT 15`,
+              [params.userId],
+            );
+        const parseScore = (row: any) => {
+          const parsedObj =
+            typeof row.scores_json === 'string'
+              ? (() => { try { return JSON.parse(row.scores_json); } catch { return {}; } })()
+              : (row.scores_json ?? {});
+          return { parsedObj, overall: Number(parsedObj?.overall ?? 0) };
+        };
+        const sortedIdeas = [...latestIdeas].sort((a, b) => parseScore(b).overall - parseScore(a).overall);
+        const targetIdea = sortedIdeas[0];
         if (!targetIdea) {
           clarifyingQuestions.push('No researched ideas exist yet. Tell me a niche or ask to research topics first.');
         } else {
+          const { overall } = parseScore(targetIdea);
+          let executedSelect = false;
+          if (params.autoExecuteSafeActions) {
+            await tx.run(
+              `UPDATE cm_research_ideas SET status = 'SELECTED', updated_at = ? WHERE id = ? AND user_id = ?`,
+              [now(), targetIdea.id, params.userId],
+            );
+            executedSelect = true;
+            context = await resolveCreateContextTx(tx, params.userId, pid);
+            executedResults.selectedIdea = { id: targetIdea.id, title: targetIdea.title, score: overall };
+          }
           proposedActions.push({
             id: uid('act'),
             intent,
-            title: `Select idea "${targetIdea.title}"`,
+            title: executedSelect ? `Selected "${targetIdea.title}"` : `Select idea "${targetIdea.title}"`,
             description: 'Marks this idea as active campaign selection for brief and script generation.',
-            studioTab: 'research',
             endpoint: `/api/create/ideas/${targetIdea.id}`,
             method: 'PATCH',
             payload: { status: 'SELECTED', projectId: pid || null },
@@ -497,8 +715,13 @@ export async function runCreateModeOrchestratorTx(
             willChange: [`Mark "${targetIdea.title}" as SELECTED`],
             willRemainUnchanged: ['Other saved research ideas'],
             requiresApprovalAfter: false,
+            status: executedSelect ? 'executed' : 'ready',
           });
-          lines.push(`- **Idea Selection:** Ready to select **"${targetIdea.title}"** (score ${Number(targetIdea.final_score ?? 0).toFixed(1)}).`);
+          lines.push(
+            executedSelect
+              ? `- **Idea Selected:** Marked **"${targetIdea.title}"** (score ${overall.toFixed(2)}) as \`SELECTED\`.`
+              : `- **Idea Selection:** Ready to select **"${targetIdea.title}"** (score ${overall.toFixed(2)}).`,
+          );
         }
       } else if (intent === 'brand_intelligence') {
         proposedActions.push({
@@ -506,9 +729,8 @@ export async function runCreateModeOrchestratorTx(
           intent,
           title: 'Update or inspect Brand Intelligence profile',
           description: context.brandProfile
-            ? `Open "${context.brandProfile.name}" (v1+ revisions & verified evidence fields).`
+            ? `Review "${context.brandProfile.name}" (v1+ revisions & verified evidence fields).`
             : 'Create a structured Brand Intelligence profile from your niche, documents, media, or website URL.',
-          studioTab: 'brand',
           endpoint: '/api/create/brand-profiles',
           method: 'POST',
           payload: { name: context.project?.name || 'Primary Brand', niche: parsed.nicheHint || '' },
@@ -519,14 +741,13 @@ export async function runCreateModeOrchestratorTx(
           requiresApprovalAfter: true,
         });
         lines.push(`- **Brand Intelligence:** ${context.brandProfile ? `Loaded profile "${context.brandProfile.name}" (${context.brandProfile.status}).` : 'No brand profile yet — you can upload docs, logos, URLs, or set a niche without blocking other tasks.'}`);
-        suggestedActions.push('Open Brand Intelligence');
+        suggestedActions.push('Inspect brand profile in chat');
       } else if (intent === 'campaign_brief') {
         proposedActions.push({
           id: uid('act'),
           intent,
           title: 'Create Campaign & Video Brief',
           description: 'Capture audience, platform target, aspect ratio, writing direction, and target duration.',
-          studioTab: 'research',
           endpoint: '/api/create/campaigns',
           method: 'POST',
           payload: {
@@ -548,7 +769,6 @@ export async function runCreateModeOrchestratorTx(
           intent,
           title: 'Analyze or select Writing Style Profile',
           description: 'Do you have a script or narration whose writing style you like? You can paste, upload, or pick a curated style without copying copyrighted wording.',
-          studioTab: 'script',
           endpoint: '/api/create/writing-styles',
           method: 'POST',
           payload: { name: 'Custom Hybrid Style', customDirection: params.prompt },
@@ -559,7 +779,7 @@ export async function runCreateModeOrchestratorTx(
           requiresApprovalAfter: false,
         });
         lines.push('- **Writing Style:** Do you have a script or narration whose writing style you like? You can also choose recommended styles or enter custom direction.');
-        suggestedActions.push('Open Script Studio', 'Choose recommended writing style');
+        suggestedActions.push('Draft script in chat', 'Choose recommended writing style');
       } else if (intent === 'script_generate') {
         const targetWords = parsed.wordCountTarget ?? (parsed.durationSecTarget ? Math.round((parsed.durationSecTarget / 60) * expectedWpm) : 140);
         const estSec = parsed.durationSecTarget ?? Math.max(15, Math.round((targetWords / expectedWpm) * 60));
@@ -572,34 +792,41 @@ export async function runCreateModeOrchestratorTx(
             targetWordCount: targetWords,
             targetDurationSec: estSec,
             language: lang,
+            preComputedOutput: params.preGeneratedScript?.externalOutput,
           }).catch(() => null);
           if (genOut && !('blocked' in genOut && genOut.blocked)) {
             scriptDrafted = true;
             const g: any = genOut;
             context = await resolveCreateContextTx(tx, params.userId, pid);
+            const scriptIdResolved = g.scriptId || g.script?.id || context.latestScript?.id;
+            const revIdResolved = g.revisionId || g.revision?.id || context.latestScriptRevision?.id;
+            const revNumResolved = g.revisionNumber ?? g.revision?.revision_number ?? 1;
+            const actualCountResolved = g.actualWords ?? g.script?.actual_count ?? context.latestScript?.actual_count ?? 0;
+            const targetCountResolved = g.calibration?.targetWordCount ?? g.script?.target_count ?? targetWords;
+            const qaStatusResolved = g.qaReport?.overallStatus ?? g.qa?.status ?? 'passed';
+            const contentHashResolved = g.contentHash || g.revision?.content_hash || context.latestScriptRevision?.content_hash;
             executedResults.script = {
-              scriptId: g.script?.id,
-              title: g.script?.title || 'Draft Script',
-              revisionId: g.revision?.id,
-              revisionNumber: g.revision?.revision_number ?? 1,
-              actualCount: g.script?.actual_count ?? 0,
-              targetCount: g.script?.target_count ?? targetWords,
-              qaStatus: g.qa?.status ?? 'passed',
-              qaWarnings: g.qa?.warnings ?? [],
+              scriptId: scriptIdResolved,
+              title: g.title || g.script?.title || 'Draft Script',
+              revisionId: revIdResolved,
+              revisionNumber: revNumResolved,
+              actualCount: actualCountResolved,
+              targetCount: targetCountResolved,
+              qaStatus: qaStatusResolved,
+              qaWarnings: g.qaReport?.checks?.filter((c: any) => c.status !== 'PASS') ?? g.qa?.warnings ?? [],
               approved: false,
               segments: Array.isArray(g.segments) ? g.segments.slice(0, 6) : [],
             };
             proposedActions.push({
               id: uid('act'),
               intent: 'script_approve',
-              title: `Approve Script Revision #${executedResults.script.revisionNumber} (${executedResults.script.actualCount}w)`,
+              title: `Approve Script Revision #${revNumResolved} (${actualCountResolved}w)`,
               description: 'Locks content SHA-256 hash so voiceover and production graph compilation can proceed.',
-              studioTab: 'script',
-              endpoint: `/api/create/scripts/${executedResults.script.scriptId}/approve`,
+              endpoint: `/api/create/scripts/${scriptIdResolved}/approve`,
               method: 'POST',
               payload: {
-                revisionId: executedResults.script.revisionId,
-                contentHash: g.revision?.content_hash || context.latestScriptRevision?.content_hash,
+                revisionId: revIdResolved,
+                contentHash: contentHashResolved,
               },
               requiresConfirmation: true,
               estimatedCreditCost: 0,
@@ -621,7 +848,6 @@ export async function runCreateModeOrchestratorTx(
             description: context.latestScript
               ? `Create a new script revision (~${targetWords} words) calibrated to ${expectedWpm} WPM.`
               : `Draft a multi-segment narration script (${targetWords} words @ ${expectedWpm} WPM) with separate QA validation.`,
-            studioTab: 'script',
             endpoint: '/api/create/scripts/generate',
             method: 'POST',
             payload: {
@@ -651,7 +877,6 @@ export async function runCreateModeOrchestratorTx(
             intent: 'script_approve',
             title: `Approve Script Revision #${context.latestScriptRevision.revision_number}`,
             description: `Approve SHA-256 hash (${context.latestScriptRevision.content_hash.slice(0, 12)}...) for "${context.latestScript.title}".`,
-            studioTab: 'script',
             endpoint: `/api/create/scripts/${context.latestScript.id}/approve`,
             method: 'POST',
             payload: {
@@ -675,7 +900,6 @@ export async function runCreateModeOrchestratorTx(
             intent,
             title: `Propose script edit (${parsed.scriptEditOperation || 'editorial revision'})`,
             description: `Target "${context.latestScript.title}" as a non-destructive new revision preserving word/duration metrics.`,
-            studioTab: 'script',
             endpoint: `/api/create/scripts/${context.latestScript.id}/composer-edit`,
             method: 'POST',
             payload: { instruction: params.prompt, operation: parsed.scriptEditOperation || 'editorial_patch' },
@@ -687,18 +911,17 @@ export async function runCreateModeOrchestratorTx(
           });
           lines.push(`- **Script Edit Proposal:** Prepared a targeted revision on "${context.latestScript.title}" (${context.latestScript.actual_count} words) with preview before applying.`);
         }
-        suggestedActions.push('Preview proposed script diff', 'Open Script Studio');
+        suggestedActions.push('Preview proposed script diff', 'Approve script revision in chat');
       } else if (intent === 'voiceover_generate') {
         if (!context.latestScriptRevision?.is_approved) {
-          lines.push('- **Voiceover Studio (Gated):** Final production voiceovers require an explicitly approved script revision hash. Open Script Studio to review & approve your script, or audition voice previews first.');
-          suggestedActions.push('Approve script in Script Studio', 'Audition ElevenLabs voices');
+          lines.push('- **Voiceover (Gated):** Final production voiceovers require an explicitly approved script revision hash. Approve your script revision right here in chat, or audition voice previews first.');
+          suggestedActions.push('Approve script revision in chat', 'Audition ElevenLabs voices');
         } else {
           proposedActions.push({
             id: uid('act'),
             intent,
             title: 'Configure & synthesize ElevenLabs Voiceover',
             description: `Generate aligned speech for approved script rev #${context.latestScriptRevision.revision_number} (${context.latestScriptRevision.content_hash.slice(0, 12)}...).`,
-            studioTab: 'voiceover',
             endpoint: '/api/create/voiceover/sessions',
             method: 'POST',
             payload: {
@@ -714,34 +937,60 @@ export async function runCreateModeOrchestratorTx(
           });
           lines.push(`- **Voiceover Ready:** Approved script revision #${context.latestScriptRevision.revision_number} is verified. Ready to configure voice delivery & generate speech.`);
         }
-      } else if (intent === 'visual_reference' || intent === 'asset_library') {
-        const studioTab = intent === 'asset_library' ? 'assets' : 'references';
+      } else if (intent === 'visual_reference') {
         proposedActions.push({
           id: uid('act'),
           intent,
-          title: intent === 'asset_library' ? 'Open Asset & Character Library' : 'Analyze Visual Reference & Style Profile',
-          description: intent === 'asset_library'
-            ? 'Manage categorized project assets, licensing, checksums, and canonical characters.'
-            : 'Extract color, camera, lighting, typography, and motion rules into an editable Visual Style Profile.',
-          studioTab,
-          endpoint: intent === 'asset_library' ? `/api/create/assets?projectId=${pid}` : '/api/create/visual-styles',
+          title: context.visualStyle ? 'Inspect or refine Visual Style Profile' : 'Analyze Visual Reference & Style Profile',
+          description:
+            'Extract color, camera, lighting, typography, and motion rules into an editable, versioned Visual Style Profile (Faithful / Enhanced Cinematic / Original FRAMORA).',
+          endpoint: '/api/create/visual-styles',
+          method: 'POST',
+          payload: {
+            projectId: pid || null,
+            name: `${context.project?.name || 'Project'} Visual Direction`,
+            applicationMode: 'enhanced_cinematic',
+            rightsConfirmed: Boolean(params.attachmentRightsConfirmed && Object.values(params.attachmentRightsConfirmed).some(Boolean)),
+          },
+          requiresConfirmation: false,
+          estimatedCreditCost: 0,
+          willChange: ['Analyze authorized reference media outside DB TX and create versioned Visual Style Profile'],
+          willRemainUnchanged: ['Third-party footage pixels are never copied; prior approved production plans stay locked'],
+          requiresApprovalAfter: true,
+        });
+        lines.push(
+          context.visualStyle
+            ? `- **Visual Reference Intelligence:** "${context.visualStyle.name}" (${context.visualStyle.is_approved ? 'Approved' : 'Draft'}) is loaded below for editing, RE bridging, QA inspection, or hash approval.`
+            : '- **Visual Reference Intelligence:** Attach reference video/image/audio or bridge a Reverse Engineering style profile inside the Visual Style Studio card below (explicit rights confirmation required).',
+        );
+        suggestedActions.push('Approve Visual Style Profile', 'Import RE Style Profile', 'Open 12-Category Asset Library');
+      } else if (intent === 'asset_library') {
+        proposedActions.push({
+          id: uid('act'),
+          intent,
+          title: 'Manage 12-Category Asset & Canonical Character Library',
+          description: 'Upload, categorize, verify SHA-256 checksums, replace cleanly, and audit canonical Character Sheet continuity in chat.',
+          endpoint: `/api/create/assets?projectId=${pid}`,
           method: 'GET',
           payload: { projectId: pid },
           requiresConfirmation: false,
           estimatedCreditCost: 0,
-          willChange: ['Inspect or create versioned visual/character configuration'],
-          willRemainUnchanged: ['Existing approved production renders'],
+          willChange: ['Inspect/manage 12-category assets and versioned character sheets'],
+          willRemainUnchanged: ['Existing approved production renders remain pinned to approved character revisions'],
           requiresApprovalAfter: true,
         });
-        lines.push(`- **${intent === 'asset_library' ? 'Asset & Character Library' : 'Visual Reference Intelligence'}:** Ready with rights confirmation & versioned profiles.`);
+        lines.push('- **Asset & Character Library:** Interactive 12-category asset browser, checksum/rights verifier, and canonical Character Sheet continuity auditor opened below.');
+        suggestedActions.push('Verify asset checksums', 'Create canonical Character Sheet', 'Generate Storyboard');
       } else if (intent === 'storyboard_generate' || intent === 'storyboard_edit') {
         let storyboardGenerated = false;
         if (intent === 'storyboard_generate' && params.autoExecuteSafeActions && pid) {
-          const sbOut = await generateStoryboardTx(tx, {
-            userId: params.userId,
-            projectId: pid,
-            scriptRevisionId: context.latestScriptRevision?.id ?? null,
-          }).catch(() => null);
+          const sbOut = params.preGeneratedStoryboard
+            ? params.preGeneratedStoryboard
+            : await generateStoryboardTx(tx, {
+                userId: params.userId,
+                projectId: pid,
+                scriptRevisionId: context.latestScriptRevision?.id ?? null,
+              }).catch(() => null);
           if (sbOut) {
             storyboardGenerated = true;
             context = await resolveCreateContextTx(tx, params.userId, pid);
@@ -751,11 +1000,18 @@ export async function runCreateModeOrchestratorTx(
             executedResults.storyboard = {
               storyboardId: sbOut.storyboardId,
               revisionId: sbOut.revisionId,
+              planRevisionId: sbOut.planRevisionId,
+              planHash: sbOut.planHash,
               revisionNumber: 1,
               scenesCount: flatScenes.length,
               scenes: flatScenes.slice(0, 6),
+              source:
+                'generationSource' in sbOut
+                  ? sbOut.generationSource
+                  : (sbOut as any).source ?? 'deterministic_grounded',
             };
             lines.push(`- **Storyboard Generated (${executedResults.storyboard.scenesCount} scenes · Rev #${executedResults.storyboard.revisionNumber}):** Compiled structured Sequence -> Scene -> Shot breakdown cleanly.`);
+            suggestedActions.push('Lock scene 1', 'Compile Production Graph', 'Approve storyboard plan');
           }
         }
         if (intent === 'storyboard_generate' && !storyboardGenerated && !context.latestScript) {
@@ -774,7 +1030,6 @@ export async function runCreateModeOrchestratorTx(
             : intent === 'storyboard_edit'
               ? `Create non-destructive storyboard patch while respecting locked scenes.`
               : 'Compile Sequence -> Scene -> Shot hierarchy from script, voiceover timings, visual style, and character refs.',
-          studioTab: 'storyboard',
           endpoint: storyboardGenerated
             ? '/api/create/graphs/compile'
             : intent === 'storyboard_edit' && context.storyboard
@@ -803,7 +1058,6 @@ export async function runCreateModeOrchestratorTx(
             intent: 'plan_approve',
             title: 'Approve Storyboard & Lock Production Revision Hash',
             description: 'Explicitly approves the exact revision hash required for deterministic rendering.',
-            studioTab: 'storyboard',
             endpoint: `/api/create/storyboards/${context.storyboard.id}/approve`,
             method: 'POST',
             payload: { revisionId: context.storyboard.current_revision_id, note: 'Approved from Composer chat' },
@@ -825,13 +1079,13 @@ export async function runCreateModeOrchestratorTx(
           description: readyApproval
             ? `Plan revision ${context.latestApproval?.plan_revision_id} is hash-approved. ${cloudStatus}.`
             : 'Deterministic rendering requires compiling the Production Graph and approving the exact plan revision hash first.',
-          studioTab: readyApproval ? 'render' : 'storyboard',
-          endpoint: readyApproval ? `/api/projects/${pid}/render` : '/api/create/graphs/compile',
+          endpoint: readyApproval ? `/api/projects/${pid}/video/render` : '/api/create/graphs/compile',
           method: 'POST',
           payload: {
             projectId: pid,
             planRevisionId: context.latestApproval?.plan_revision_id,
             planHash: context.latestApproval?.plan_hash,
+            contentHash: context.latestApproval?.plan_hash ?? '',
           },
           requiresConfirmation: true,
           estimatedCreditCost: readyApproval ? 10 : 0,
@@ -852,7 +1106,6 @@ export async function runCreateModeOrchestratorTx(
           intent,
           title: 'Propose Non-Destructive Timeline Edit & Selective Rerender',
           description: `Target active timeline selection (${params.selectionContext ? 'selection attached' : 'project timeline'}) without altering original approved render.`,
-          studioTab: 'timeline',
           endpoint: context.timeline ? `/api/create/timelines/${context.timeline.id}/composer-patch` : '/api/create/timelines/initialize',
           method: 'POST',
           payload: { projectId: pid, instruction: params.prompt, selection: params.selectionContext ?? null },
@@ -871,7 +1124,6 @@ export async function runCreateModeOrchestratorTx(
           intent,
           title: `Prepare ${platform} (${ratio}) export variant`,
           description: 'Applies smart crop/reframe (never stretched), title safe-zone adjustment, caption repositioning, and mandatory output QA.',
-          studioTab: 'exports',
           endpoint: '/api/create/exports',
           method: 'POST',
           payload: { projectId: pid, platform, aspectRatio: ratio },
@@ -896,7 +1148,18 @@ export async function runCreateModeOrchestratorTx(
     }
 
     if (suggestedActions.length === 0) {
-      suggestedActions.push('Open Create Studio', 'Find trending topics', 'Write a script');
+      suggestedActions.push('Find trending topics', 'Write a script', 'Build campaign brief');
+    }
+
+    if (context.pinnedReStyle) {
+      lines.push(
+        `- **Pinned Video Style (${context.pinnedReStyle.name} · Rev v${context.pinnedReStyle.revisionNumber}):** Script pacing, voiceover alignment, storyboard transitions, and palette will follow \`${context.pinnedReStyle.tempo}\` rules (\`${context.pinnedReStyle.contentHash.slice(0, 8)}\`).`,
+      );
+    } else if (context.availableReStyles.length > 0) {
+      const latestRe = context.availableReStyles[0];
+      lines.push(
+        `- **Available Saved Style Recipe (${latestRe.name} · v${latestRe.revisionNumber}):** Extracted in Reverse Engineering and immediately ready to apply in Create Mode.`,
+      );
     }
 
     const content = lines.join('\n');
@@ -954,6 +1217,512 @@ export async function runCreateModeOrchestratorTx(
       );
     }
 
+    let brandDetailPayload: {
+      profile: any | null;
+      revisions: any[];
+      sources: any[];
+      diff: ReturnType<typeof computeBrandRevisionDiff>;
+      suggestedNiches: string[];
+    } | null = null;
+    if (parsed.intents.includes('brand_intelligence')) {
+      if (context.brandProfile?.id) {
+        const bpFull = await tx.get<any>(
+          `SELECT * FROM cm_brand_profiles WHERE id = ? AND user_id = ?`,
+          [context.brandProfile.id, params.userId],
+        );
+        const bpRevs = await tx.all<any>(
+          `SELECT * FROM cm_brand_profile_revisions WHERE brand_profile_id = ? AND user_id = ? ORDER BY revision_number DESC LIMIT 15`,
+          [context.brandProfile.id, params.userId],
+        );
+        const bpSources = await tx.all<any>(
+          `SELECT * FROM cm_brand_sources WHERE brand_profile_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 25`,
+          [context.brandProfile.id, params.userId],
+        );
+        const diff = bpRevs.length >= 2 ? computeBrandRevisionDiff(bpRevs[1], bpRevs[0]) : [];
+        brandDetailPayload = {
+          profile: bpFull ?? context.brandProfile,
+          revisions: bpRevs,
+          sources: bpSources,
+          diff,
+          suggestedNiches: [...SUGGESTED_NICHES],
+        };
+      } else {
+        brandDetailPayload = {
+          profile: null,
+          revisions: [],
+          sources: [],
+          diff: [],
+          suggestedNiches: [...SUGGESTED_NICHES],
+        };
+      }
+    }
+
+    let researchDetailPayload: { runs: any[]; ideas: any[] } | null = null;
+    if (parsed.intents.includes('research_topics') || parsed.intents.includes('idea_select')) {
+      const runsRows = await tx.all<any>(
+        `SELECT * FROM cm_research_runs WHERE user_id = ? ORDER BY created_at DESC LIMIT 5`,
+        [params.userId],
+      );
+      const ideasRows = await tx.all<any>(
+        `SELECT * FROM cm_research_ideas WHERE user_id = ? ORDER BY updated_at DESC LIMIT 25`,
+        [params.userId],
+      );
+      researchDetailPayload = { runs: runsRows, ideas: ideasRows };
+    }
+
+    let campaignDetailPayload: { campaigns: any[]; selectedIdea: any | null } | null = null;
+    if (parsed.intents.includes('campaign_brief')) {
+      const campRows = pid
+        ? await tx.all<any>(
+            `SELECT * FROM cm_campaigns WHERE user_id = ? AND (project_id = ? OR project_id IS NULL) ORDER BY updated_at DESC LIMIT 15`,
+            [params.userId, pid],
+          )
+        : await tx.all<any>(
+            `SELECT * FROM cm_campaigns WHERE user_id = ? ORDER BY updated_at DESC LIMIT 15`,
+            [params.userId],
+          );
+      const selIdeaRow = await tx.get<any>(
+        `SELECT id, title, status FROM cm_research_ideas WHERE user_id = ? AND status = 'SELECTED' ORDER BY updated_at DESC LIMIT 1`,
+        [params.userId],
+      );
+      campaignDetailPayload = { campaigns: campRows, selectedIdea: selIdeaRow ?? null };
+    }
+
+    let writingStyleDetailPayload: {
+      catalog: any[];
+      durationPresets: any[];
+      profiles: any[];
+      calibration: ReturnType<typeof calibrateScriptLength> & { measuredAudioSec: number | null };
+    } | null = null;
+    if (
+      parsed.intents.includes('writing_style') ||
+      parsed.intents.includes('script_generate') ||
+      parsed.intents.includes('script_edit')
+    ) {
+      const wsRows = await tx.all<any>(
+        `SELECT * FROM cm_writing_style_profiles WHERE user_id = ? ORDER BY updated_at DESC LIMIT 15`,
+        [params.userId],
+      );
+      const targetDur = parsed.durationSecTarget ?? (context.latestScriptRevision?.target_duration_sec || 60);
+      const targetWords = parsed.wordCountTarget ?? undefined;
+      const cal = calibrateScriptLength({
+        language: lang,
+        targetDurationSec: targetWords ? undefined : targetDur,
+        targetWordCount: targetWords,
+      });
+      writingStyleDetailPayload = {
+        catalog: [...WRITING_STYLE_CATALOG],
+        durationPresets: [...DURATION_PRESETS],
+        profiles: wsRows,
+        calibration: {
+          ...cal,
+          measuredAudioSec:
+            context.latestVoiceover?.measured_duration_sec != null
+              ? Number(context.latestVoiceover.measured_duration_sec)
+              : null,
+        },
+      };
+    }
+
+    let scriptDetailPayload: {
+      script: any | null;
+      revisions: any[];
+      diff: ReturnType<typeof computeScriptRevisionDiff>;
+      measuredAudioSec: number | null;
+      storyboardInvalidated: boolean;
+    } | null = null;
+    if (
+      parsed.intents.includes('script_generate') ||
+      parsed.intents.includes('script_edit') ||
+      parsed.intents.includes('script_approve') ||
+      (context.latestScript && parsed.intents.includes('writing_style'))
+    ) {
+      if (context.latestScript?.id) {
+        const scrRow = await tx.get<any>(
+          `SELECT * FROM scripts WHERE id = ? AND user_id = ?`,
+          [context.latestScript.id, params.userId],
+        );
+        const scrRevs = await tx.all<any>(
+          `SELECT * FROM cm_script_revisions WHERE script_id = ? AND user_id = ? ORDER BY revision_number DESC LIMIT 15`,
+          [context.latestScript.id, params.userId],
+        );
+        const diff = scrRevs.length >= 2 ? computeScriptRevisionDiff(scrRevs[1], scrRevs[0]) : [];
+        scriptDetailPayload = {
+          script: scrRow ?? context.latestScript,
+          revisions: scrRevs,
+          diff,
+          measuredAudioSec:
+            context.latestVoiceover?.measured_duration_sec != null
+              ? Number(context.latestVoiceover.measured_duration_sec)
+              : null,
+          storyboardInvalidated: context.storyboard?.status === 'invalidated',
+        };
+      } else {
+        scriptDetailPayload = {
+          script: null,
+          revisions: [],
+          diff: [],
+          measuredAudioSec: null,
+          storyboardInvalidated: false,
+        };
+      }
+    }
+
+    let voiceoverDetailPayload: {
+      configured: boolean;
+      message?: string;
+      models: any[];
+      voices: any[];
+      sessions: any[];
+      uploadedAssets: any[];
+      scriptApproved: boolean;
+      activeScriptId: string | null;
+      activeScriptRevisionId: string | null;
+      activeScriptTitle: string | null;
+      activeScriptSampleText: string;
+      activeScriptWordCount: number;
+    } | null = null;
+    if (
+      parsed.intents.includes('voiceover_generate') ||
+      parsed.intents.includes('script_approve') ||
+      Boolean(context.latestVoiceover)
+    ) {
+      const voSessions = pid
+        ? await tx.all<any>(
+            `SELECT * FROM cm_voiceover_sessions WHERE project_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 10`,
+            [pid, params.userId],
+          )
+        : [];
+      const voAssets = pid
+        ? await tx.all<any>(
+            `SELECT id, original_name, duration, size, created_at
+             FROM project_assets
+             WHERE project_id = ? AND user_id = ? AND kind = 'voiceover' AND scan_status = 'clean'
+             ORDER BY created_at DESC LIMIT 20`,
+            [pid, params.userId],
+          )
+        : [];
+      const curScriptSegs = context.latestScriptRevision?.id
+        ? await tx.get<any>(`SELECT segments_json, actual_word_count FROM cm_script_revisions WHERE id = ?`, [context.latestScriptRevision.id])
+        : null;
+      const segArr =
+        curScriptSegs?.segments_json
+          ? (typeof curScriptSegs.segments_json === 'string'
+              ? (() => { try { return JSON.parse(curScriptSegs.segments_json); } catch { return []; } })()
+              : curScriptSegs.segments_json)
+          : [];
+      const sampleText = String(segArr?.[0]?.text || 'Testing natural spoken cadence and pronunciation clarity.').slice(0, 240);
+      const elevenStatus = params.preFetchedVoiceCatalog ?? {
+        configured: Boolean(process.env.ELEVENLABS_API_KEY),
+        voices: [],
+        message: process.env.ELEVENLABS_API_KEY
+          ? 'Open the Voiceover Studio catalog refresh to fetch live voices.'
+          : 'ELEVENLABS_API_KEY is not configured. Upload a verified recording or configure ElevenLabs credentials.',
+      };
+
+      voiceoverDetailPayload = {
+        configured: elevenStatus.configured,
+        message: elevenStatus.message,
+        models: Object.values(ELEVENLABS_MODEL_CAPABILITIES),
+        voices: elevenStatus.voices.slice(0, 40),
+        sessions: voSessions,
+        uploadedAssets: voAssets,
+        scriptApproved: Boolean(context.latestScriptRevision?.is_approved),
+        activeScriptId: context.latestScript?.id ? String(context.latestScript.id) : null,
+        activeScriptRevisionId: context.latestScriptRevision?.id ? String(context.latestScriptRevision.id) : null,
+        activeScriptTitle: context.latestScript?.title ? String(context.latestScript.title) : null,
+        activeScriptSampleText: sampleText,
+        activeScriptWordCount: Number(curScriptSegs?.actual_word_count ?? context.latestScript?.actual_count ?? 140),
+      };
+    }
+
+    let visualDetailPayload: {
+      profiles: any[];
+      revisionsByProfile: Record<string, any[]>;
+      reStyles: any[];
+      modes: typeof VISUAL_APPLICATION_MODES;
+      copyrightSafeguard: string;
+    } | null = null;
+    if (
+      parsed.intents.includes('visual_reference') ||
+      parsed.intents.includes('storyboard_generate') ||
+      Boolean(context.visualStyle) ||
+      Boolean(context.pinnedReStyle)
+    ) {
+      const visRows = await tx.all<any>(
+        `SELECT * FROM cm_visual_style_profiles WHERE user_id = ? AND (project_id = ? OR project_id IS NULL) ORDER BY updated_at DESC LIMIT 12`,
+        [params.userId, pid || null],
+      );
+      const visRevRows = visRows.length > 0
+        ? await tx.all<any>(
+            `SELECT * FROM cm_visual_style_profile_revisions WHERE user_id = ? AND profile_id IN (${visRows.map(() => '?').join(', ')}) ORDER BY revision_number DESC LIMIT 40`,
+            [params.userId, ...visRows.map((v) => v.id)],
+          )
+        : [];
+      const revisionsByProfile: Record<string, any[]> = {};
+      for (const rv of visRevRows) {
+        const list = revisionsByProfile[rv.profile_id] ?? [];
+        list.push(rv);
+        revisionsByProfile[rv.profile_id] = list;
+      }
+      visualDetailPayload = {
+        profiles: visRows.map((v) => ({
+          ...v,
+          is_approved: Boolean(v.is_approved),
+          rights_confirmed: Boolean(v.rights_confirmed),
+          editAstSummary: visualProfileToEditAst(v),
+        })),
+        revisionsByProfile,
+        reStyles: context.availableReStyles,
+        modes: VISUAL_APPLICATION_MODES,
+        copyrightSafeguard: COPYRIGHT_SAFEGUARD_NOTICE,
+      };
+    }
+
+    let assetLibraryDetailPayload: {
+      assets: any[];
+      categoryCounts: Record<string, number>;
+      categories: readonly string[];
+      characters: any[];
+    } | null = null;
+    if (
+      parsed.intents.includes('asset_library') ||
+      parsed.intents.includes('visual_reference') ||
+      parsed.intents.includes('storyboard_generate')
+    ) {
+      const assetData = await listAssetsWithUsageTx(tx, {
+        userId: params.userId,
+        projectId: pid || undefined,
+        includeArchived: false,
+      });
+      const charRows = await tx.all<any>(
+        `SELECT * FROM cm_characters WHERE user_id = ? AND (project_id = ? OR project_id IS NULL) ORDER BY updated_at DESC LIMIT 20`,
+        [params.userId, pid || null],
+      );
+      const charRevs = charRows.length > 0
+        ? await tx.all<any>(
+            `SELECT * FROM cm_character_revisions WHERE user_id = ? AND character_id IN (${charRows.map(() => '?').join(', ')}) ORDER BY revision_number DESC LIMIT 40`,
+            [params.userId, ...charRows.map((c) => c.id)],
+          )
+        : [];
+      assetLibraryDetailPayload = {
+        assets: assetData.assets.slice(0, 40),
+        categoryCounts: assetData.categoryCounts,
+        categories: ASSET_CATEGORIES,
+        characters: charRows.map((c) => ({
+          ...c,
+          revisions: charRevs.filter((r) => r.character_id === c.id),
+        })),
+      };
+    }
+
+    let storyboardDetailPayload: Parameters<typeof buildServerCreateGenerativeArtifacts>[0]['storyboardDetail'] = null;
+    if (
+      pid &&
+      (parsed.intents.includes('storyboard_generate') ||
+        parsed.intents.includes('storyboard_edit') ||
+        parsed.intents.includes('production_graph_compile') ||
+        parsed.intents.includes('plan_approve') ||
+        parsed.intents.includes('render_execute') ||
+        Boolean(context.storyboard))
+    ) {
+      const sbRow = context.storyboard
+        ?? (await tx.get<any>(`SELECT * FROM cm_storyboards WHERE project_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 1`, [pid, params.userId]));
+      const sbRevs = sbRow
+        ? await tx.all<any>(
+            `SELECT * FROM cm_storyboard_revisions WHERE storyboard_id = ? AND user_id = ? ORDER BY revision_number DESC LIMIT 12`,
+            [sbRow.id, params.userId],
+          )
+        : [];
+      const currentRev = sbRevs.find((r) => r.id === sbRow?.current_revision_id) ?? sbRevs[0] ?? null;
+      const latestGraphRow = await tx.get<any>(
+        `SELECT * FROM cm_production_graphs WHERE project_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 1`,
+        [pid, params.userId],
+      );
+      const parseJsonField = <T>(raw: unknown, fb: T): T => {
+        if (typeof raw !== 'string') return (raw as T) ?? fb;
+        try { return JSON.parse(raw) as T; } catch { return fb; }
+      };
+      const graphNodes = latestGraphRow ? parseJsonField<any[]>(latestGraphRow.nodes_json, []) : [];
+      const planRev = sbRow?.plan_revision_id
+        ? await tx.get<any>(`SELECT id, revision_number, content_hash, style_id FROM plan_revisions WHERE id = ? AND owner_user_id = ?`, [sbRow.plan_revision_id, params.userId])
+        : null;
+      const diffEntries = sbRevs.length >= 2 ? computeStoryboardRevisionDiff(sbRevs[1], sbRevs[0]) : [];
+      storyboardDetailPayload = {
+        projectId: pid,
+        storyboard: sbRow ?? null,
+        currentRevision: currentRev
+          ? {
+              ...currentRev,
+              hierarchy: parseJsonField(currentRev.hierarchy_json, null),
+              lockedSceneIds: parseJsonField<string[]>(currentRev.locked_scene_ids_json, []),
+              approvedSceneIds: parseJsonField<string[]>(currentRev.approved_scene_ids_json, []),
+              qaReport: parseJsonField<Record<string, unknown>>(currentRev.qa_report_json, {}),
+            }
+          : null,
+        revisions: sbRevs.map((r) => ({
+          id: r.id,
+          revision_number: Number(r.revision_number ?? 1),
+          edit_source: String(r.edit_source ?? 'initial'),
+          change_summary: String(r.change_summary ?? ''),
+          approved_at: r.approved_at ?? null,
+          created_at: r.created_at ?? null,
+        })),
+        diffFromPrevious: diffEntries.map((d) => ({
+          sceneId: d.sceneId,
+          sceneTitle: d.sceneTitle,
+          kind: (d.kind === 'added' || d.kind === 'removed' ? d.kind : d.kind === 'modified' ? 'changed' : 'unchanged') as
+            | 'added'
+            | 'removed'
+            | 'changed'
+            | 'unchanged',
+          summary:
+            d.changes && d.changes.length > 0
+              ? d.changes.join('; ')
+              : d.kind === 'added'
+                ? 'Added scene'
+                : d.kind === 'removed'
+                  ? 'Removed scene'
+                  : 'Unchanged',
+        })),
+        graph: latestGraphRow
+          ? {
+              id: latestGraphRow.id,
+              graphHash: latestGraphRow.graph_hash,
+              status: latestGraphRow.status,
+              nodes: graphNodes,
+              executionOrder: parseJsonField<string[]>(latestGraphRow.execution_order_json, []),
+              executionLevels: computeExecutionLevels(graphNodes),
+            }
+          : null,
+        planRevision: planRev ?? null,
+        latestApproval: context.latestApproval ?? null,
+        hasScript: Boolean(context.latestScriptRevision),
+        hasVoiceover: Boolean(context.latestVoiceover),
+        hasVisualStyle: Boolean(context.visualStyle || context.pinnedReStyle),
+      };
+    }
+
+    let renderMonitorDetailPayload: Parameters<typeof buildServerCreateGenerativeArtifacts>[0]['renderMonitorDetail'] = null;
+    if (
+      pid &&
+      (parsed.intents.includes('render_execute') ||
+        parsed.intents.includes('render_status') ||
+        parsed.intents.includes('plan_approve') ||
+        parsed.intents.includes('production_graph_compile') ||
+        Boolean(context.latestRenderJob))
+    ) {
+      const monitor = await getRenderMonitorDashboardTx(tx, { userId: params.userId, projectId: pid });
+      const approvalRevId = context.latestApproval?.plan_revision_id ?? null;
+      const approvalHash = context.latestApproval?.plan_hash ?? null;
+      const preflight =
+        approvalRevId && approvalHash
+          ? await runRenderPreflightTx(tx, {
+              userId: params.userId,
+              projectId: pid,
+              planRevisionId: String(approvalRevId),
+              planHash: String(approvalHash),
+            }).catch(() => null)
+          : null;
+      renderMonitorDetailPayload = {
+        projectId: pid,
+        planRevisionId: approvalRevId ? String(approvalRevId) : null,
+        planHash: approvalHash ? String(approvalHash) : null,
+        preflight,
+        monitor,
+      };
+    }
+
+    let timelineDetailPayload: Parameters<typeof buildServerCreateGenerativeArtifacts>[0]['timelineDetail'] = null;
+    if (
+      pid &&
+      (parsed.intents.includes('timeline_edit') ||
+        parsed.intents.includes('render_execute') ||
+        Boolean(context.timeline))
+    ) {
+      const tlState = await getTimelineStateWithCursorTx(tx, { userId: params.userId, projectId: pid });
+      const latestGraphRow = await tx.get<any>(
+        `SELECT * FROM cm_production_graphs WHERE project_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 1`,
+        [pid, params.userId],
+      );
+      const parseJLocal = <T>(raw: unknown, fb: T): T => {
+        if (typeof raw !== 'string') return (raw as T) ?? fb;
+        try { return JSON.parse(raw) as T; } catch { return fb; }
+      };
+      const graphNodes = latestGraphRow ? parseJLocal<any[]>(latestGraphRow.nodes_json, []) : [];
+      timelineDetailPayload = {
+        projectId: pid,
+        timelines: tlState.timelines,
+        revisions: tlState.revisions,
+        activeCursor: tlState.activeCursor,
+        hasStoryboard: Boolean(context.storyboard),
+        graphSummary: latestGraphRow
+          ? {
+              graphId: String(latestGraphRow.id),
+              status: String(latestGraphRow.status || 'compiled'),
+              cacheHits: graphNodes.filter((n) => n.state === 'cached_reused').length,
+              totalNodes: graphNodes.length,
+              unchangedNodeIds: graphNodes.filter((n) => n.state === 'cached_reused').map((n) => String(n.id)),
+              regeneratedNodeIds: graphNodes.filter((n) => n.state !== 'cached_reused').map((n) => String(n.id)),
+            }
+          : null,
+      };
+    }
+
+    let exportDetailPayload: Parameters<typeof buildServerCreateGenerativeArtifacts>[0]['exportDetail'] = null;
+    if (
+      pid &&
+      (parsed.intents.includes('social_export') ||
+        parsed.intents.includes('timeline_edit') ||
+        context.exportsCount > 0 ||
+        context.latestRenderJob?.status === 'completed')
+    ) {
+      const expRows = await tx.all<any>(
+        `SELECT * FROM cm_platform_exports WHERE project_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 30`,
+        [pid, params.userId],
+      );
+      const hasVerifiedRender = Boolean(
+        await tx.get<any>(
+          `SELECT o.id FROM render_outputs o JOIN render_jobs j ON j.id = o.job_id
+           WHERE j.project_id = ? AND j.user_id = ? AND j.status = 'completed' AND LOWER(o.codec) != 'png' LIMIT 1`,
+          [pid, params.userId],
+        ),
+      );
+      exportDetailPayload = {
+        projectId: pid,
+        platforms: Object.values(PLATFORM_EXPORT_CONFIGS),
+        exports: expRows.map((r) => formatPlatformExportRecord(r, params.userId)),
+        hasVerifiedRender,
+        latestRenderJobId: context.latestRenderJob?.id ?? null,
+        latestTimelineRevisionId: context.timeline?.current_revision_id ?? null,
+      };
+    }
+
+    const normalizedSuggested = [...new Set(suggestedActions)].slice(0, 4);
+    const generativeArtifacts = buildServerCreateGenerativeArtifacts({
+      conversationId: params.conversationId || sessionKey,
+      runId,
+      prompt: params.prompt,
+      intents: parsed.intents,
+      context,
+      proposedActions,
+      clarifyingQuestions,
+      suggestedActions: normalizedSuggested,
+      unconfirmedRightsAssets,
+      brandDetail: brandDetailPayload,
+      researchDetail: researchDetailPayload,
+      campaignDetail: campaignDetailPayload,
+      writingStyleDetail: writingStyleDetailPayload,
+      scriptDetail: scriptDetailPayload,
+      voiceoverDetail: voiceoverDetailPayload,
+      visualDetail: visualDetailPayload,
+      assetLibraryDetail: assetLibraryDetailPayload,
+      storyboardDetail: storyboardDetailPayload,
+      renderMonitorDetail: renderMonitorDetailPayload,
+      timelineDetail: timelineDetailPayload,
+      exportDetail: exportDetailPayload,
+    });
+
     return {
       runId,
       content,
@@ -961,7 +1730,7 @@ export async function runCreateModeOrchestratorTx(
       intents: parsed.intents,
       clarifyingQuestions,
       proposedActions,
-      suggestedActions: [...new Set(suggestedActions)].slice(0, 4),
+      suggestedActions: normalizedSuggested,
       executedResults,
       agentTraces,
       structuredParts: {
@@ -971,13 +1740,18 @@ export async function runCreateModeOrchestratorTx(
         intents: parsed.intents,
         clarifyingQuestions,
         proposedActions,
+        unconfirmedRightsAssets,
         executedResults,
-        suggestedActions: [...new Set(suggestedActions)].slice(0, 4),
+        suggestedActions: normalizedSuggested,
         agentTraces,
+        generativeArtifacts,
         contextDigest: {
           projectId: context.project?.id ?? null,
           projectName: context.project?.name ?? null,
           brandProfileName: context.brandProfile?.name ?? null,
+          pinnedReStyleName: context.pinnedReStyle?.name ?? null,
+          availableReStylesCount: context.availableReStyles.length,
+          latestSavedReStyleName: context.availableReStyles[0]?.name ?? null,
           scriptTitle: context.latestScript?.title ?? null,
           scriptApproved: Boolean(context.latestScriptRevision?.is_approved),
           storyboardStatus: context.storyboard?.status ?? null,
@@ -991,24 +1765,163 @@ export async function runCreateModeOrchestratorTx(
   }
 }
 
+/**
+ * Splits short DB context resolution / preparation around external OpenAI script-writer HTTP calls
+ * so no PostgreSQL transaction holds locks during external network latency.
+ */
+export async function runCreateModeOrchestratorOutsideTx(params: {
+  userId: string;
+  userEmail: string;
+  conversationId?: string | null;
+  projectId?: string | null;
+  prompt: string;
+  attachments?: string[];
+  attachmentRoles?: Record<string, string>;
+  attachmentRightsConfirmed?: Record<string, boolean>;
+  selectionContext?: Record<string, unknown>;
+  aspectRatio?: string;
+  autoExecuteSafeActions?: boolean;
+}) {
+  const prepStage = await withTransaction(
+    { tenantId: params.userId, userId: params.userId, roleContext: 'api', purpose: 'create_orchestrate_prepare' },
+    async (tx) => {
+      const ctx = await resolveCreateContextTx(tx, params.userId, params.projectId);
+      const parsed = classifyCreatePrompt(params.prompt);
+      let scriptPrep: PreparedScriptGeneration | null = null;
+      let researchPrep: { prep: PreparedResearchRun; niche: string; platform: string; requestedCount: number } | null = null;
+
+      if (
+        params.autoExecuteSafeActions &&
+        ctx.project?.id &&
+        parsed.intents.includes('script_generate')
+      ) {
+        const lang = ctx.project?.language || 'en';
+        const expectedWpm = wpmForLang(lang);
+        const targetWords =
+          parsed.wordCountTarget ??
+          (parsed.durationSecTarget ? Math.round((parsed.durationSecTarget / 60) * expectedWpm) : 140);
+        const estSec = parsed.durationSecTarget ?? Math.max(15, Math.round((targetWords / expectedWpm) * 60));
+        const prep = await prepareScriptGenerationTx(tx, {
+          userId: params.userId,
+          projectId: ctx.project.id,
+          topic: params.prompt,
+          targetWordCount: targetWords,
+          targetDurationSec: estSec,
+          language: lang,
+        }).catch(() => null);
+        if (prep && !prep.blocked) {
+          scriptPrep = prep.prep;
+        }
+      }
+
+      if (params.autoExecuteSafeActions && parsed.intents.includes('research_topics')) {
+        const niche = parsed.nicheHint || ctx.brandProfile?.niche || ctx.activeCampaign?.niche || '';
+        const countMatch = params.prompt.match(/(\d+)\s+(?:trending|topics|ideas)/i);
+        const requestedCount = countMatch ? Math.min(25, Math.max(3, Number.parseInt(countMatch[1], 10))) : 10;
+        const researchNiche = niche || parsed.topicHint || 'general creator education';
+        const researchPlatform = parsed.platformTarget || ctx.activeCampaign?.primary_platform || 'youtube';
+        const rPrep = await prepareResearchRunTx(tx, {
+          userId: params.userId,
+          projectId: ctx.project?.id ?? null,
+          query: params.prompt,
+          niche: researchNiche,
+          requestedCount,
+          platform: researchPlatform,
+        }).catch(() => null);
+        if (rPrep) {
+          researchPrep = { prep: rPrep, niche: researchNiche, platform: researchPlatform, requestedCount };
+        }
+      }
+
+      return {
+        scriptPrep,
+        researchPrep,
+        hasVoiceIntent: parsed.intents.includes('voiceover_generate') || parsed.intents.includes('script_approve') || Boolean(ctx.latestVoiceover),
+        shouldGenerateStoryboardOutsideTx: Boolean(
+          params.autoExecuteSafeActions &&
+          ctx.project?.id &&
+          parsed.intents.includes('storyboard_generate') &&
+          !parsed.intents.includes('script_generate') &&
+          (ctx.latestScript || ctx.latestScriptRevision),
+        ),
+        projectIdForStoryboard: ctx.project?.id ?? null,
+        scriptIdForStoryboard: ctx.latestScript?.id ?? null,
+        scriptRevisionIdForStoryboard: ctx.latestScriptRevision?.id ?? null,
+      };
+    },
+  );
+
+  let preFetchedVoiceCatalog: { configured: boolean; voices: any[]; message?: string } | null = null;
+  if (prepStage.hasVoiceIntent) {
+    preFetchedVoiceCatalog = await listElevenLabsVoices({
+      apiKey: process.env.ELEVENLABS_API_KEY || '',
+    }).catch(() => ({
+      configured: false,
+      voices: [],
+      message: 'ElevenLabs voice discovery unavailable cleanly.',
+    }));
+  }
+
+  let preGeneratedScript: {
+    prepared: PreparedScriptGeneration;
+    externalOutput: ExternalScriptWriterOutput;
+  } | null = null;
+  if (prepStage.scriptPrep) {
+    const externalOutput = await executeScriptWriterExternal(prepStage.scriptPrep).catch(() => null);
+    if (externalOutput) {
+      preGeneratedScript = { prepared: prepStage.scriptPrep, externalOutput };
+    }
+  }
+
+  let preComputedResearch: {
+    prep: PreparedResearchRun;
+    ext: ExternalResearchExecutionResult;
+  } | null = null;
+  if (prepStage.researchPrep) {
+    const ext = await executeResearchExternal(prepStage.researchPrep.prep, { enableNetworkSignals: false }).catch(() => null);
+    if (ext) {
+      preComputedResearch = { prep: prepStage.researchPrep.prep, ext };
+    }
+  }
+
+  let preGeneratedStoryboard: Awaited<ReturnType<typeof generateStoryboardOutsideTx>> | null = null;
+  if (prepStage.shouldGenerateStoryboardOutsideTx && prepStage.projectIdForStoryboard) {
+    preGeneratedStoryboard = await generateStoryboardOutsideTx({
+      userId: params.userId,
+      projectId: prepStage.projectIdForStoryboard,
+      scriptId: prepStage.scriptIdForStoryboard,
+      scriptRevisionId: prepStage.scriptRevisionIdForStoryboard,
+    }).catch(() => null);
+  }
+
+  return withTransaction(
+    { tenantId: params.userId, userId: params.userId, roleContext: 'api', purpose: 'create_orchestrate_commit' },
+    (tx) =>
+      runCreateModeOrchestratorTx(tx, {
+        ...params,
+        preGeneratedScript,
+        preComputedResearch,
+        preGeneratedStoryboard,
+        preFetchedVoiceCatalog,
+      }),
+  );
+}
+
 export class CreateModeResponder implements AssistantResponder {
   async generateResponse(prompt: string, context: ResponderContext): Promise<ResponderResult> {
-    const res = await withTransaction(
-      { tenantId: context.userId, userId: context.userId, roleContext: 'api', purpose: 'create_mode_composer_turn' },
-      (tx) =>
-        runCreateModeOrchestratorTx(tx, {
-          userId: context.userId,
-          userEmail: '',
-          conversationId: context.conversationId,
-          projectId: context.projectId,
-          prompt,
-          attachments: context.attachments,
-          attachmentRoles: context.attachmentRoles,
-          selectionContext: context.selectionContext,
-          aspectRatio: context.aspectRatio,
-          autoExecuteSafeActions: true,
-        }),
-    );
+    const res = await runCreateModeOrchestratorOutsideTx({
+      userId: context.userId,
+      userEmail: '',
+      conversationId: context.conversationId,
+      projectId: context.projectId,
+      prompt,
+      attachments: context.attachments,
+      attachmentRoles: context.attachmentRoles,
+      attachmentRightsConfirmed: context.attachmentRightsConfirmed,
+      selectionContext: context.selectionContext,
+      aspectRatio: context.aspectRatio,
+      autoExecuteSafeActions: true,
+    });
 
     return {
       content: res.content,

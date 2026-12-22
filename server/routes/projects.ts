@@ -4,6 +4,7 @@ import path from 'node:path';
 import multer from 'multer';
 import { z } from 'zod';
 import { db, withTransaction, now, uid, STORAGE_DIR, trackUsage, getSetting, computeTimeGroup } from '../db.ts';
+import { resolveContainedStoragePath } from '../lib/media-probe-worker.ts';
 import { requireAuth, requireVerifiedEmail, ownedOr404 } from '../lib/auth.ts';
 import { countText, measureAgainstTarget, scoreScript } from '../lib/text.ts';
 import { generateDraft, requestCorrection, activeProvider } from '../lib/llm.ts';
@@ -37,13 +38,13 @@ projectsRouter.get('/projects', (req, res) => {
   const params: any[] = [req.user!.id];
 
   if (filter === 'archived') {
-    conditions.push("(p.is_archived = 1 OR p.status = 'archived')");
+    conditions.push("(p.is_archived = TRUE OR p.status = 'archived')");
   } else if (filter === 'rendering') {
-    conditions.push("(p.is_archived = 0 AND p.status != 'archived')");
+    conditions.push("(p.is_archived = FALSE AND p.status != 'archived')");
     conditions.push("EXISTS (SELECT 1 FROM render_jobs rj WHERE rj.project_id = p.id AND rj.status IN ('queued', 'running', 'rendering'))");
   } else {
     // 'all' active unarchived
-    conditions.push("(p.is_archived = 0 AND p.status != 'archived')");
+    conditions.push("(p.is_archived = FALSE AND p.status != 'archived')");
   }
 
   if (search) {
@@ -100,6 +101,7 @@ projectsRouter.post('/projects', requireVerifiedEmail, async (req, res) => {
     language: z.enum(['en', 'hi', 'hinglish']).optional().default('en'),
     niche: z.string().max(80).optional().default(''),
     aspectRatio: z.enum(['9:16', '16:9', '1:1', '4:5']).optional().default('9:16'),
+    targetDurationSec: z.number().int().min(10).max(600).optional().default(30),
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Project name or title is required' });
   
@@ -114,14 +116,14 @@ projectsRouter.post('/projects', requireVerifiedEmail, async (req, res) => {
     { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 'create_project' },
     async (tx) => {
       await tx.run(
-        `INSERT INTO projects (id,user_id,name,title,description,format,language,niche,aspect_ratio,status,is_archived,created_at,updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,'active',0,?,?)`,
-        [id, req.user!.id, name, title, d.description, d.format, d.language, d.niche, d.aspectRatio, timestamp, timestamp],
+        `INSERT INTO projects (id,user_id,name,title,description,format,language,niche,aspect_ratio,target_duration_sec,status,is_archived,created_at,updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,'active',FALSE,?,?)`,
+        [id, req.user!.id, name, title, d.description, d.format, d.language, d.niche, d.aspectRatio, d.targetDurationSec, timestamp, timestamp],
       );
       await tx.run(
-        `INSERT INTO conversations (id, project_id, user_id, title, aspect_ratio, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [convId, id, req.user!.id, title, d.aspectRatio, timestamp, timestamp],
+        `INSERT INTO conversations (id, project_id, user_id, title, aspect_ratio, target_duration_sec, active_composer_mode, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'create', ?, ?)`,
+        [convId, id, req.user!.id, title, d.aspectRatio, d.targetDurationSec, timestamp, timestamp],
       );
       return tx.get('SELECT * FROM projects WHERE id = ?', [id]);
     },
@@ -177,6 +179,7 @@ projectsRouter.patch('/projects/:projectId', requireVerifiedEmail, (req, res) =>
     language: z.enum(['en', 'hi', 'hinglish']).optional(),
     niche: z.string().max(80).optional(),
     aspectRatio: z.enum(['9:16', '16:9', '1:1', '4:5']).optional(),
+    targetDurationSec: z.number().int().min(10).max(600).optional(),
     status: z.enum(['active', 'archived']).optional(),
     isArchived: z.boolean().optional(),
   }).strict().safeParse(req.body);
@@ -193,13 +196,14 @@ projectsRouter.patch('/projects/:projectId', requireVerifiedEmail, (req, res) =>
   if (d.language !== undefined) db.prepare('UPDATE projects SET language = ? WHERE id = ?').run(d.language, project.id);
   if (d.niche !== undefined) db.prepare('UPDATE projects SET niche = ? WHERE id = ?').run(d.niche, project.id);
   if (d.aspectRatio !== undefined) db.prepare('UPDATE projects SET aspect_ratio = ? WHERE id = ?').run(d.aspectRatio, project.id);
+  if (d.targetDurationSec !== undefined) db.prepare('UPDATE projects SET target_duration_sec = ? WHERE id = ?').run(d.targetDurationSec, project.id);
   if (d.status !== undefined) {
-    const isArchived = d.status === 'archived' ? 1 : 0;
+    const isArchived = d.status === 'archived';
     db.prepare('UPDATE projects SET status = ?, is_archived = ? WHERE id = ?').run(d.status, isArchived, project.id);
   }
   if (d.isArchived !== undefined) {
     const status = d.isArchived ? 'archived' : 'active';
-    db.prepare('UPDATE projects SET is_archived = ?, status = ? WHERE id = ?').run(d.isArchived ? 1 : 0, status, project.id);
+    db.prepare('UPDATE projects SET is_archived = ?, status = ? WHERE id = ?').run(Boolean(d.isArchived), status, project.id);
   }
 
   touchProject(project.id);
@@ -216,8 +220,7 @@ projectsRouter.patch('/projects/:projectId/archive', requireVerifiedEmail, (req,
   const shouldArchive = parsed.success && parsed.data.archived !== undefined ? parsed.data.archived : !project.is_archived;
 
   const status = shouldArchive ? 'archived' : 'active';
-  const isArchived = shouldArchive ? 1 : 0;
-  db.prepare('UPDATE projects SET is_archived = ?, status = ?, updated_at = ? WHERE id = ?').run(isArchived, status, now(), project.id);
+  db.prepare('UPDATE projects SET is_archived = ?, status = ?, updated_at = ? WHERE id = ?').run(Boolean(shouldArchive), status, now(), project.id);
 
   const updated = db.prepare('SELECT * FROM projects WHERE id = ?').get(project.id) as any;
   return res.json({ project: { ...updated, timeGroup: computeTimeGroup(updated.updated_at) } });
@@ -229,9 +232,12 @@ projectsRouter.delete('/projects/:projectId', requireVerifiedEmail, (req, res) =
 
   const isPermanent = req.query.permanent === 'true';
   if (isPermanent) {
-    // remove owned asset files from private storage
+    // remove owned asset files from private storage (path-contained)
     const assets = db.prepare('SELECT storage_key FROM project_assets WHERE project_id = ?').all(project.id) as { storage_key: string }[];
-    for (const a of assets) fs.rmSync(path.resolve(process.cwd(), a.storage_key), { force: true });
+    for (const a of assets) {
+      const contained = resolveContainedStoragePath(a.storage_key, STORAGE_DIR);
+      if (contained) fs.rmSync(contained, { force: true });
+    }
     db.prepare('DELETE FROM projects WHERE id = ?').run(project.id);
     return res.json({ ok: true, permanent: true });
   }
@@ -433,8 +439,9 @@ projectsRouter.post('/projects/:projectId/assets', requireVerifiedEmail, require
 
   const id = uid('ast');
   const safeName = `${id}-${(req.file.originalname || 'upload').replace(/[^a-zA-Z0-9._-]/g, '_').slice(-60)}`;
-  const relKey = path.join('storage', 'assets', safeName);
-  const abs = path.resolve(process.cwd(), relKey);
+  const relKey = `storage/assets/${safeName}`;
+  const abs = resolveContainedStoragePath(relKey, STORAGE_DIR);
+  if (!abs) return res.status(400).json({ error: 'Invalid contained storage key' });
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   fs.writeFileSync(abs, req.file.buffer);
   const checksum = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
@@ -484,7 +491,10 @@ projectsRouter.post('/projects/:projectId/assets', requireVerifiedEmail, require
 projectsRouter.delete('/assets/:assetId', requireVerifiedEmail, (req, res) => {
   const asset = ownedOr404(db.prepare('SELECT * FROM project_assets WHERE id = ?').get(String(req.params.assetId)) as any, req.user!.id);
   if (!asset) return res.status(404).json({ error: 'Asset not found' });
-  fs.rmSync(path.resolve(process.cwd(), asset.storage_key), { force: true });
+  const contained = resolveContainedStoragePath(asset.storage_key, STORAGE_DIR);
+  if (contained) {
+    fs.rmSync(contained, { force: true });
+  }
   db.prepare('DELETE FROM project_assets WHERE id = ?').run(asset.id);
   return res.json({ ok: true });
 });
@@ -492,10 +502,10 @@ projectsRouter.delete('/assets/:assetId', requireVerifiedEmail, (req, res) => {
 projectsRouter.get('/assets/:assetId/file', (req, res) => {
   const asset = ownedOr404(db.prepare('SELECT * FROM project_assets WHERE id = ?').get(req.params.assetId) as any, req.user!.id);
   if (!asset) return res.status(404).json({ error: 'Asset not found' });
-  const abs = path.resolve(process.cwd(), asset.storage_key);
-  if (!fs.existsSync(abs)) return res.status(404).json({ error: 'Asset file missing from storage' });
+  const abs = resolveContainedStoragePath(asset.storage_key, STORAGE_DIR);
+  if (!abs || !fs.existsSync(abs)) return res.status(404).json({ error: 'Asset file missing from storage' });
   res.setHeader('Content-Type', asset.detected_mime);
   res.setHeader('Cache-Control', 'private, max-age=300');
   res.setHeader('Content-Disposition', `inline; filename="${asset.original_name.replace(/[^\w.-]/g, '_')}"`);
-  return fs.createReadStream(abs).pipe(res);
+  return res.sendFile(abs);
 });

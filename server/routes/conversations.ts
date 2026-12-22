@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { db, now, uid } from '../db.ts';
+import { db, now, uid, withTransaction } from '../db.ts';
 import { requireAuth, requireVerifiedEmail, ownedOr404 } from '../lib/auth.ts';
+import { switchConversationModeTx } from '../lib/mode-tool-registry.ts';
 import { isAllowedPublicStyle } from '../lib/style-verification.ts';
 
 export const conversationsRouter = Router();
@@ -37,6 +38,7 @@ conversationsRouter.post('/projects/:projectId/conversations', requireVerifiedEm
   const parsed = z.object({
     title: z.string().trim().min(1).max(120).optional().default('New Thread'),
     aspectRatio: z.enum(['9:16', '16:9', '1:1', '4:5']).optional(),
+    targetDurationSec: z.number().int().min(10).max(600).optional(),
     selectedStyleId: z.string().nullable().optional(),
     visualMode: z.string().optional(),
     directionMode: z.enum(['ask', 'auto', 'plan']).optional(),
@@ -57,17 +59,19 @@ conversationsRouter.post('/projects/:projectId/conversations', requireVerifiedEm
 
   const timestamp = now();
   const ratio = d.aspectRatio || project.aspect_ratio || '9:16';
+  const targetDurationSec = d.targetDurationSec ?? project.target_duration_sec ?? 30;
 
   db.prepare(`
     INSERT INTO conversations (
-      id, project_id, user_id, title, aspect_ratio, selected_style_id, visual_mode, direction_mode, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, project_id, user_id, title, aspect_ratio, target_duration_sec, selected_style_id, visual_mode, direction_mode, active_composer_mode, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'create', ?, ?)
   `).run(
     id,
     project.id,
     req.user!.id,
     d.title,
     ratio,
+    targetDurationSec,
     d.selectedStyleId ?? null,
     d.visualMode ?? 'custom',
     d.directionMode ?? 'ask',
@@ -123,6 +127,7 @@ conversationsRouter.patch('/conversations/:id', requireVerifiedEmail, (req, res)
   const parsed = z.object({
     title: z.string().trim().min(1).max(120).optional(),
     aspectRatio: z.enum(['9:16', '16:9', '1:1', '4:5']).optional(),
+    targetDurationSec: z.number().int().min(10).max(600).optional(),
     selectedStyleId: z.string().nullable().optional(),
     visualMode: z.string().optional(),
     editingMode: z.boolean().optional(),
@@ -147,6 +152,7 @@ conversationsRouter.patch('/conversations/:id', requireVerifiedEmail, (req, res)
 
   if (d.title !== undefined) db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(d.title, conv.id);
   if (d.aspectRatio !== undefined) db.prepare('UPDATE conversations SET aspect_ratio = ? WHERE id = ?').run(d.aspectRatio, conv.id);
+  if (d.targetDurationSec !== undefined) db.prepare('UPDATE conversations SET target_duration_sec = ? WHERE id = ?').run(d.targetDurationSec, conv.id);
   if (d.selectedStyleId !== undefined) db.prepare('UPDATE conversations SET selected_style_id = ? WHERE id = ?').run(d.selectedStyleId, conv.id);
   if (d.visualMode !== undefined) db.prepare('UPDATE conversations SET visual_mode = ? WHERE id = ?').run(d.visualMode, conv.id);
   if (d.editingMode !== undefined) db.prepare('UPDATE conversations SET editing_mode = ? WHERE id = ?').run(Boolean(d.editingMode), conv.id);
@@ -159,6 +165,30 @@ conversationsRouter.patch('/conversations/:id', requireVerifiedEmail, (req, res)
 
   const updated = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conv.id);
   return res.json({ conversation: updated });
+});
+
+// Switch conversation production mode atomically with persisted system announcement
+conversationsRouter.patch('/conversations/:id/mode', requireVerifiedEmail, async (req, res, next) => {
+  const conversationId = String(req.params.id);
+  const parsed = z.object({ mode: z.enum(['create', 'edit', 'reverse_engineering']) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Mode must be create, edit, or reverse_engineering' });
+
+  try {
+    const out = await withTransaction(
+      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 'conversation_switch_mode' },
+      (tx) =>
+        switchConversationModeTx(tx, {
+          user: req.user!,
+          conversationId,
+          mode: parsed.data.mode,
+        }),
+    );
+    if (!out) return res.status(404).json({ error: 'Conversation not found' });
+    return res.json(out);
+  } catch (err: any) {
+    if (err?.status === 403) return res.status(403).json({ error: err.message, code: err.code });
+    return next(err);
+  }
 });
 
 // Soft delete conversation

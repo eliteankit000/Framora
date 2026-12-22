@@ -123,7 +123,13 @@ function validateFinalStoryboardCompleteness(rev: Record<string, any>): void {
   const tlChecksum = rev.timeline_checksum ?? doc?.timelineChecksum;
   const contract = rev.renderer_contract ?? doc?.rendererContract;
 
-  if (!rev.source_script_id || !rev.style_id) {
+  const contractObj = (contract && typeof contract === 'object' ? contract : {}) as Record<string, any>;
+  const hasCreateModeStyle =
+    typeof doc?.source === 'string' &&
+    doc.source.startsWith('create_mode_storyboard') &&
+    Boolean(contractObj.stylePresetId || contractObj.visualStyleProfileId || contractObj.pinnedStyleProfileId);
+
+  if (!rev.source_script_id || (!rev.style_id && !hasCreateModeStyle)) {
     throw new PlanAuthorizationError('Final storyboard revision requires immutable script and style dependencies', 409, 'PLAN_DEPENDENCIES_INCOMPLETE');
   }
   if (!sbChecksum || !tlChecksum || !contract || typeof contract !== 'object') {
@@ -145,10 +151,15 @@ export async function createPlanRevisionTx(
   const planSchemaVersion = input.planSchemaVersion ?? 2;
 
   if (revisionStage === 'final_storyboard') {
+    const docSrc = String((input.planDocument as Record<string, unknown> | undefined)?.source || '');
+    const contractAny = (input.rendererContract as Record<string, unknown> | null | undefined) ?? {};
+    const hasCreateModeStyle =
+      docSrc.startsWith('create_mode_storyboard') &&
+      Boolean(contractAny.stylePresetId || contractAny.visualStyleProfileId || contractAny.pinnedStyleProfileId);
     if (
       planSchemaVersion < 2 ||
       !input.scriptId ||
-      !input.styleId ||
+      (!input.styleId && !hasCreateModeStyle) ||
       !input.storyboardChecksum ||
       !input.timelineChecksum ||
       !input.rendererContract

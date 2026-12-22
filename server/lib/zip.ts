@@ -256,6 +256,103 @@ export function readZipTextEntries(buf: Buffer): ZipTextReadResult {
   return { documents, warnings: [...new Set(warnings)].slice(0, 40) };
 }
 
+/**
+ * Safely reads text XML payloads from OOXML archives (.docx, .pptx, .xlsx) completely in memory
+ * using identical central-directory and compression-bomb limits (no disk writes, no code execution).
+ */
+export function readZipOoxmlTextEntries(buf: Buffer): ZipTextReadResult {
+  const documents: ZipTextDocument[] = [];
+  const warnings: string[] = [];
+  const eocd = findEndOfCentralDirectory(buf);
+  if (eocd < 0) return { documents, warnings: ['OOXML archive directory is unreadable.'] };
+
+  const directorySize = buf.readUInt32LE(eocd + 12);
+  const directoryOffset = buf.readUInt32LE(eocd + 16);
+  const directoryEnd = directoryOffset + directorySize;
+  if (directoryEnd > eocd || directoryEnd > buf.length) {
+    return { documents, warnings: ['OOXML directory bounds are invalid.'] };
+  }
+
+  let ptr = directoryOffset;
+  let totalRead = 0;
+  const ranges: { start: number; end: number }[] = [];
+  while (ptr + 46 <= directoryEnd && buf.readUInt32LE(ptr) === 0x02014b50) {
+    const flags = buf.readUInt16LE(ptr + 8);
+    const method = buf.readUInt16LE(ptr + 10);
+    const compressedSize = buf.readUInt32LE(ptr + 20);
+    const uncompressedSize = buf.readUInt32LE(ptr + 24);
+    const nameLength = buf.readUInt16LE(ptr + 28);
+    const extraLength = buf.readUInt16LE(ptr + 30);
+    const commentLength = buf.readUInt16LE(ptr + 32);
+    const recordEnd = ptr + 46 + nameLength + extraLength + commentLength;
+    if (recordEnd > directoryEnd) break;
+    const name = buf.subarray(ptr + 46, ptr + 46 + nameLength).toString('utf8');
+    const localOffset = buf.readUInt32LE(ptr + 42);
+    ptr = recordEnd;
+
+    const isOoxmlTextTarget =
+      /^word\/document\.xml$/i.test(name) ||
+      /^word\/header\d*\.xml$/i.test(name) ||
+      /^ppt\/slides\/slide\d+\.xml$/i.test(name) ||
+      /^ppt\/notesSlides\/notesSlide\d+\.xml$/i.test(name) ||
+      /^xl\/sharedStrings\.xml$/i.test(name) ||
+      /^xl\/worksheets\/sheet\d+\.xml$/i.test(name);
+    if (!isOoxmlTextTarget) continue;
+    if (documents.length >= 24) {
+      warnings.push('OOXML slide/sheet extraction capped at 24 XML parts.');
+      break;
+    }
+    if (flags & 1) { warnings.push(`Encrypted OOXML part skipped: ${name}`); continue; }
+    if (method !== 0 && method !== 8) continue;
+    if (
+      compressedSize > TEXT_LIMITS.maxCompressedBytes ||
+      uncompressedSize > TEXT_LIMITS.maxFileBytes ||
+      totalRead + uncompressedSize > TEXT_LIMITS.maxTotalBytes
+    ) {
+      warnings.push(`OOXML part exceeded safe memory bounds: ${name}`);
+      continue;
+    }
+    if (localOffset + 30 > directoryOffset || buf.readUInt32LE(localOffset) !== 0x04034b50) continue;
+    const localFlags = buf.readUInt16LE(localOffset + 6);
+    const localMethod = buf.readUInt16LE(localOffset + 8);
+    const localNameLength = buf.readUInt16LE(localOffset + 26);
+    const localExtraLength = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    const dataEnd = dataStart + compressedSize;
+    const localName = buf.subarray(localOffset + 30, localOffset + 30 + localNameLength).toString('utf8');
+    if (localName !== name || localMethod !== method || (localFlags & 1) || dataStart > directoryOffset || dataEnd > directoryOffset) {
+      continue;
+    }
+    if (ranges.some((r) => dataStart < r.end && dataEnd > r.start)) continue;
+
+    try {
+      const compressed = buf.subarray(dataStart, dataEnd);
+      const content = method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed, { maxOutputLength: TEXT_LIMITS.maxFileBytes });
+      if (content.length !== uncompressedSize || content.includes(0)) continue;
+      ranges.push({ start: dataStart, end: dataEnd });
+      totalRead += content.length;
+      const xml = content.toString('utf8');
+      const stripped = xml
+        .replace(/<\/(?:a:p|w:p|p|si|row|tr)>/gi, '\n')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\n\s*\n+/g, '\n')
+        .trim();
+      if (stripped) {
+        documents.push({ name, text: stripped });
+      }
+    } catch {
+      warnings.push(`OOXML decompression failed: ${name}`);
+    }
+  }
+  return { documents, warnings: [...new Set(warnings)].slice(0, 40) };
+}
+
 function findEndOfCentralDirectory(buf: Buffer): number {
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 66_000); i--) {
     if (buf.readUInt32LE(i) !== 0x06054b50) continue;

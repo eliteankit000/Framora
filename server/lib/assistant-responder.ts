@@ -12,6 +12,7 @@ export interface ResponderContext {
   editingMode?: boolean;
   attachments?: string[];
   attachmentRoles?: Record<string, string>;
+  attachmentRightsConfirmed?: Record<string, boolean>;
   selectionContext?: Record<string, unknown>;
 }
 
@@ -56,6 +57,37 @@ export interface ResponderResult {
     analysis?: any;
     executedResults?: Record<string, any>;
     proposedActions?: any[];
+    reverseEngineeringMode?: boolean;
+    mode?: string;
+    intents?: string[];
+    activeStyle?: any;
+    latestSet?: any;
+    activeJob?: any;
+    styleArtifact?: any;
+    unifiedIntents?: string[];
+    artifacts?: any[];
+    generativeArtifacts?: any[];
+    blockedCrossModeOperation?: boolean;
+    requiredMode?: 'create' | 'edit' | 'reverse_engineering';
+    allowedTools?: string[];
+    sharedCapabilities?: string[];
+    suggestedModeSwitch?: {
+      requiredMode: 'create' | 'edit' | 'reverse_engineering';
+      label: string;
+      reason?: string;
+      operationSummary?: string;
+    };
+    modeAnnouncement?: {
+      type: 'mode_announcement';
+      mode: 'create' | 'edit' | 'reverse_engineering';
+      previousMode?: 'create' | 'edit' | 'reverse_engineering';
+      conversationId: string;
+      timestamp: string;
+      headline: string;
+      description: string;
+      contextNote: string;
+    };
+    timestamp?: string;
   };
   metadata?: Record<string, unknown>;
 }

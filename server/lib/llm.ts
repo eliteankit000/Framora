@@ -1,3 +1,10 @@
+import {
+  EMIT_UI_ARTIFACT_TOOL,
+  extractModelArtifactBlocksFromText,
+  sanitizeServerGenerativeArtifacts,
+  type ServerGenerativeArtifact,
+} from './generative-ui.ts';
+
 /**
  * Provider-agnostic LLM adapter.
  *
@@ -7,7 +14,13 @@
  */
 export type LlmProviderId = 'local-deterministic' | 'openai' | 'anthropic';
 
-export type LlmResult = { text: string; provider: LlmProviderId; model: string; latencyMs: number };
+export type LlmResult = {
+  text: string;
+  provider: LlmProviderId;
+  model: string;
+  latencyMs: number;
+  artifacts?: ServerGenerativeArtifact[];
+};
 
 export function activeProvider(): { id: LlmProviderId; model: string; configured: boolean } {
   const provider = (process.env.VISTOON_LLM_PROVIDER ?? '').toLowerCase();
@@ -217,4 +230,107 @@ export async function requestCorrection(input: {
   }
   await new Promise((r) => setTimeout(r, 220));
   return { text: text.trim(), provider: 'local-deterministic', model: 'vistoon-draft-engine-1', latencyMs: Date.now() - started };
+}
+
+/**
+ * Exposes a constrained UI artifact emission tool (`emit_ui_artifact`) + structured block parser
+ * to hosted models without permitting raw HTML, CSS, or arbitrary code execution.
+ */
+export async function callHostedWithArtifactTools(
+  system: string,
+  user: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<LlmResult> {
+  const p = activeProvider();
+  const started = Date.now();
+  if (!p.configured) {
+    return {
+      text: '',
+      provider: 'local-deterministic',
+      model: p.model,
+      latencyMs: Date.now() - started,
+      artifacts: [],
+    };
+  }
+
+  const guardedSystem = [
+    system,
+    'When structured interactive UI helps the user, call the `emit_ui_artifact` tool or emit a ```framora-artifact JSON block matching schemaVersion 1 and allowlisted actionId values.',
+    'NEVER output raw HTML, CSS, SVG scripts, JavaScript, or arbitrary external URLs inside artifacts.',
+  ].join('\n');
+
+  if (p.id === 'openai') {
+    const res = await fetchFn('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: p.model,
+        temperature: 0.4,
+        messages: [
+          { role: 'system', content: guardedSystem },
+          { role: 'user', content: user },
+        ],
+        tools: [{ type: 'function', function: EMIT_UI_ARTIFACT_TOOL }],
+        tool_choice: 'auto',
+      }),
+    });
+    if (!res.ok) throw new Error(`LLM provider error ${res.status}`);
+    const json = (await res.json()) as any;
+    const msg = json.choices?.[0]?.message || {};
+    const toolCandidates: unknown[] = [];
+    if (Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        if (tc?.function?.name === EMIT_UI_ARTIFACT_TOOL.name && typeof tc.function.arguments === 'string') {
+          try {
+            toolCandidates.push(JSON.parse(tc.function.arguments));
+          } catch {
+            // Invalid JSON from model falls back safely
+          }
+        }
+      }
+    }
+    const { cleanText, artifacts: textArtifacts } = extractModelArtifactBlocksFromText(msg.content || '');
+    const artifacts = sanitizeServerGenerativeArtifacts([...toolCandidates, ...textArtifacts]);
+    return { text: cleanText, provider: p.id, model: p.model, latencyMs: Date.now() - started, artifacts };
+  }
+
+  const res = await fetchFn('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': process.env.ANTHROPIC_API_KEY ?? '',
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: p.model,
+      max_tokens: 2000,
+      system: guardedSystem,
+      messages: [{ role: 'user', content: user }],
+      tools: [
+        {
+          name: EMIT_UI_ARTIFACT_TOOL.name,
+          description: EMIT_UI_ARTIFACT_TOOL.description,
+          input_schema: EMIT_UI_ARTIFACT_TOOL.parameters,
+        },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`LLM provider error ${res.status}`);
+  const json = (await res.json()) as any;
+  const blocks = Array.isArray(json.content) ? json.content : [];
+  const rawTexts: string[] = [];
+  const toolCandidates: unknown[] = [];
+  for (const blk of blocks) {
+    if (blk?.type === 'text' && typeof blk.text === 'string') {
+      rawTexts.push(blk.text);
+    } else if (blk?.type === 'tool_use' && blk.name === EMIT_UI_ARTIFACT_TOOL.name && blk.input) {
+      toolCandidates.push(blk.input);
+    }
+  }
+  const { cleanText, artifacts: textArtifacts } = extractModelArtifactBlocksFromText(rawTexts.join('\n'));
+  const artifacts = sanitizeServerGenerativeArtifacts([...toolCandidates, ...textArtifacts]);
+  return { text: cleanText, provider: p.id, model: p.model, latencyMs: Date.now() - started, artifacts };
 }

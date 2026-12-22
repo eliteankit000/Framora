@@ -26,6 +26,7 @@ import {
   type Episode,
   type StylePalette,
 } from './engine.ts';
+import { executeCreateModeRenderPipeline } from './create-mode/render-engine.ts';
 import { probeMedia } from './media.ts';
 import { countText } from './text.ts';
 import { CLOUD_RENDER_WORKER_CONFIGURED } from './render-capability.ts';
@@ -129,6 +130,7 @@ interface JobCtx {
   style?: Record<string, any>;
   profile?: Record<string, any>;
   voiceover?: Record<string, any>;
+  authorizedPlanRev?: Record<string, any>;
   jobType: RenderJobType;
   workspace: string;
 }
@@ -204,6 +206,7 @@ export async function assertWorkerCanExecuteJobTx(tx: TxClient, ctx: JobCtx): Pr
     });
     authorizedRev = authRender.revision;
   }
+  ctx.authorizedPlanRev = authorizedRev;
 
   if (
     (authorizedRev.source_script_id ?? null) !== (video.script_id ?? null) ||
@@ -216,7 +219,12 @@ export async function assertWorkerCanExecuteJobTx(tx: TxClient, ctx: JobCtx): Pr
     throw new Error('Video project setup no longer matches the approved plan revision');
   }
 
-  const presetStyleId = String(video.style_id ?? '');
+  const revContract = safeJsonParse<Record<string, unknown>>(authorizedRev.renderer_contract, {});
+  const presetStyleId = String(
+    video.style_id ??
+      revContract.stylePresetId ??
+      (revContract.visualStyleProfileId || revContract.pinnedStyleProfileId ? 'minimal-motion' : ''),
+  );
   if (!BUILTIN_STYLE_PRESET_IDS.has(presetStyleId)) {
     if (!style || style.deleted_at) {
       throw new Error('Select a published animation style');
@@ -632,34 +640,68 @@ export async function runToCompletion(jobId: string, lease?: WorkerLeaseOptions)
           [jobId],
         );
         await addEventTx(tx, jobId, 'step', 'Worker preflight authorization passed');
-        return loaded;
+        const planDoc = safeJsonParse<Record<string, unknown>>(loaded.authorizedPlanRev?.plan_document, {});
+        const hasCreateSb = await tx.get<{ id: string }>(
+          `SELECT id FROM cm_storyboards WHERE project_id = ? AND user_id = ? LIMIT 1`,
+          [loaded.project.id, ownerId],
+        );
+        const isCreatePipeline =
+          String(planDoc.source || '').startsWith('create_mode_storyboard') || Boolean(hasCreateSb);
+        return { loaded, isCreatePipeline };
       },
     );
 
+    const jobCtx = ctx.loaded;
+    if (ctx.isCreatePipeline) {
+      await executeCreateModeRenderPipeline({
+        jobId,
+        ownerId,
+        videoProjectId: jobCtx.video.id,
+        projectId: jobCtx.project.id,
+        planRevisionId: String(jobCtx.job.plan_revision_id),
+        planHash: String(jobCtx.job.approved_plan_hash),
+        workspace: jobCtx.workspace,
+        reservationId,
+        voiceoverRow: jobCtx.voiceover ?? null,
+        renewLease: () => renewLeaseAndCheckActive(ownerId, jobId, lease),
+        updateJobStage: async (status, progress, message, metadata) => {
+          await setJobStatePinned(ownerId, jobId, status as JobState, { progress });
+          if (message) {
+            await withTransaction(
+              { tenantId: ownerId, userId: ownerId, roleContext: 'worker', purpose: 'cm_render_stage_evt' },
+              (tx) => addEventTx(tx, jobId, 'step', message, metadata ?? { stage: status }),
+            );
+          }
+        },
+        failSafely: (err) => failJobSafely(ownerId, jobId, err, reservationId),
+      });
+      return;
+    }
+
     // Phase 2 (NO open DB transaction): reconstruct or load episode/timeline, encode, mix, master, QA, upload
-    const epPath = path.join(ctx.workspace, 'episode.json');
-    const tlPath = path.join(ctx.workspace, 'timeline.json');
+    const epPath = path.join(jobCtx.workspace, 'episode.json');
+    const tlPath = path.join(jobCtx.workspace, 'timeline.json');
     let episode: Episode;
     let timeline: ReturnType<typeof compileTimeline>;
 
     if (fs.existsSync(epPath) && fs.existsSync(tlPath)) {
       episode = JSON.parse(fs.readFileSync(epPath, 'utf8')) as Episode;
       timeline = JSON.parse(fs.readFileSync(tlPath, 'utf8'));
-    } else if (ctx.video.episode_json && ctx.video.timeline_json) {
-      episode = safeJsonParse<Episode>(ctx.video.episode_json, null as any);
-      timeline = safeJsonParse<ReturnType<typeof compileTimeline>>(ctx.video.timeline_json, null as any);
+    } else if (jobCtx.video.episode_json && jobCtx.video.timeline_json) {
+      episode = safeJsonParse<Episode>(jobCtx.video.episode_json, null as any);
+      timeline = safeJsonParse<ReturnType<typeof compileTimeline>>(jobCtx.video.timeline_json, null as any);
     } else {
-      if (!ctx.script) throw new Error('Script missing for render reconstruction');
-      const [w, h] = String(ctx.video.resolution ?? '720x1280').split('x').map(Number);
-      const effectiveStyle = ctx.style ?? { id: ctx.video.style_id ?? 'auto', name: ctx.video.style_id ?? 'Auto', version: 1, category: '2d' };
-      const profileJson = ctx.profile ? safeJsonParse<any>(ctx.profile.profile, {}) : null;
+      if (!jobCtx.script) throw new Error('Script missing for render reconstruction');
+      const [w, h] = String(jobCtx.video.resolution ?? '720x1280').split('x').map(Number);
+      const effectiveStyle = jobCtx.style ?? { id: jobCtx.video.style_id ?? 'auto', name: jobCtx.video.style_id ?? 'Auto', version: 1, category: '2d' };
+      const profileJson = jobCtx.profile ? safeJsonParse<any>(jobCtx.profile.profile, {}) : null;
       episode = {
         engine: ENGINE.engineId,
-        projectId: ctx.project.id,
-        title: String(ctx.project.title || ctx.project.name || 'Untitled'),
-        language: String(ctx.script?.language || 'en'),
-        format: String(ctx.project.format || 'short'),
-        aspectRatio: ctx.video.aspect_ratio,
+        projectId: jobCtx.project.id,
+        title: String(jobCtx.project.title || jobCtx.project.name || 'Untitled'),
+        language: String(jobCtx.script?.language || 'en'),
+        format: String(jobCtx.project.format || 'short'),
+        aspectRatio: jobCtx.video.aspect_ratio,
         width: w || 720,
         height: h || 1280,
         fps: 30,
@@ -667,27 +709,27 @@ export async function runToCompletion(jobId: string, lease?: WorkerLeaseOptions)
           id: effectiveStyle.id,
           name: effectiveStyle.name,
           version: Number(effectiveStyle.version ?? 1),
-          palette: paletteOf(effectiveStyle, ctx.profile),
+          palette: paletteOf(effectiveStyle, jobCtx.profile),
         },
-        referenceProfile: ctx.profile
+        referenceProfile: jobCtx.profile
           ? {
-              id: ctx.profile.id,
-              name: ctx.profile.name,
+              id: jobCtx.profile.id,
+              name: jobCtx.profile.name,
               palette: Array.isArray(profileJson?.palette) ? profileJson.palette : Object.values(profileJson?.palette ?? {}).filter((v): v is string => typeof v === 'string'),
               pacing: String(profileJson?.pacing ?? 'balanced'),
             }
           : null,
         audio: {
-          voiceoverAssetId: ctx.voiceover?.id ?? null,
+          voiceoverAssetId: jobCtx.voiceover?.id ?? null,
           duration: 0,
           timingSource: 'estimated',
         },
         shots: [],
-        script: ctx.script.content,
+        script: jobCtx.script.content,
       };
-      const plan = planShots(ctx.script.content, {
+      const plan = planShots(jobCtx.script.content, {
         maxShots: 12,
-        aspectRatio: ctx.video.aspect_ratio,
+        aspectRatio: jobCtx.video.aspect_ratio,
         styleId: effectiveStyle.id,
         styleVersion: Number(effectiveStyle.version ?? 1),
         totalDuration: 0,
@@ -695,7 +737,7 @@ export async function runToCompletion(jobId: string, lease?: WorkerLeaseOptions)
       timeline = compileTimeline({ ...episode, shots: [] }, plan);
     }
 
-    const framesDir = path.join(ctx.workspace, 'frames');
+    const framesDir = path.join(jobCtx.workspace, 'frames');
     const cacheDir = path.join(STORAGE_DIR, 'cache', 'shots');
     if (!fs.existsSync(framesDir) || fs.readdirSync(framesDir).length === 0) {
       await renderShotFrames(timeline, episode, framesDir, cacheDir);
@@ -703,18 +745,18 @@ export async function runToCompletion(jobId: string, lease?: WorkerLeaseOptions)
 
     if (!(await renewLeaseAndCheckActive(ownerId, jobId, lease))) return;
 
-    const voiceoverAbs = ctx.voiceover ? await resolveWorkerVoiceoverPath(ctx.voiceover, ctx.workspace) : null;
-    const silent = path.join(ctx.workspace, 'silent.mp4');
+    const voiceoverAbs = jobCtx.voiceover ? await resolveWorkerVoiceoverPath(jobCtx.voiceover, jobCtx.workspace) : null;
+    const silent = path.join(jobCtx.workspace, 'silent.mp4');
     await encodeVideo(framesDir, timeline, null, silent);
 
     if (!(await renewLeaseAndCheckActive(ownerId, jobId, lease))) return;
     await setJobStatePinned(ownerId, jobId, 'mixing');
-    const mixed = path.join(ctx.workspace, 'mixed.mp4');
+    const mixed = path.join(jobCtx.workspace, 'mixed.mp4');
     await mixAudio(silent, voiceoverAbs, mixed, timeline.totalDuration);
 
     if (!(await renewLeaseAndCheckActive(ownerId, jobId, lease))) return;
     await setJobStatePinned(ownerId, jobId, 'mastering');
-    const finalPath = path.join(ctx.workspace, 'final.mp4');
+    const finalPath = path.join(jobCtx.workspace, 'final.mp4');
     await masterVideo(mixed, finalPath);
 
     if (!(await renewLeaseAndCheckActive(ownerId, jobId, lease))) return;
@@ -778,7 +820,7 @@ export async function runToCompletion(jobId: string, lease?: WorkerLeaseOptions)
 
         await tx.run(
           `UPDATE video_projects SET status = 'completed', updated_at = NOW() WHERE id = ? AND user_id = ?`,
-          [ctx.video.id, ownerId],
+          [jobCtx.video.id, ownerId],
         );
         await trackUsageTx(tx, ownerId, 'render_seconds', qa.file.durationSec, 'seconds', 0, {
           jobId,

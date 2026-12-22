@@ -5,11 +5,20 @@ import { requireAuth, requireVerifiedEmail, requireAdmin } from '../lib/auth.ts'
 import {
   getEditModeCapabilitiesTx,
   requireEditModeAccess,
+  resolveEditModeAccessTx,
   setEditModeEntitlementTx,
 } from '../lib/edit-mode/access.ts';
-import { resolveCreateModeAccessTx } from '../lib/create-mode/access.ts';
-import { resolveReverseEngineeringAccessTx } from '../lib/reverse-engineering/access.ts';
+import {
+  getCreateModeCapabilitiesTx,
+  resolveCreateModeAccessTx,
+} from '../lib/create-mode/access.ts';
+import {
+  getReverseEngineeringCapabilitiesTx,
+  resolveReverseEngineeringAccessTx,
+} from '../lib/reverse-engineering/access.ts';
+import { grantScopedFeatureEntitlementTx } from '../lib/workspace-mode-access.ts';
 import { EDIT_AGENT_REGISTRY } from '../lib/edit-mode/agents.ts';
+import { normalizeProductionMode, switchConversationModeTx } from '../lib/mode-tool-registry.ts';
 import {
   EditOrchestratorSchemas,
   cancelActiveEditOrchestratorRun,
@@ -143,6 +152,7 @@ editModeRouter.patch('/edit/admin/release-gate', requireAdmin, async (req, res, 
 
 /**
  * Three-mode session persistence endpoint ('create' | 'edit' | 'reverse_engineering' — requires authorization for target mode).
+ * Persists a single non-duplicating `system` mode announcement message on genuine mode changes.
  */
 editModeRouter.patch('/composer/sessions/:conversationId/mode', requireVerifiedEmail, async (req, res, next) => {
   const conversationId = String(req.params.conversationId);
@@ -152,44 +162,124 @@ editModeRouter.patch('/composer/sessions/:conversationId/mode', requireVerifiedE
   try {
     const out = await withTransaction(
       { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 'composer_switch_mode' },
-      async (tx) => {
-        if (parsed.data.mode === 'create') {
-          const cmAccess = await resolveCreateModeAccessTx(tx, req.user);
-          if (!cmAccess.authorized) {
-            throw Object.assign(new Error(cmAccess.reason), { status: 403, code: 'CREATE_MODE_INTERNAL_ONLY' });
-          }
-        }
-        if (parsed.data.mode === 'edit') {
-          const caps = await getEditModeCapabilitiesTx(tx, req.user);
-          if (!caps.authorized) {
-            throw Object.assign(new Error(caps.reason), { status: 403, code: 'EDIT_MODE_INTERNAL_ONLY' });
-          }
-        }
-        if (parsed.data.mode === 'reverse_engineering') {
-          const reAccess = await resolveReverseEngineeringAccessTx(tx, req.user);
-          if (!reAccess.authorized) {
-            throw Object.assign(new Error(reAccess.reason), { status: 403, code: 'RE_MODE_INTERNAL_ONLY' });
-          }
-        }
-        const conv = await tx.get<any>(
-          `SELECT id, project_id FROM conversations WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
-          [conversationId, req.user!.id],
-        );
-        if (!conv) return null;
-        await tx.run(
-          `UPDATE conversations SET active_composer_mode = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
-          [parsed.data.mode, now(), conversationId, req.user!.id],
-        );
-        const context = parsed.data.mode === 'edit'
-          ? await resolveEditContextTx(tx, req.user!.id, conv.project_id)
-          : null;
-        return { mode: parsed.data.mode, conversationId, projectId: conv.project_id, context };
-      },
+      (tx) =>
+        switchConversationModeTx(tx, {
+          user: req.user!,
+          conversationId,
+          mode: parsed.data.mode,
+        }),
     );
     if (!out) return res.status(404).json({ error: 'Conversation not found' });
     return res.json(out);
   } catch (err: any) {
     if (err?.status === 403) return res.status(403).json({ error: err.message, code: err.code });
+    return next(err);
+  }
+});
+
+/**
+ * Server-enforced workspace mode unlock endpoint invoked from the Prompt Box ("Workspace mode").
+ * - Respects platform kill switches unconditionally (never bypasses disabled modes).
+ * - Requires MFA-verified admin + explicit approval in production; allows verified users
+ *   to unlock scoped Create/Edit entitlements cleanly in non-production workspaces.
+ */
+editModeRouter.post('/composer/modes/unlock', requireVerifiedEmail, async (req, res, next) => {
+  const parsed = z.object({
+    modes: z.array(z.enum(['create', 'edit'])).min(1).max(2),
+    scope: z.enum(['workspace_user', 'public_release']).optional().default('workspace_user'),
+    confirmReleaseApproval: z.boolean().optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Modes must include create and/or edit' });
+  }
+
+  const targetModes = Array.from(new Set(parsed.data.modes));
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (parsed.data.scope === 'public_release') {
+    if (req.user!.role !== 'admin') {
+      return res.status(403).json({ error: 'Admin privileges required', code: 'ADMIN_REQUIRED' });
+    }
+    if (parsed.data.confirmReleaseApproval !== true) {
+      return res.status(409).json({
+        error: 'Public release of workspace modes requires explicit release gate approval confirmation.',
+        code: 'RELEASE_APPROVAL_REQUIRED',
+      });
+    }
+  } else if (isProd && req.user!.role !== 'admin') {
+    return res.status(403).json({
+      error: 'Create and Edit production release requires admin approval.',
+      code: 'INTERNAL_RELEASE_REQUIRED',
+    });
+  }
+
+  try {
+    const result = await withTransaction(
+      parsed.data.scope === 'public_release'
+        ? { tenantId: null, userId: req.user!.id, roleContext: 'admin', purpose: 'composer_unlock_public_release' }
+        : { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 'composer_unlock_workspace_modes' },
+      async (tx) => {
+        for (const mode of targetModes) {
+          const access = mode === 'create'
+            ? await resolveCreateModeAccessTx(tx, req.user)
+            : await resolveEditModeAccessTx(tx, req.user);
+          if (access.killSwitchActive) {
+            throw Object.assign(new Error(access.reason), { status: 403, code: 'MODE_KILL_SWITCH_ACTIVE' });
+          }
+          if (parsed.data.scope === 'public_release') {
+            const prefix = mode === 'create' ? 'create_mode' : 'edit_mode';
+            await tx.run(
+              `INSERT INTO settings (key, value) VALUES (?, 'true') ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+              [`${prefix}_public_enabled`],
+            );
+            await tx.run(
+              `INSERT INTO settings (key, value) VALUES (?, 'false') ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+              [`${prefix}_internal_only`],
+            );
+            await tx.run(
+              `INSERT INTO audit_logs (id, actor_id, actor_email, action, entity_type, entity_id, details, created_at)
+               VALUES (?, ?, ?, ?, 'settings', ?, ?, ?)`,
+              [
+                uid('aud'),
+                req.user!.id,
+                req.user!.email,
+                `admin.${prefix}_release_gate`,
+                prefix,
+                JSON.stringify({ publicEnabled: true, confirmReleaseApproval: true, source: 'prompt_box' }),
+                now(),
+              ],
+            );
+          } else if (!access.authorized) {
+            await grantScopedFeatureEntitlementTx(tx, {
+              actorId: req.user!.id,
+              actorEmail: req.user!.email,
+              targetUserId: req.user!.id,
+              featureKey: mode === 'create' ? 'create_mode' : 'edit_mode',
+              note: 'Unlocked from Prompt Box Workspace mode selector',
+              auditAction: mode === 'create' ? 'composer.create_mode_unlocked' : 'composer.edit_mode_unlocked',
+            });
+          }
+        }
+
+        const [createCaps, editCaps, reCaps] = await Promise.all([
+          getCreateModeCapabilitiesTx(tx, req.user),
+          getEditModeCapabilitiesTx(tx, req.user),
+          getReverseEngineeringCapabilitiesTx(tx, req.user),
+        ]);
+        return {
+          ok: true,
+          unlockedModes: targetModes,
+          create: createCaps,
+          edit: editCaps,
+          reverseEngineering: reCaps,
+        };
+      },
+    );
+    return res.json(result);
+  } catch (err: any) {
+    if (err?.status === 403 || err?.status === 409) {
+      return res.status(err.status).json({ error: err.message, code: err.code });
+    }
     return next(err);
   }
 });
@@ -244,8 +334,24 @@ editModeRouter.post('/edit/orchestrate', requireVerifiedEmail, async (req, res, 
   try {
     const result = await withTransaction(
       { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 'edit_orchestrate' },
-      (tx) =>
-        runEditModeOrchestratorTx(tx, {
+      async (tx) => {
+        if (parsed.data.conversationId) {
+          const conv = await tx.get<{ id: string; active_composer_mode: string | null }>(
+            `SELECT id, active_composer_mode FROM conversations WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+            [parsed.data.conversationId, req.user!.id],
+          );
+          if (!conv) {
+            throw Object.assign(new Error('Conversation not found'), { status: 404, code: 'CONVERSATION_NOT_FOUND' });
+          }
+          const activeMode = normalizeProductionMode(conv.active_composer_mode);
+          if (activeMode !== 'edit') {
+            throw Object.assign(
+              new Error(`Conversation is currently in ${activeMode} mode; switch to edit mode before calling Edit orchestrator tools.`),
+              { status: 403, code: 'MODE_ISOLATION_VIOLATION', activeMode, requiredMode: 'edit' },
+            );
+          }
+        }
+        return runEditModeOrchestratorTx(tx, {
           userId: req.user!.id,
           userEmail: req.user!.email,
           conversationId: parsed.data.conversationId ?? null,
@@ -253,10 +359,14 @@ editModeRouter.post('/edit/orchestrate', requireVerifiedEmail, async (req, res, 
           prompt: parsed.data.prompt,
           selectionContext: parsed.data.selectionContext,
           aspectRatio: parsed.data.aspectRatio,
-        }),
+        });
+      },
     );
     return res.json(result);
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.status === 403 || err?.status === 404) {
+      return res.status(err.status).json({ error: err.message, code: err.code, activeMode: err.activeMode, requiredMode: err.requiredMode });
+    }
     return next(err);
   }
 });

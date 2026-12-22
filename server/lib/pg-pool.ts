@@ -114,6 +114,10 @@ export function createPgTransactionDatabase(
   return {
     async withTransaction<T>(ctx: TenantTxContext, fn: (tx: TxClient) => Promise<T>): Promise<T> {
       const client = await pool.connect();
+      const onClientError = (err: Error) => {
+        console.error('[pg-pool] Checked-out client error:', err.message);
+      };
+      client.on('error', onClientError);
       const state = { closed: false };
       let rollbackFailed = false;
       const iso = ctx.isolationLevel === 'REPEATABLE READ' ? 'REPEATABLE READ' : 'READ COMMITTED';
@@ -145,6 +149,7 @@ export function createPgTransactionDatabase(
         throw err;
       } finally {
         state.closed = true;
+        client.off('error', onClientError);
         client.release(rollbackFailed);
       }
     },

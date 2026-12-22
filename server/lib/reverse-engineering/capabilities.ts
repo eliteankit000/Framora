@@ -24,6 +24,7 @@ export interface ReEnvironmentProbe {
   ffmpegAvailable: boolean;
   pythonAvailable: boolean;
   pythonModules: Record<string, boolean>;
+  fasterWhisperLocalModel: boolean;
   dockerAvailable: boolean;
   cloudRenderConfigured: boolean;
   openaiConfigured: boolean;
@@ -31,9 +32,11 @@ export interface ReEnvironmentProbe {
 }
 
 let cachedProbe: { value: ReEnvironmentProbe; expiresAt: number } | null = null;
+let inFlightProbe: Promise<ReEnvironmentProbe> | null = null;
 
 export function resetCapabilityProbeCache(): void {
   cachedProbe = null;
+  inFlightProbe = null;
 }
 
 export async function probeReverseEngineeringEnvironment(forceRefresh = false): Promise<ReEnvironmentProbe> {
@@ -41,61 +44,77 @@ export async function probeReverseEngineeringEnvironment(forceRefresh = false): 
   if (!forceRefresh && cachedProbe && cachedProbe.expiresAt > nowMs) {
     return cachedProbe.value;
   }
-
-  const pyModules = {
-    PIL: false,
-    numpy: false,
-    scipy: false,
-    cv2: false,
-    scenedetect: false,
-    faster_whisper: false,
-    demucs: false,
-    rapidocr_onnxruntime: false,
-    easyocr: false,
-  };
-
-  let pythonAvailable = false;
-  try {
-    const checkScript = [
-      'import importlib.util, json',
-      `mods = ${JSON.stringify(Object.keys(pyModules))}`,
-      'print(json.dumps({m: importlib.util.find_spec(m) is not None for m in mods}))',
-    ].join('; ');
-    const { stdout } = await execFileAsync(PYTHON, ['-c', checkScript], {
-      timeout: 12_000,
-      maxBuffer: 256 * 1024,
-      env: buildChildProcessEnv(process.env),
-    });
-    pythonAvailable = true;
-    const parsed = JSON.parse(stdout.trim() || '{}') as Record<string, boolean>;
-    for (const k of Object.keys(pyModules)) {
-      pyModules[k as keyof typeof pyModules] = Boolean(parsed[k]);
-    }
-  } catch {
-    pythonAvailable = fs.existsSync(PYTHON);
+  if (!forceRefresh && inFlightProbe) {
+    return inFlightProbe;
   }
 
-  let dockerAvailable = false;
+  inFlightProbe = (async () => {
+    const pyModules = {
+      PIL: false,
+      numpy: false,
+      scipy: false,
+      cv2: false,
+      scenedetect: false,
+      faster_whisper: false,
+      demucs: false,
+      rapidocr_onnxruntime: false,
+      easyocr: false,
+    };
+    let fasterWhisperLocalModel = false;
+
+    const pythonProbePromise = (async (): Promise<boolean> => {
+      try {
+        const checkScript = [
+          'import importlib.util, json, os',
+          `mods = ${JSON.stringify(Object.keys(pyModules))}`,
+          'res = {m: importlib.util.find_spec(m) is not None for m in mods}',
+          'hub = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")',
+          'res["__fw_local__"] = bool(res.get("faster_whisper") and os.path.isdir(hub) and any("faster-whisper" in d for d in os.listdir(hub)))',
+          'print(json.dumps(res))',
+        ].join('; ');
+        const { stdout } = await execFileAsync(PYTHON, ['-c', checkScript], {
+          timeout: 6_000,
+          maxBuffer: 256 * 1024,
+          env: buildChildProcessEnv(process.env),
+        });
+        const parsed = JSON.parse(stdout.trim() || '{}') as Record<string, boolean>;
+        for (const k of Object.keys(pyModules)) {
+          pyModules[k as keyof typeof pyModules] = Boolean(parsed[k]);
+        }
+        fasterWhisperLocalModel = Boolean(parsed.__fw_local__);
+        return true;
+      } catch {
+        return fs.existsSync(PYTHON);
+      }
+    })();
+
+    const dockerProbePromise = checkDockerAvailable()
+      .then((d) => Boolean(d?.available))
+      .catch(() => false);
+
+    const [pythonAvailable, dockerAvailable] = await Promise.all([pythonProbePromise, dockerProbePromise]);
+
+    const probe: ReEnvironmentProbe = {
+      probedAt: new Date().toISOString(),
+      ffmpegAvailable: HAS_FFMPEG,
+      pythonAvailable,
+      pythonModules: pyModules,
+      fasterWhisperLocalModel,
+      dockerAvailable,
+      cloudRenderConfigured: CLOUD_RENDER_WORKER_CONFIGURED,
+      openaiConfigured: Boolean(process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim().length > 8),
+      anthropicConfigured: Boolean(process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim().length > 8),
+    };
+
+    cachedProbe = { value: probe, expiresAt: Date.now() + 60_000 };
+    return probe;
+  })();
+
   try {
-    const dockerStatus = await checkDockerAvailable();
-    dockerAvailable = Boolean(dockerStatus?.available);
-  } catch {
-    dockerAvailable = false;
+    return await inFlightProbe;
+  } finally {
+    inFlightProbe = null;
   }
-
-  const probe: ReEnvironmentProbe = {
-    probedAt: new Date().toISOString(),
-    ffmpegAvailable: HAS_FFMPEG,
-    pythonAvailable,
-    pythonModules: pyModules,
-    dockerAvailable,
-    cloudRenderConfigured: CLOUD_RENDER_WORKER_CONFIGURED,
-    openaiConfigured: Boolean(process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim().length > 8),
-    anthropicConfigured: Boolean(process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim().length > 8),
-  };
-
-  cachedProbe = { value: probe, expiresAt: nowMs + 60_000 };
-  return probe;
 }
 
 export function buildAnalyzerCapabilityRegistry(env: ReEnvironmentProbe): ReAnalyzerCapability[] {
@@ -200,6 +219,17 @@ export function buildAnalyzerCapabilityRegistry(env: ReEnvironmentProbe): ReAnal
       dependsOn: ['cv2'],
     },
     {
+      id: 'B6_FREEZE_AND_SHOT_REPETITION',
+      group: 'visual_motion',
+      label: 'Freeze Frames & Repeated Shot Similarity',
+      state: hasCoreMedia ? 'measured' : 'unavailable',
+      engine: 'numpy frame diff + 64-bit dHash Hamming distance',
+      reason: hasCoreMedia
+        ? 'Counts freeze-frame holds, flash cuts, and repeated non-adjacent visual callbacks'
+        : 'numpy or Pillow missing',
+      dependsOn: ['PIL', 'numpy'],
+    },
+    {
       id: 'C1_DOMINANT_PALETTE_EXTRACTION',
       group: 'color_framing',
       label: 'Global & Per-Shot Dominant Palette Extraction',
@@ -287,11 +317,22 @@ export function buildAnalyzerCapabilityRegistry(env: ReEnvironmentProbe): ReAnal
     {
       id: 'E4_SPEECH_ASR_AND_WORD_TIMESTAMPS',
       group: 'audio',
-      label: 'Automatic Speech Recognition & Word Timestamps',
-      state: env.pythonModules.faster_whisper ? 'measured' : 'unavailable',
-      engine: 'none (faster_whisper not installed)',
-      reason: 'faster_whisper is not installed and remote ASR transcription is unconfigured',
+      label: 'Offline Speech ASR & Delivery WPM Cadence',
+      state: env.pythonModules.faster_whisper && env.fasterWhisperLocalModel ? 'measured' : 'unavailable',
+      engine: env.pythonModules.faster_whisper && env.fasterWhisperLocalModel ? 'faster_whisper (local_files_only=True)' : 'none (offline faster_whisper model unavailable)',
+      reason: env.pythonModules.faster_whisper && env.fasterWhisperLocalModel
+        ? 'Local cached faster_whisper model active with local_files_only=True for WPM, first-3s hook density & pause counts'
+        : 'Offline faster_whisper weights are unavailable on host (remote downloads blocked by worker sandbox)',
       dependsOn: ['faster_whisper'],
+    },
+    {
+      id: 'E6_BEAT_CUT_ALIGNMENT',
+      group: 'audio',
+      label: 'Beat-to-Cut Audio/Visual Synchronization',
+      state: hasAudioDsp ? 'measured' : 'unavailable',
+      engine: 'scipy onset timestamps vs ffmpeg/hist cut deltas (<=200ms)',
+      reason: hasAudioDsp ? 'Measures fraction of visual cuts landing within 200ms of spectral audio onsets' : 'scipy or ffmpeg missing',
+      dependsOn: ['ffmpeg', 'scipy'],
     },
     {
       id: 'E5_VOCAL_STEM_SEPARATION',

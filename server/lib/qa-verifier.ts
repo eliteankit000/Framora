@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import { promisify } from 'node:util';
-import { buildChildProcessEnv } from './media.ts';
+import { FFMPEG, FFPROBE, HAS_FFMPEG, buildChildProcessEnv, probeMedia } from './media.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -84,12 +84,52 @@ function parseRationalFps(raw: string | undefined): { num: number; den: number }
 }
 
 export async function runFfprobeJson(filePath: string): Promise<FfprobeJsonResult> {
-  const { stdout } = await execFileAsync(
-    'ffprobe',
-    ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
-    { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, env: buildChildProcessEnv(process.env) },
-  );
-  return JSON.parse(stdout || '{}') as FfprobeJsonResult;
+  try {
+    const { stdout } = await execFileAsync(
+      FFPROBE || 'ffprobe',
+      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, env: buildChildProcessEnv(process.env) },
+    );
+    return JSON.parse(stdout || '{}') as FfprobeJsonResult;
+  } catch (err: any) {
+    if (!HAS_FFMPEG) throw err;
+    // When standalone ffprobe binary is absent (e.g. Windows dev using ffmpeg-static), probe via FFMPEG
+    const p = await probeMedia(filePath);
+    const pixMatch = p.raw.match(/Video:[^,\n]+,\s*([a-z0-9_]+)/i);
+    const fpsStr = p.fps ? `${Math.round(p.fps)}/1` : undefined;
+    const sizeBytes = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
+    const streams: FfprobeStream[] = [];
+    if (p.hasVideo) {
+      streams.push({
+        index: 0,
+        codec_type: 'video',
+        codec_name: p.videoCodec || 'h264',
+        width: p.width,
+        height: p.height,
+        pix_fmt: pixMatch?.[1],
+        avg_frame_rate: fpsStr,
+        r_frame_rate: fpsStr,
+        duration: String(p.duration),
+      });
+    }
+    if (p.hasAudio) {
+      streams.push({
+        index: 1,
+        codec_type: 'audio',
+        codec_name: p.audioCodec || 'aac',
+        duration: String(p.duration),
+      });
+    }
+    return {
+      format: {
+        duration: String(p.duration),
+        size: String(sizeBytes),
+        bit_rate: p.bitrate ? String(p.bitrate) : undefined,
+        format_name: 'mov,mp4,m4a,3gp,3g2,mj2',
+      },
+      streams,
+    };
+  }
 }
 
 export function parseLoudnormJsonFromStderr(stderr: string): AudioLoudnessMetrics {
@@ -136,8 +176,9 @@ export function parseFreezeDetectFromStderr(stderr: string): FreezeInterval[] {
 }
 
 export async function analyzeLoudness(filePath: string): Promise<AudioLoudnessMetrics> {
+  const ffmpegBin = HAS_FFMPEG ? FFMPEG : 'ffmpeg';
   const { stderr } = await execFileAsync(
-    'ffmpeg',
+    ffmpegBin,
     ['-nostdin', '-v', 'info', '-i', filePath, '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json', '-f', 'null', '-'],
     { timeout: 45_000, maxBuffer: 4 * 1024 * 1024, env: buildChildProcessEnv(process.env) },
   );
@@ -149,8 +190,9 @@ export async function detectFrozenFrames(
   noiseThreshold = '-60dB',
   minFreezeSec = 2,
 ): Promise<FreezeInterval[]> {
+  const ffmpegBin = HAS_FFMPEG ? FFMPEG : 'ffmpeg';
   const { stderr } = await execFileAsync(
-    'ffmpeg',
+    ffmpegBin,
     ['-nostdin', '-v', 'info', '-i', filePath, '-vf', `freezedetect=n=${noiseThreshold}:d=${minFreezeSec}`, '-f', 'null', '-'],
     { timeout: 45_000, maxBuffer: 4 * 1024 * 1024, env: buildChildProcessEnv(process.env) },
   );

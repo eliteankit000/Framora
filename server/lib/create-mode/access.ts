@@ -2,7 +2,10 @@ import type { Request, Response, NextFunction } from 'express';
 import { now, uid, withTransaction, type TxClient } from '../../db.ts';
 import type { SessionUser } from '../auth.ts';
 import { CLOUD_RENDER_WORKER_CONFIGURED } from '../render-capability.ts';
+import { BILLING_COMMERCIAL_CONFIGURED, getCreditBalanceTx } from '../credits.ts';
 import { HAS_FFMPEG } from '../media.ts';
+import { canUnlockModeInWorkspace } from '../workspace-mode-access.ts';
+import { getDailyTtsUsageTx } from './voiceover.ts';
 
 export interface CreateModeAccessResult {
   authorized: boolean;
@@ -152,11 +155,58 @@ export async function resolveCreateModeAccessTx(
 
 export async function getCreateModeCapabilitiesTx(
   tx: TxClient,
-  user: Pick<SessionUser, 'id' | 'email' | 'role'> | null | undefined,
+  user: (Pick<SessionUser, 'id' | 'email' | 'role'> & { email_verified?: number | boolean }) | null | undefined,
 ) {
   const access = await resolveCreateModeAccessTx(tx, user);
+  let quotas: {
+    aiTokensUsedToday: number;
+    aiDailyTokenLimit: number;
+    ttsCharsUsedToday: number;
+    ttsDailyCharLimit: number;
+    storageBytesUsed: number;
+    storageQuotaBytes: number;
+    activeRenders: number;
+    maxConcurrentRenders: number;
+    availableCredits: number;
+    reservedCredits: number;
+  } | null = null;
+  if (user?.id) {
+    try {
+      const tokRow = await tx.get<{ total_tokens: number }>(
+        `SELECT COALESCE(SUM(tokens_used), 0)::int AS total_tokens FROM cm_agent_executions WHERE user_id = ? AND created_at >= NOW() - INTERVAL '24 hours'`,
+        [user.id],
+      );
+      const storageRow = await tx.get<{ total_bytes: number | string }>(
+        `SELECT COALESCE(SUM(size), 0) AS total_bytes FROM project_assets WHERE user_id = ?`,
+        [user.id],
+      );
+      const rndRow = await tx.get<{ c: number | string }>(
+        `SELECT COUNT(*)::int AS c FROM render_jobs WHERE user_id = ? AND status IN ('queued','validating','preparing','aligning','planning','storyboarding','rendering','mixing','mastering','quality_checking','uploading')`,
+        [user.id],
+      );
+      const tts = await getDailyTtsUsageTx(tx, user.id);
+      const creditBal = await getCreditBalanceTx(tx, user.id);
+      quotas = {
+        aiTokensUsedToday: Number(tokRow?.total_tokens ?? 0),
+        aiDailyTokenLimit: Number.parseInt(process.env.CREATE_MODE_MAX_DAILY_TOKENS || '250000', 10),
+        ttsCharsUsedToday: tts.charsUsedToday,
+        ttsDailyCharLimit: tts.dailyLimitChars,
+        storageBytesUsed: Number(storageRow?.total_bytes ?? 0),
+        storageQuotaBytes: Number.parseInt(process.env.CREATE_MODE_MAX_USER_STORAGE_BYTES || String(500 * 1024 * 1024), 10),
+        activeRenders: Number(rndRow?.c ?? 0),
+        maxConcurrentRenders: Number.parseInt(process.env.MAX_ACTIVE_RENDERS_PER_USER || '4', 10),
+        availableCredits: Number(creditBal.available_balance ?? 0),
+        reservedCredits: Number(creditBal.reserved_balance ?? 0),
+      };
+    } catch {
+      quotas = null;
+    }
+  }
   return {
     ...access,
+    canUnlockInWorkspace: canUnlockModeInWorkspace(user, access),
+    billingCommercialConfigured: BILLING_COMMERCIAL_CONFIGURED,
+    quotas,
     providers: {
       openaiConfigured: Boolean(process.env.AI_WORKER_OPENAI_CONFIGURED === 'true' || process.env.OPENAI_API_KEY),
       elevenlabsConfigured: Boolean(process.env.ELEVENLABS_API_KEY),

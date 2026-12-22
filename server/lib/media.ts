@@ -5,6 +5,16 @@ import path from 'node:path';
 import ffmpegStatic from 'ffmpeg-static';
 
 export const FFMPEG = (process.env.VISTOON_FFMPEG ?? ffmpegStatic ?? '') as string;
+function resolveDefaultFfprobe(): string {
+  if (process.env.VISTOON_FFPROBE) return process.env.VISTOON_FFPROBE;
+  if (FFMPEG) {
+    const sibling = path.join(path.dirname(FFMPEG), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
+    if (fs.existsSync(sibling)) return sibling;
+  }
+  return 'ffprobe';
+}
+export const FFPROBE = resolveDefaultFfprobe();
+export const HAS_FFPROBE = Boolean(FFPROBE) && FFPROBE !== 'ffprobe' && fs.existsSync(FFPROBE);
 function resolveDefaultPython(): string {
   if (process.env.VISTOON_PYTHON) return process.env.VISTOON_PYTHON;
   if (process.platform === 'win32') {
