@@ -18,6 +18,7 @@ interface CommandPaletteProps {
   sessions: Session[];
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
+  onNewProject?: () => void;
   onToggleTheme: () => void;
   onOpenSettings: (tab?: string) => void;
   onOpenDiff: () => void;
@@ -30,6 +31,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   sessions,
   onSelectSession,
   onNewSession,
+  onNewProject,
   onToggleTheme,
   onOpenSettings,
   onOpenDiff,
@@ -40,19 +42,29 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      setTimeout(() => inputRef.current?.focus(), 50);
-      setQuery('');
-      setSelectedIndex(0);
-    }
-  }, [isOpen]);
+    if (!isOpen) return;
+    setQuery('');
+    setSelectedIndex(0);
+    const frame = requestAnimationFrame(() => inputRef.current?.focus());
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
   const actions = [
     {
       id: 'act-new',
-      label: 'New Video Project',
+      label: 'New chat',
       category: 'Actions',
       icon: <Plus size={14} strokeWidth={1.75} style={{ color: 'var(--cc-accent)' }} />,
       run: onNewSession,
@@ -87,11 +99,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     },
   ];
 
-  const matchedSessions = sessions.filter(
-    (s) =>
-      s.title.toLowerCase().includes(query.toLowerCase()) ||
-      s.repo.toLowerCase().includes(query.toLowerCase())
-  );
+  const matchedSessions = sessions.filter((s) => {
+    const q = query.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      s.title.toLowerCase().includes(q) ||
+      (s.projectTitle || '').toLowerCase().includes(q) ||
+      s.repo.toLowerCase().includes(q) ||
+      s.branch.toLowerCase().includes(q)
+    );
+  });
 
   const matchedActions = actions.filter((a) =>
     a.label.toLowerCase().includes(query.toLowerCase())
@@ -111,11 +128,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     ...matchedActions.map((a) => ({ ...a, type: 'action' })),
     ...matchedSessions.map((s) => ({
       id: s.id,
-      label: s.title,
+      label: s.projectTitle && s.projectTitle !== s.title ? `${s.projectTitle} — ${s.title}` : s.title,
       category: 'Videos',
       icon: <Film size={14} strokeWidth={1.75} style={{ color: 'var(--cc-accent)' }} />,
       type: 'session',
-      repo: s.repo,
+      repo: `${s.repo} · ${s.branch}`,
       run: () => onSelectSession(s.id),
     })),
   ];
@@ -141,12 +158,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Quick actions and project search"
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-start justify-center pt-24 px-4 bg-black/60 backdrop-blur-xs animate-fadeIn select-none"
+      className="fixed inset-0 flex items-start justify-center pt-20 sm:pt-24 px-4 bg-black/60 backdrop-blur-xs animate-fadeIn select-none"
+      style={{ zIndex: 'var(--z-modal, 60)' as any }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-xl rounded-2xl overflow-hidden shadow-2xl border border-[var(--cc-border-strong)] flex flex-col"
+        className="w-full max-w-xl rounded-xl overflow-hidden shadow-2xl border border-[var(--cc-border-strong)] flex flex-col"
         style={{ backgroundColor: 'var(--cc-card)' }}
       >
         {/* Search Input Bar */}
@@ -164,7 +185,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             placeholder="Type a command or search video projects..."
             className="w-full bg-transparent border-none focus:outline-none text-[14px] text-[var(--cc-text)] placeholder-[var(--cc-muted)]"
           />
-          <kbd className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-[var(--cc-page)] border border-[var(--cc-border)] text-[var(--cc-muted)]">
+          <kbd className="px-1.5 py-0.5 rounded-xs text-[11px] font-mono bg-[var(--cc-page)] border border-[var(--cc-border)] text-[var(--cc-muted)]">
             ESC
           </kbd>
         </div>
@@ -179,13 +200,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             allItems.map((item, idx) => {
               const isSelected = idx === selectedIndex;
               return (
-                <div
+                <button
                   key={item.id}
+                  type="button"
                   onClick={() => {
                     item.run();
                     onClose();
                   }}
-                  className={`flex items-center justify-between px-3 py-2.5 rounded-xl cursor-pointer transition-colors ${
+                  className={`w-full text-left flex items-center justify-between px-3 py-2.5 rounded-sm cursor-pointer transition-colors ${
                     isSelected
                       ? 'bg-[var(--cc-sidebar)] text-[var(--cc-text)]'
                       : 'hover:bg-[var(--cc-sidebar)]/50 text-[var(--cc-muted)]'
@@ -205,10 +227,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     </div>
                   </div>
 
-                  <span className="text-[10.5px] uppercase font-mono tracking-wider px-2 py-0.5 rounded bg-[var(--cc-page)] border border-[var(--cc-border)] text-[var(--cc-muted)]">
+                  <span className="text-[10.5px] uppercase font-mono tracking-wider px-2 py-0.5 rounded-full bg-[var(--cc-page)] border border-[var(--cc-border)] text-[var(--cc-muted)] shrink-0">
                     {item.category}
                   </span>
-                </div>
+                </button>
               );
             })
           )}

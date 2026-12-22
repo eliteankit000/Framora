@@ -1,50 +1,55 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronDown,
-  Share2,
-  ExternalLink,
-  Sidebar as SidebarIcon,
-  MoreHorizontal,
   Check,
+  ChevronDown,
   Clapperboard,
-  Download,
-  Share,
-  Sparkles,
-  PanelLeft,
-  Tv,
-  Video,
-  Layers,
+  Clock,
+  Plus,
 } from 'lucide-react';
-import { Session } from '../types';
-import { AnimatedIcon, IconActionButton } from '../../components/Icons';
+import type {
+  AspectRatio,
+  Session,
+} from '../types';
+import { AnimatedIcon } from '../../components/Icons';
+import { FramoraLogo } from './Logo';
 
 interface TopBarProps {
   session: Session;
+  sessions?: Session[];
+  onSelectSession?: (id: string) => void;
+  onNewProject?: () => void;
+  onReturnWorkspace?: () => void;
+  onChangeProjectConfig?: (updates: {
+    aspectRatio?: AspectRatio;
+    durationSec?: number;
+    videoFormat?: 'short' | 'long';
+  }) => Promise<void> | void;
   isSidebarOpen: boolean;
+  showProjectControls?: boolean;
   onToggleSidebar: () => void;
-  isRightPanelOpen: boolean;
-  onToggleRightPanel: () => void;
   onRenameSession: (id: string, newTitle: string) => void;
-  onShare: () => void;
 }
+
+const ASPECT_OPTIONS: AspectRatio[] = ['9:16', '16:9', '1:1', '4:5'];
+const DURATION_OPTIONS = [15, 30, 60, 90, 180, 300];
 
 export const TopBar: React.FC<TopBarProps> = ({
   session,
+  sessions = [],
+  onSelectSession,
+  onNewProject,
+  onReturnWorkspace,
+  onChangeProjectConfig,
   isSidebarOpen,
+  showProjectControls = true,
   onToggleSidebar,
-  isRightPanelOpen,
-  onToggleRightPanel,
   onRenameSession,
-  onShare,
 }) => {
-  const [isEditing, setIsEditing] = useState(false);
+  const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [title, setTitle] = useState(session.title);
-  const [openInMenu, setOpenInMenu] = useState(false);
-  const [sessionMenu, setSessionMenu] = useState(false);
-  const [copiedShare, setCopiedShare] = useState(false);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
 
-  const openInRef = useRef<HTMLDivElement>(null);
-  const sessionMenuRef = useRef<HTMLDivElement>(null);
+  const projectMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setTitle(session.title);
@@ -52,62 +57,90 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
-      if (openInRef.current && !openInRef.current.contains(event.target as Node)) {
-        setOpenInMenu(false);
-      }
-      if (sessionMenuRef.current && !sessionMenuRef.current.contains(event.target as Node)) {
-        setSessionMenu(false);
+      if (projectMenuRef.current && !projectMenuRef.current.contains(event.target as Node)) {
+        setProjectMenuOpen(false);
       }
     }
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const uniqueProjectSessions = useMemo(() => {
+    const byProject = new Map<string, Session>();
+    for (const s of sessions) {
+      if (s.isArchived) continue;
+      const key = s.projectId || s.id;
+      if (!byProject.has(key)) {
+        byProject.set(key, s);
+      }
+    }
+    if (byProject.size === 0 && session) {
+      byProject.set(session.projectId || session.id, session);
+    }
+    return Array.from(byProject.values());
+  }, [session, sessions]);
+
+  const activeRatio: AspectRatio = session.aspectRatio || '9:16';
+  const activeDurationSec = session.durationSec ?? 30;
+  const activeFormat: 'short' | 'long' =
+    session.videoFormat || (activeDurationSec > 60 ? 'long' : 'short');
+  const durationChoices = useMemo(
+    () =>
+      DURATION_OPTIONS.includes(activeDurationSec)
+        ? DURATION_OPTIONS
+        : [...DURATION_OPTIONS, activeDurationSec].sort((a, b) => a - b),
+    [activeDurationSec],
+  );
+
   const handleTitleSubmit = () => {
     if (title.trim() && title !== session.title) {
       onRenameSession(session.id, title.trim());
     }
-    setIsEditing(false);
-  };
-
-  const handleExportClick = () => {
-    onShare();
-    setCopiedShare(true);
-    setTimeout(() => setCopiedShare(false), 2000);
+    setIsEditingTitle(false);
   };
 
   return (
     <header
-      className="h-12 w-full px-4 flex items-center justify-between shrink-0 claude-hairline-b select-none z-10"
-      style={{
-        backgroundColor: 'var(--cc-page)',
-      }}
+      data-testid="unified-main-topbar"
+      className="h-12 w-full px-3 flex items-center justify-between gap-2.5 shrink-0 rounded-none select-none z-[30] desktop-drag-region"
+      style={{ backgroundColor: 'var(--cc-sidebar)' }}
     >
-      {/* Left: Sidebar toggle (if closed), Editable Video Title & Format Chip */}
-      <div className="flex items-center gap-2.5 min-w-0">
+      {/* LEFT: Visible Reopen [Logo + Toggle] ONLY when sidebar is collapsed/closed + Project Header aligned cleanly above panel */}
+      <div className="flex items-center gap-2 min-w-0 flex-1">
         {!isSidebarOpen && (
-          <IconActionButton
-            name="sidebar"
-            variant="minimal"
-            animation="sidebar"
-            label="Open sidebar"
-            tooltip="Open sidebar (Ctrl+B)"
-            onClick={onToggleSidebar}
-          />
+          <div className="flex items-center gap-1.5 shrink-0 pr-1">
+            <button
+              type="button"
+              data-testid="topbar-brand-home"
+              onClick={onReturnWorkspace}
+              aria-label="FRAMORA workspace"
+              title="FRAMORA workspace"
+              className="framora-top-icon-btn h-7 w-7 cursor-pointer shrink-0"
+            >
+              <FramoraLogo size={20} showText={false} animate={false} />
+            </button>
+            <button
+              type="button"
+              data-testid="topbar-sidebar-toggle"
+              aria-expanded={isSidebarOpen}
+              aria-controls="workspace-sidebar"
+              aria-label="Open sidebar"
+              title="Open sidebar (Ctrl+B)"
+              onClick={onToggleSidebar}
+              className="framora-top-icon-btn h-7 w-7 cursor-pointer shrink-0"
+            >
+              <AnimatedIcon name="sidebar" size={16} strokeWidth={1.75} animation="sidebar" />
+            </button>
+          </div>
         )}
 
-        {/* Video project title with inline edit */}
-        <div className="flex items-center gap-2 min-w-0">
-          <Clapperboard
-            size={15}
-            strokeWidth={1.75}
-            style={{ color: 'var(--cc-accent)' }}
-            className="shrink-0 hidden xs:inline"
-          />
-
-          {isEditing ? (
+        {/* Project Name & Switcher Dropdown (hidden on New chat home & Library views unless active project is required) */}
+        {showProjectControls && (
+          <div className="relative min-w-0" ref={projectMenuRef}>
+          {isEditingTitle ? (
             <input
               type="text"
+              aria-label="Rename project title"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               onBlur={handleTitleSubmit}
@@ -115,204 +148,178 @@ export const TopBar: React.FC<TopBarProps> = ({
                 if (e.key === 'Enter') handleTitleSubmit();
                 if (e.key === 'Escape') {
                   setTitle(session.title);
-                  setIsEditing(false);
+                  setIsEditingTitle(false);
                 }
               }}
               autoFocus
-              className="px-2 py-0.5 text-[14px] font-medium rounded bg-[var(--cc-card)] border border-[var(--cc-accent)] text-[var(--cc-text)] focus:outline-none"
+              className="px-2 py-0.5 text-[13px] font-medium rounded-control bg-[var(--cc-card)] border border-[var(--cc-accent)] text-[var(--cc-text)] focus:outline-none max-w-[140px] sm:max-w-[220px]"
             />
           ) : (
             <button
-              onClick={() => setIsEditing(true)}
-              className="flex items-center gap-1 text-[14px] font-medium text-[var(--cc-text)] hover:text-[var(--cc-accent)] transition-colors truncate max-w-[280px] sm:max-w-[340px] text-left"
-              title="Click to rename video project"
+              type="button"
+              data-testid="topbar-project-dropdown-btn"
+              aria-expanded={projectMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => setProjectMenuOpen((v) => !v)}
+              className="h-8 inline-flex items-center gap-1.5 px-2 rounded-tooltip text-[12.5px] sm:text-[13px] font-medium text-[var(--cc-text)] hover:bg-[var(--cc-card-hover)] border border-transparent hover:border-[var(--cc-border)] transition-colors min-w-0 max-w-[200px] sm:max-w-[300px] text-left cursor-pointer"
+              title={`${session.projectTitle || session.title} — Switch project or edit specs`}
             >
-              <span className="truncate">{session.title}</span>
-              <ChevronDown size={13} strokeWidth={1.75} className="shrink-0 text-[var(--cc-muted)]" />
+              <Clapperboard
+                size={13.5}
+                strokeWidth={1.75}
+                style={{ color: 'var(--cc-accent)' }}
+                className="shrink-0 hidden sm:inline"
+              />
+              <span className="truncate">{session.projectTitle || session.title}</span>
+              <span className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-[var(--cc-card)] border border-[var(--cc-border)] font-mono text-[10px] text-[var(--cc-muted)] shrink-0">
+                {activeRatio} · {activeDurationSec}s
+              </span>
+              <ChevronDown size={12.5} strokeWidth={1.75} className="shrink-0 text-[var(--cc-muted)]" />
             </button>
           )}
 
-          {/* Format & Aspect Ratio Badge */}
-          <div
-            className="hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11.5px] shrink-0 border"
-            style={{
-              backgroundColor: 'var(--cc-card)',
-              borderColor: 'var(--cc-border)',
-              color: 'var(--cc-muted)',
-            }}
-          >
-            <Tv size={11} strokeWidth={1.75} />
-            <span className="text-[var(--cc-text)] font-medium">
-              {session.repo}
-            </span>
-            <span className="opacity-40">•</span>
-            <span className="font-mono text-[10.5px] text-[var(--cc-accent)] font-semibold">
-              {session.branch}
-            </span>
+          {projectMenuOpen && (
+            <div
+              role="menu"
+              data-testid="topbar-project-menu"
+              className="absolute left-0 top-10 w-72 py-2 rounded-md shadow-xl z-50 text-[12.5px] animate-fadeIn"
+              style={{
+                backgroundColor: 'var(--cc-card)',
+                border: '1px solid var(--cc-border-strong)',
+              }}
+            >
+              {/* Active Project Spec Strip */}
+              <div className="px-3 pb-2 space-y-1.5">
+                <div className="text-[10.5px] font-mono uppercase tracking-wider text-[var(--cc-muted)]">
+                  Project Output Specs
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="topbar-format-toggle"
+                    onClick={() =>
+                      void onChangeProjectConfig?.({
+                        videoFormat: activeFormat === 'short' ? 'long' : 'short',
+                      })
+                    }
+                    className="px-2 py-1 rounded-sm border border-[var(--cc-border)] bg-[var(--cc-sidebar)] text-[11px] font-medium text-[var(--cc-text)] hover:border-[var(--cc-border-strong)] cursor-pointer shrink-0"
+                  >
+                    {activeFormat === 'long' ? 'Long-form' : 'Short'}
+                  </button>
+
+                  <select
+                    aria-label="Project aspect ratio"
+                    data-testid="topbar-aspect-ratio-select"
+                    value={activeRatio}
+                    onChange={(e) =>
+                      void onChangeProjectConfig?.({
+                        aspectRatio: e.target.value as AspectRatio,
+                      })
+                    }
+                    className="flex-1 px-2 py-1 rounded-sm border border-[var(--cc-border)] bg-[var(--cc-sidebar)] font-mono text-[11px] font-semibold text-[var(--cc-accent)] focus:outline-none cursor-pointer"
+                  >
+                    {ASPECT_OPTIONS.map((ratio) => (
+                      <option key={ratio} value={ratio} className="bg-[var(--cc-card)] text-[var(--cc-text)]">
+                        {ratio}
+                      </option>
+                    ))}
+                  </select>
+
+                  <label className="flex-1 inline-flex items-center gap-1 px-2 py-1 rounded-sm border border-[var(--cc-border)] bg-[var(--cc-sidebar)] text-[11px] text-[var(--cc-text)]">
+                    <Clock size={10.5} className="text-[var(--cc-muted)] shrink-0" />
+                    <select
+                      aria-label="Project target duration"
+                      data-testid="topbar-duration-select"
+                      value={activeDurationSec}
+                      onChange={(e) =>
+                        void onChangeProjectConfig?.({
+                          durationSec: Number(e.target.value),
+                        })
+                      }
+                      className="w-full bg-transparent font-mono text-[11px] text-[var(--cc-text)] focus:outline-none cursor-pointer"
+                    >
+                      {durationChoices.map((sec) => (
+                        <option key={sec} value={sec} className="bg-[var(--cc-card)] text-[var(--cc-text)]">
+                          {sec}s
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              <div className="claude-hairline-t my-1" />
+
+              <div className="px-3 py-1 text-[10.5px] font-mono uppercase tracking-wider text-[var(--cc-muted)]">
+                Switch Project
+              </div>
+              <div className="max-h-52 overflow-y-auto claude-scroll">
+                {uniqueProjectSessions.map((proj) => {
+                  const isCurrent =
+                    (session.projectId && proj.projectId === session.projectId) || proj.id === session.id;
+                  return (
+                    <button
+                      key={proj.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={Boolean(isCurrent)}
+                      onClick={() => {
+                        onSelectSession?.(proj.id);
+                        setProjectMenuOpen(false);
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-[var(--cc-sidebar)] text-left text-[var(--cc-text)] cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-medium">{proj.projectTitle || proj.title}</div>
+                        <div className="text-[10px] font-mono text-[var(--cc-muted)]">
+                          {proj.aspectRatio || '9:16'} · {proj.durationSec ?? 30}s
+                        </div>
+                      </div>
+                      {isCurrent && <Check size={12.5} style={{ color: 'var(--cc-accent)' }} className="shrink-0" />}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="claude-hairline-t my-1" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setProjectMenuOpen(false);
+                  setIsEditingTitle(true);
+                }}
+                className="w-full text-left px-3 py-1.5 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)] cursor-pointer"
+              >
+                Rename active project
+              </button>
+              {onNewProject && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="topbar-new-project-btn"
+                  onClick={() => {
+                    setProjectMenuOpen(false);
+                    onNewProject();
+                  }}
+                  className="w-full flex items-center gap-1.5 px-3 py-1.5 hover:bg-[var(--cc-sidebar)] text-[var(--cc-accent)] font-medium cursor-pointer"
+                >
+                  <Plus size={12.5} />
+                  <span>New video project</span>
+                </button>
+              )}
+            </div>
+          )}
           </div>
-        </div>
+        )}
       </div>
 
-      {/* Right Controls */}
-      <div className="flex items-center gap-1.5 shrink-0">
-        {/* Export Button (Primary Video Action) */}
-        <button
-          onClick={handleExportClick}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[13px] font-medium transition-all text-white shadow-xs btn-primary-sheen"
-          style={{ backgroundColor: 'var(--cc-accent)' }}
-          title="Export video render"
-        >
-          {copiedShare ? (
-            <>
-              <Check size={13} strokeWidth={2} />
-              <span>Link Copied!</span>
-            </>
-          ) : (
-            <>
-              <Download size={13} strokeWidth={1.75} className="icon-float-hover" />
-              <span>Export</span>
-            </>
-          )}
-        </button>
-
-        {/* Publish To Dropdown */}
-        <div className="relative" ref={openInRef}>
-          <button
-            type="button"
-            onClick={() => setOpenInMenu(!openInMenu)}
-            className="framora-icon-btn framora-icon-container--square h-8 px-2.5 gap-1.5 text-[13px] font-medium"
-          >
-            <AnimatedIcon name="external" size="xs" animation="external" />
-            <span className="hidden md:inline text-[var(--cc-text)]">Publish to</span>
-            <ChevronDown size={11} strokeWidth={1.75} />
-          </button>
-
-          {openInMenu && (
-            <div
-              className="absolute right-0 top-9 w-48 py-1 rounded-xl shadow-xl z-50 text-[13px] animate-fadeIn"
-              style={{
-                backgroundColor: 'var(--cc-card)',
-                border: '1px solid var(--cc-border-strong)',
-              }}
-            >
-              <button
-                onClick={() => {
-                  alert('Exporting directly formatted for Instagram Reels (9:16, 1080x1920)...');
-                  setOpenInMenu(false);
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)]"
-              >
-                <span className="w-4 h-4 rounded flex items-center justify-center bg-gradient-to-tr from-amber-500 to-rose-500 text-white text-[10px] font-bold">IG</span>
-                Instagram Reels
-              </button>
-
-              <button
-                onClick={() => {
-                  alert('Publishing to TikTok draft with synchronized music...');
-                  setOpenInMenu(false);
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)]"
-              >
-                <span className="w-4 h-4 rounded flex items-center justify-center bg-black text-cyan-400 text-[10px] font-bold">TT</span>
-                TikTok
-              </button>
-
-              <button
-                onClick={() => {
-                  alert('Exporting 1080x1920 video for YouTube Shorts...');
-                  setOpenInMenu(false);
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)]"
-              >
-                <Video size={14} strokeWidth={1.75} className="text-red-500" />
-                YouTube Shorts
-              </button>
-
-              <div className="claude-hairline-t my-1" />
-
-              <button
-                onClick={() => {
-                  onToggleRightPanel();
-                  setOpenInMenu(false);
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)]"
-              >
-                <Download size={14} strokeWidth={1.75} style={{ color: 'var(--cc-accent)' }} />
-                Download MP4 / ProRes
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Toggle Right Inspection Panel Button */}
-        <IconActionButton
-          name="layers"
-          variant="circle"
-          animation="layers"
-          active={isRightPanelOpen}
-          label="Toggle media inspection panel"
-          onClick={onToggleRightPanel}
-        />
-
-        {/* More actions menu */}
-        <div className="relative" ref={sessionMenuRef}>
-          <IconActionButton
-            name="more"
-            variant="square"
-            size="sm"
-            label="Project actions"
-            onClick={() => setSessionMenu(!sessionMenu)}
-          />
-
-          {sessionMenu && (
-            <div
-              className="absolute right-0 top-9 w-48 py-1 rounded-xl shadow-xl z-50 text-[13px] animate-fadeIn"
-              style={{
-                backgroundColor: 'var(--cc-card)',
-                border: '1px solid var(--cc-border-strong)',
-              }}
-            >
-              <button
-                onClick={() => {
-                  setIsEditing(true);
-                  setSessionMenu(false);
-                }}
-                className="w-full text-left px-3 py-2 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)]"
-              >
-                Rename video project
-              </button>
-              <button
-                onClick={() => {
-                  navigator.clipboard.writeText(session.title);
-                  setSessionMenu(false);
-                }}
-                className="w-full text-left px-3 py-2 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)]"
-              >
-                Copy video title
-              </button>
-              <button
-                onClick={() => {
-                  onShare();
-                  setSessionMenu(false);
-                }}
-                className="w-full text-left px-3 py-2 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)]"
-              >
-                Share video preview link
-              </button>
-              <div className="claude-hairline-t my-1" />
-              <button
-                onClick={() => {
-                  alert('Exporting project storyboard and timeline JSON...');
-                  setSessionMenu(false);
-                }}
-                className="w-full text-left px-3 py-2 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)]"
-              >
-                Export storyboard (.json)
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
+      {/* Empty, zero-size portal mount point for Edit Workspace controls (hidden when empty) */}
+      <div
+        id="framora-edit-workspace-topbar-slot"
+        data-testid="edit-workspace-topbar-slot"
+        className="flex empty:hidden items-center justify-end shrink-0 min-w-0"
+      />
     </header>
   );
 };

@@ -49,7 +49,7 @@ export function MediaPlayer({ src, poster, className, label }: { src: string; po
 
   if (failed) {
     return (
-      <div className={cx('flex flex-col items-center justify-center rounded-lg border border-line bg-sidebar p-6 text-center', className)}>
+      <div className={cx('flex flex-col items-center justify-center rounded-media border border-line bg-sidebar p-6 text-center', className)}>
         <Icon.alert size={18} className="text-muted" />
         <p className="mt-2 text-[12.5px] text-muted">Preview could not be played in this browser.</p>
         <a href={src} target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1 text-[12.5px] text-accent hover:underline">
@@ -60,7 +60,7 @@ export function MediaPlayer({ src, poster, className, label }: { src: string; po
   }
 
   return (
-    <div className={cx('group relative overflow-hidden rounded-lg border border-line bg-media', className)}>
+    <div className={cx('group relative overflow-hidden rounded-media border border-line bg-media', className)}>
       <video
         ref={ref}
         src={src}
@@ -186,7 +186,7 @@ export function FileDrop({
         disabled={disabled}
         onChange={(e) => { const f = e.target.files?.[0]; if (f) onFile(f); e.currentTarget.value = ''; }}
       />
-      <span aria-hidden="true" className="mb-1.5 flex h-8 w-8 items-center justify-center rounded-md border border-line bg-surface text-muted">
+      <span aria-hidden="true" className="mb-1.5 flex h-8 w-8 items-center justify-center rounded-control border border-line bg-surface text-muted">
         {busy ? <Spinner /> : <Icon.upload size={15} />}
       </span>
       <span className="text-[13px] font-medium">
@@ -216,7 +216,7 @@ export function ListSkeleton({ rows = 4 }: { rows?: number }) {
     <div className="space-y-2" aria-hidden="true">
       {Array.from({ length: rows }).map((_, i) => (
         <Card key={i} className="flex items-center gap-3 p-4">
-          <Skeleton className="h-9 w-9 rounded-md" />
+          <Skeleton className="h-9 w-9 rounded-control" />
           <div className="flex-1 space-y-2">
             <Skeleton className="h-3 w-1/3" />
             <Skeleton className="h-3 w-1/2" />

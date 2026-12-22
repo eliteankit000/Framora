@@ -17,11 +17,17 @@ export const Toast: React.FC<ToastProps> = ({ toasts, onDismiss }) => {
   if (toasts.length === 0) return null;
 
   return (
-    <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full select-none">
+    <div
+      role="status"
+      aria-live="polite"
+      aria-atomic="false"
+      className="fixed bottom-4 right-4 flex flex-col gap-2 max-w-sm w-full select-none pointer-events-none"
+      style={{ zIndex: 'var(--z-toast, 70)' as any }}
+    >
       {toasts.map((t) => (
         <div
           key={t.id}
-          className="flex items-start justify-between p-3.5 rounded-xl shadow-xl border border-[var(--cc-border-strong)] animate-fadeIn text-[13px]"
+          className="flex items-start justify-between p-3.5 rounded-lg shadow-xl border border-[var(--cc-border-strong)] animate-fadeIn text-[13px] pointer-events-auto"
           style={{ backgroundColor: 'var(--cc-card)' }}
         >
           <div className="flex items-start gap-2.5">
@@ -45,7 +51,7 @@ export const Toast: React.FC<ToastProps> = ({ toasts, onDismiss }) => {
 
           <button
             onClick={() => onDismiss(t.id)}
-            className="p-1 rounded text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors"
+            className="p-1 rounded-sm text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors"
           >
             <X size={13} />
           </button>

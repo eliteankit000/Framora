@@ -10,9 +10,12 @@ import {
   Undo2,
 } from 'lucide-react';
 import { editStudioApi } from '../../lib/api';
+import type { WorkspaceSelectionContext } from '../types';
 
 export interface SceneInspectorPanelProps {
   projectId?: string;
+  selectionContext?: WorkspaceSelectionContext | null;
+  onChangeSelectionContext?: (ctx: WorkspaceSelectionContext | null) => void;
   onToast?: (title: string, description?: string, type?: 'success' | 'info' | 'error') => void;
 }
 
@@ -29,15 +32,38 @@ function fmtSec(ms: number | undefined): string {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
-export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projectId, onToast }) => {
+export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({
+  projectId,
+  selectionContext,
+  onChangeSelectionContext,
+  onToast,
+}) => {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [tlData, setTlData] = useState<any>(null);
-  const [selectedClips, setSelectedClips] = useState<string[]>([]);
-  const [inspectedClipId, setInspectedClipId] = useState<string | null>(null);
-  const [rangeStart, setRangeStart] = useState('');
-  const [rangeEnd, setRangeEnd] = useState('');
+  const [selectedClips, setSelectedClips] = useState<string[]>(selectionContext?.clipIds || []);
+  const [inspectedClipId, setInspectedClipId] = useState<string | null>(selectionContext?.inspectedClipId ?? null);
+  const [rangeStart, setRangeStart] = useState(
+    selectionContext?.timeRangeSec ? String(selectionContext.timeRangeSec.start) : '',
+  );
+  const [rangeEnd, setRangeEnd] = useState(
+    selectionContext?.timeRangeSec ? String(selectionContext.timeRangeSec.end) : '',
+  );
   const [instruction, setInstruction] = useState('');
+
+  useEffect(() => {
+    if (selectionContext?.clipIds) setSelectedClips(selectionContext.clipIds);
+    if (selectionContext?.inspectedClipId !== undefined) setInspectedClipId(selectionContext.inspectedClipId);
+    if (selectionContext?.timeRangeSec) {
+      setRangeStart(String(selectionContext.timeRangeSec.start));
+      setRangeEnd(String(selectionContext.timeRangeSec.end));
+    } else if (selectionContext === null) {
+      setSelectedClips([]);
+      setInspectedClipId(null);
+      setRangeStart('');
+      setRangeEnd('');
+    }
+  }, [selectionContext]);
 
   const load = useCallback(async () => {
     if (!projectId) return;
@@ -63,7 +89,28 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projec
   const inspectedClip = activeClips.find((c) => c.id === inspectedClipId) || activeClips[0] || null;
 
   const toggleClip = (id: string) => {
-    setSelectedClips((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setSelectedClips((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
+      const labels = activeClips.filter((c) => next.includes(c.id)).map((c) => c.label);
+      const timeRangeSec = rangeStart && rangeEnd ? { start: Number(rangeStart), end: Number(rangeEnd) } : null;
+      if (next.length > 0 || timeRangeSec) {
+        onChangeSelectionContext?.({
+          clipIds: next,
+          inspectedClipId,
+          timeRangeSec,
+          timelineId: timeline?.id ?? null,
+          sourceLabel:
+            labels.length > 0
+              ? labels.join(', ')
+              : timeRangeSec
+                ? `${timeRangeSec.start}s–${timeRangeSec.end}s`
+                : undefined,
+        });
+      } else {
+        onChangeSelectionContext?.(null);
+      }
+      return next;
+    });
   };
 
   const handlePropose = async () => {
@@ -153,7 +200,7 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projec
         </div>
         <button
           onClick={() => load()}
-          className="mt-2 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium border claude-hairline-b"
+          className="mt-2 flex items-center gap-1.5 px-3 py-1.5 rounded-control text-[12px] font-medium border claude-hairline-b"
           style={{ borderColor: 'var(--cc-border)', color: 'var(--cc-muted)' }}
         >
           <RefreshCw size={12} /> Refresh
@@ -177,7 +224,7 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projec
             onClick={handleUndo}
             disabled={busy}
             title="Undo"
-            className="p-1.5 rounded-lg hover:bg-[var(--cc-card)] disabled:opacity-40"
+            className="p-1.5 rounded-sm hover:bg-[var(--cc-card)] disabled:opacity-40"
             style={{ color: 'var(--cc-muted)' }}
           >
             <Undo2 size={14} strokeWidth={1.75} />
@@ -186,7 +233,7 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projec
             onClick={handleRedo}
             disabled={busy}
             title="Redo"
-            className="p-1.5 rounded-lg hover:bg-[var(--cc-card)] disabled:opacity-40"
+            className="p-1.5 rounded-sm hover:bg-[var(--cc-card)] disabled:opacity-40"
             style={{ color: 'var(--cc-muted)' }}
           >
             <Redo2 size={14} strokeWidth={1.75} />
@@ -206,7 +253,7 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projec
                 <div
                   key={c.id}
                   onClick={() => setInspectedClipId(c.id)}
-                  className="flex items-center justify-between rounded-lg border px-2.5 py-2 text-[12px] cursor-pointer transition-colors"
+                  className="flex items-center justify-between rounded-md border px-2.5 py-2 text-[12px] cursor-pointer transition-colors"
                   style={{
                     borderColor: isInspected ? 'var(--cc-accent)' : 'var(--cc-border)',
                     backgroundColor: isInspected || selected ? 'var(--cc-accent-subtle)' : 'var(--cc-card)',
@@ -239,21 +286,21 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projec
           <div className="text-[11.5px] font-semibold mb-2" style={{ color: 'var(--cc-text)' }}>Inspector</div>
           {inspectedClip ? (
             <div className="grid grid-cols-2 gap-2 text-[11.5px]">
-              <div className="rounded-lg border px-2.5 py-2" style={{ borderColor: 'var(--cc-border)' }}>
+              <div className="rounded-md border px-2.5 py-2" style={{ borderColor: 'var(--cc-border)' }}>
                 <div style={{ color: 'var(--cc-muted)' }}>Clip</div>
                 <div className="font-medium truncate" style={{ color: 'var(--cc-text)' }}>{inspectedClip.label}</div>
               </div>
-              <div className="rounded-lg border px-2.5 py-2" style={{ borderColor: 'var(--cc-border)' }}>
+              <div className="rounded-md border px-2.5 py-2" style={{ borderColor: 'var(--cc-border)' }}>
                 <div style={{ color: 'var(--cc-muted)' }}>Track</div>
                 <div className="font-medium" style={{ color: 'var(--cc-text)' }}>{inspectedClip.trackId}</div>
               </div>
-              <div className="rounded-lg border px-2.5 py-2" style={{ borderColor: 'var(--cc-border)' }}>
+              <div className="rounded-md border px-2.5 py-2" style={{ borderColor: 'var(--cc-border)' }}>
                 <div style={{ color: 'var(--cc-muted)' }}>Timeline Range</div>
                 <div className="font-mono font-medium" style={{ color: 'var(--cc-text)' }}>
                   {fmtSec(inspectedClip.timelineStartMs)} – {fmtSec(inspectedClip.timelineEndMs)}
                 </div>
               </div>
-              <div className="rounded-lg border px-2.5 py-2" style={{ borderColor: 'var(--cc-border)' }}>
+              <div className="rounded-md border px-2.5 py-2" style={{ borderColor: 'var(--cc-border)' }}>
                 <div style={{ color: 'var(--cc-muted)' }}>Speed Factor</div>
                 <div className="font-medium" style={{ color: 'var(--cc-text)' }}>{inspectedClip.speedFactor ?? 1}x</div>
               </div>
@@ -266,14 +313,14 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projec
               value={rangeStart}
               onChange={(e) => setRangeStart(e.target.value)}
               placeholder="Range start (s)"
-              className="w-full rounded-lg border px-2.5 py-1.5 text-[11.5px] bg-transparent outline-none"
+              className="w-full rounded-control border px-2.5 py-1.5 text-[11.5px] bg-transparent outline-none"
               style={{ borderColor: 'var(--cc-border)', color: 'var(--cc-text)' }}
             />
             <input
               value={rangeEnd}
               onChange={(e) => setRangeEnd(e.target.value)}
               placeholder="Range end (s)"
-              className="w-full rounded-lg border px-2.5 py-1.5 text-[11.5px] bg-transparent outline-none"
+              className="w-full rounded-control border px-2.5 py-1.5 text-[11.5px] bg-transparent outline-none"
               style={{ borderColor: 'var(--cc-border)', color: 'var(--cc-text)' }}
             />
           </div>
@@ -295,13 +342,13 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projec
             onChange={(e) => setInstruction(e.target.value)}
             rows={3}
             placeholder="Describe the change, e.g. tighten pacing on this scene"
-            className="w-full rounded-lg border px-2.5 py-2 text-[12px] bg-transparent outline-none resize-none"
+            className="w-full rounded-control border px-2.5 py-2 text-[12px] bg-transparent outline-none resize-none"
             style={{ borderColor: 'var(--cc-border)', color: 'var(--cc-text)' }}
           />
           <button
             onClick={handlePropose}
             disabled={busy || !instruction.trim()}
-            className="mt-2 w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-[12px] font-medium disabled:opacity-50"
+            className="mt-2 w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-control text-[12px] font-medium disabled:opacity-50"
             style={{ backgroundColor: 'var(--cc-accent)', color: 'var(--cc-page)' }}
           >
             {busy ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} strokeWidth={1.75} />}
@@ -319,7 +366,7 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projec
               {activeProposals.map((p) => (
                 <div
                   key={p.id}
-                  className="rounded-lg border px-2.5 py-2 text-[11.5px] space-y-1.5"
+                  className="rounded-md border px-2.5 py-2 text-[11.5px] space-y-1.5"
                   style={{ borderColor: 'var(--cc-border)', backgroundColor: 'var(--cc-card)' }}
                 >
                   <div className="font-medium" style={{ color: 'var(--cc-text)' }}>{p.instruction}</div>
@@ -330,7 +377,7 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({ projec
                     <button
                       onClick={() => handleApply(p.id)}
                       disabled={busy}
-                      className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium disabled:opacity-50"
+                      className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-control text-[11.5px] font-medium disabled:opacity-50"
                       style={{ backgroundColor: 'var(--cc-accent)', color: 'var(--cc-page)' }}
                     >
                       <Check size={12} strokeWidth={1.75} /> Apply & Re-render

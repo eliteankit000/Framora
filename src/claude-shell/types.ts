@@ -1,3 +1,5 @@
+import type { StructuredAssistantPayload } from './types/artifacts';
+
 export type ThemeMode = 'dark' | 'light' | 'system';
 
 export type SessionFilter = 'all' | 'running' | 'archived';
@@ -68,6 +70,8 @@ export interface Session {
   isArchived?: boolean;
   aspectRatio?: AspectRatio;
   duration?: VideoDuration;
+  durationSec?: number;
+  videoFormat?: 'short' | 'long';
   editingMode?: boolean;
   animationStyle?: string;
   directionMode?: EditMode;
@@ -92,6 +96,9 @@ export type EditAssetRole =
   | 'sound_effect'
   | 'image_graphic'
   | 'logo_watermark'
+  | 'font_file'
+  | 'existing_framora_video'
+  | 'flattened_video'
   | 'other';
 
 export interface Attachment {
@@ -103,8 +110,9 @@ export interface Attachment {
   duration?: string;
   thumbnail?: string;
   rawFile?: File;
-  kind?: 'script' | 'voiceover' | 'broll' | 'reference_image' | 'reference_video' | 'other';
+  kind?: 'script' | 'captions' | 'voiceover' | 'broll' | 'reference_image' | 'reference_video' | 'font_file' | 'other';
   editRole?: EditAssetRole;
+  reRole?: 'overall' | 'pacing' | 'color' | 'typography' | 'transitions' | 'audio' | 'camera';
   status?: 'uploading' | 'processing' | 'ready' | 'error';
   progress?: number;
   error?: string;
@@ -115,6 +123,7 @@ export interface Attachment {
   mime?: string;
   width?: number;
   height?: number;
+  rightsConfirmed?: boolean;
   abortController?: AbortController;
 }
 
@@ -158,7 +167,7 @@ export interface PermissionRequest {
 
 export interface Message {
   id: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system';
   content: string;
   timestamp: string;
   attachments?: Attachment[];
@@ -173,11 +182,87 @@ export interface Message {
   permissionRequest?: PermissionRequest;
   isStreaming?: boolean;
   error?: string;
-  structuredParts?: any;
+  structuredParts?: StructuredAssistantPayload | null;
   feedback?: 'up' | 'down' | null;
 }
 
-export type RightPanelTab = 'live-preview' | 'reverse-engineering' | 'scene-inspector' | 'diff' | 'files' |  'preview' | 'terminal';
+export type RightPanelTab =
+  | 'stages'
+  | 'scene-inspector'
+  | 'audio'
+  | 'diff'
+  | 'files'
+  | 'preview'
+  | 'terminal'
+  | 'media'
+  | 'styles'
+  | 'reverse-engineering'
+  | 'live-preview';
+
+export type PanelWidthPreset = 'collapsed' | 'compact' | 'normal' | 'expanded';
+
+export type CreateCanvasTab = 'preview' | 'storyboard' | 'timeline' | 'script';
+export type EditCanvasTab = 'draft-compare' | 'edit-storyboard' | 'selection-timeline';
+
+export type WorkspacePanelId = 'create' | 'edit' | 'reverse_engineering';
+
+export type CreateWorkspaceTab =
+  | 'overview'
+  | 'script'
+  | 'audio'
+  | 'assets'
+  | 'storyboard'
+  | 'preview'
+  | 'render';
+
+export type EditWorkspaceTab =
+  | 'preview'
+  | 'media'
+  | 'timeline'
+  | 'storyboard'
+  | 'styles'
+  | 'changes'
+  | 'render';
+
+export type ReWorkspaceTab =
+  | 'create'
+  | 'scenes'
+  | 'training'
+  | 'preview'
+  | 'test-lab'
+  | 'my-styles';
+
+export type WorkflowStageStatus = 'completed' | 'in_progress' | 'pending';
+
+export function sanitizeReWorkspaceTab(raw: unknown): ReWorkspaceTab {
+  if (raw === 'scenes' || raw === 'training' || raw === 'preview' || raw === 'test-lab' || raw === 'my-styles') {
+    return raw;
+  }
+  if (raw === 'validation') return 'test-lab';
+  return 'create';
+}
+
+export interface ActiveTabByPanel {
+  create: CreateWorkspaceTab;
+  edit: EditWorkspaceTab;
+  reverse_engineering: ReWorkspaceTab;
+}
+
+export const DEFAULT_TABS_BY_PANEL: ActiveTabByPanel = {
+  create: 'preview',
+  edit: 'preview',
+  reverse_engineering: 'create',
+};
+
+export interface WorkspaceSelectionContext {
+  clipIds?: string[];
+  inspectedClipId?: string | null;
+  timeRangeSec?: { start: number; end: number } | null;
+  sceneIds?: string[];
+  trackIds?: string[];
+  timelineId?: string | null;
+  sourceLabel?: string;
+}
 
 export interface FileTreeNode {
   id: string;
@@ -203,6 +288,11 @@ export interface UserProfile {
   plan: 'Free' | 'Pro' | 'Enterprise';
   tokensUsed: number;
   tokenLimit: number;
+  rendersUsed?: number;
+  rendersLimit?: number;
+  storageUsedBytes?: number;
+  storageLimitBytes?: number;
+  isLoading?: boolean;
   role?: 'admin' | 'user';
 }
 
@@ -212,11 +302,13 @@ export interface UserProfile {
  */
 export type ComposerMode = 'create' | 'edit' | 'reverse_engineering';
 
-export type ApiComposerWorkspaceMode = 'create' | 'edit' | 'reverse_engineering';
+export type ApiComposerWorkspaceMode = 'create' | 'edit' | 'reverse_engineering' | 'auto';
 
 export interface ComposerModeAccessState {
   authorized: boolean;
   reason?: string;
+  killSwitchActive?: boolean;
+  canUnlockInWorkspace?: boolean;
 }
 
 export interface ComposerModeOptionDescriptor {
@@ -227,6 +319,8 @@ export interface ComposerModeOptionDescriptor {
   available: boolean;
   unavailableBadge?: string;
   unavailableReason?: string;
+  canUnlock?: boolean;
+  killSwitchActive?: boolean;
 }
 
 export function toApiComposerMode(
@@ -254,7 +348,12 @@ export function getComposerModeOptions(access?: {
   const createAvailable = Boolean(access?.create?.authorized);
   const editAvailable = Boolean(access?.edit?.authorized);
   const reAvailable = Boolean(access?.reverseEngineering?.authorized);
-  const unavailableBadge = access?.loading ? 'Checking access' : 'Internal only';
+  const badgeFor = (state?: ComposerModeAccessState) =>
+    access?.loading && !state?.reason && !state?.killSwitchActive
+      ? 'Checking access'
+      : state?.killSwitchActive
+        ? 'Disabled'
+        : 'Internal only';
 
   return [
     {
@@ -263,8 +362,10 @@ export function getComposerModeOptions(access?: {
       label: 'Create',
       description: 'Create new videos from ideas, scripts & instructions',
       available: createAvailable,
-      unavailableBadge: createAvailable ? undefined : unavailableBadge,
+      unavailableBadge: createAvailable ? undefined : badgeFor(access?.create),
       unavailableReason: createAvailable ? undefined : access?.create?.reason,
+      canUnlock: !createAvailable && Boolean(access?.create?.canUnlockInWorkspace && !access?.create?.killSwitchActive),
+      killSwitchActive: Boolean(access?.create?.killSwitchActive),
     },
     {
       id: 'edit',
@@ -272,8 +373,10 @@ export function getComposerModeOptions(access?: {
       label: 'Edit',
       description: 'Edit existing videos from footage, B-roll & references',
       available: editAvailable,
-      unavailableBadge: editAvailable ? undefined : unavailableBadge,
+      unavailableBadge: editAvailable ? undefined : badgeFor(access?.edit),
       unavailableReason: editAvailable ? undefined : access?.edit?.reason,
+      canUnlock: !editAvailable && Boolean(access?.edit?.canUnlockInWorkspace && !access?.edit?.killSwitchActive),
+      killSwitchActive: Boolean(access?.edit?.killSwitchActive),
     },
     {
       id: 'reverse_engineering',
@@ -281,8 +384,38 @@ export function getComposerModeOptions(access?: {
       label: 'Reverse Engineering',
       description: 'Extract editing style rules, ASTs & templates from reference videos',
       available: reAvailable,
-      unavailableBadge: reAvailable ? undefined : unavailableBadge,
+      unavailableBadge: reAvailable ? undefined : badgeFor(access?.reverseEngineering),
       unavailableReason: reAvailable ? undefined : access?.reverseEngineering?.reason,
+      canUnlock: false,
+      killSwitchActive: Boolean(access?.reverseEngineering?.killSwitchActive),
     },
   ];
 }
+
+export interface DirectionPlanOption {
+  id: EditMode;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export const DIRECTION_PLAN_OPTIONS: DirectionPlanOption[] = [
+  {
+    id: 'ask',
+    label: 'Review each step',
+    shortLabel: 'Review steps',
+    description: 'Inspects each scene cut and audio track before rendering',
+  },
+  {
+    id: 'auto',
+    label: 'Auto-generate',
+    shortLabel: 'Auto-generate',
+    description: 'Generates full motion reel directly without pauses',
+  },
+  {
+    id: 'plan',
+    label: 'Storyboard first',
+    shortLabel: 'Storyboard first',
+    description: 'Outlines shot-by-shot sequence before generating visuals',
+  },
+];

@@ -21,14 +21,14 @@ export function LandingHeader({
     <>
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-3 focus:z-[100] focus:rounded-md focus:border focus:border-accent focus:bg-surface focus:px-3 focus:py-2 focus:text-[13px] focus:font-medium focus:text-ink focus:shadow-md"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-3 focus:z-[100] focus:rounded-control focus:border focus:border-accent focus:bg-surface focus:px-3 focus:py-2 focus:text-[13px] focus:font-medium focus:text-ink focus:shadow-md"
       >
         Skip to main content
       </a>
 
       <header className="sticky top-0 z-30 border-b border-line/80 bg-bg/90 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-5">
-          <div className="flex items-center gap-8 lg:gap-10">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-2 px-3 sm:gap-4 sm:px-5">
+          <div className="flex min-w-0 items-center gap-3 sm:gap-8 lg:gap-10">
             <Link
               to="/"
               aria-label="FRAMORA home"
@@ -83,7 +83,7 @@ export function LandingHeader({
 
             <button
               type="button"
-              className="ml-1 inline-flex h-9 w-9 items-center justify-center rounded-md border border-transparent text-muted transition-colors hover:border-line hover:bg-hover hover:text-ink md:hidden"
+              className="ml-0.5 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-sm border border-transparent text-muted transition-colors hover:border-line hover:bg-hover hover:text-ink md:hidden"
               onClick={onToggleNav}
               aria-label={navOpen ? 'Close navigation menu' : 'Open navigation menu'}
               aria-expanded={navOpen}

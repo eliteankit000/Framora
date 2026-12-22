@@ -518,7 +518,7 @@ export const AdminAnimationLibrary: React.FC<AdminAnimationLibraryProps> = ({
               onDragLeave={() => setIsDragging(false)}
               onDrop={handleDrop}
               onClick={() => fileInputRef.current?.click()}
-              className={`border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer transition-all ${
+              className={`border-2 border-dashed rounded-lg p-8 text-center cursor-pointer transition-all ${
                 isDragging
                   ? 'border-[var(--cc-accent)] bg-[var(--cc-accent)]/5'
                   : 'border-[var(--cc-border-strong)] hover:border-[var(--cc-accent)]/60 bg-[var(--cc-card)]'
@@ -561,7 +561,7 @@ export const AdminAnimationLibrary: React.FC<AdminAnimationLibraryProps> = ({
                   placeholder="Search packages..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-card)] text-xs text-[var(--cc-text)] placeholder-[var(--cc-muted)] focus:outline-none focus:border-[var(--cc-accent)] transition-colors"
+                  className="w-full pl-9 pr-3 py-1.5 rounded-md border border-[var(--cc-border)] bg-[var(--cc-card)] text-xs text-[var(--cc-text)] placeholder-[var(--cc-muted)] focus:outline-none focus:border-[var(--cc-accent)] transition-colors"
                 />
               </div>
 
@@ -570,7 +570,7 @@ export const AdminAnimationLibrary: React.FC<AdminAnimationLibraryProps> = ({
                 <select
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
-                  className="px-2.5 py-1.5 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-card)] text-xs text-[var(--cc-text)] focus:outline-none"
+                  className="px-2.5 py-1.5 rounded-control border border-[var(--cc-border)] bg-[var(--cc-card)] text-xs text-[var(--cc-text)] focus:outline-none"
                 >
                   <option value="all">All statuses</option>
                   <option value="analyzed">Analyzed</option>
@@ -586,7 +586,7 @@ export const AdminAnimationLibrary: React.FC<AdminAnimationLibraryProps> = ({
                 Loading animation library...
               </div>
             ) : filteredSkills.length === 0 ? (
-              <div className="py-16 text-center rounded-2xl border border-[var(--cc-border)] bg-[var(--cc-card)] p-8">
+              <div className="py-16 text-center rounded-lg border border-[var(--cc-border)] bg-[var(--cc-card)] p-8">
                 <FileArchive size={32} className="mx-auto text-[var(--cc-muted)] mb-3 opacity-60" strokeWidth={1.75} />
                 <h4 className="text-sm font-medium text-[var(--cc-text)]">No animation packages found</h4>
                 <p className="text-xs text-[var(--cc-muted)] mt-1">
@@ -599,7 +599,7 @@ export const AdminAnimationLibrary: React.FC<AdminAnimationLibraryProps> = ({
                   <div
                     key={sk.id}
                     onClick={() => handleSelectSkill(sk.id)}
-                    className="group border border-[var(--cc-border)] hover:border-[var(--cc-accent)]/50 rounded-2xl p-5 bg-[var(--cc-card)] hover:bg-[var(--cc-sidebar)]/40 transition-all cursor-pointer flex flex-col justify-between"
+                    className="group border border-[var(--cc-border)] hover:border-[var(--cc-accent)]/50 rounded-lg p-5 bg-[var(--cc-card)] hover:bg-[var(--cc-sidebar)]/40 transition-all cursor-pointer flex flex-col justify-between"
                   >
                     <div>
                       <div className="flex items-start justify-between gap-2 mb-2">
@@ -751,7 +751,7 @@ export const AdminAnimationLibrary: React.FC<AdminAnimationLibraryProps> = ({
 
             {/* Tab 2: Inventory */}
             {activeTab === 'inventory' && (
-              <div className="rounded-2xl border border-[var(--cc-border)] bg-[var(--cc-card)] p-4">
+              <div className="rounded-lg border border-[var(--cc-border)] bg-[var(--cc-card)] p-4">
                 <div className="text-xs font-medium text-[var(--cc-text)] mb-3 flex items-center gap-2">
                   <FolderArchive size={15} className="text-[var(--cc-accent)]" />
                   <span>Unpacked Package Manifest & Files</span>
@@ -774,7 +774,7 @@ export const AdminAnimationLibrary: React.FC<AdminAnimationLibraryProps> = ({
             {activeTab === 'findings' && (
               <div className="space-y-3">
                 {(!selectedSkill.warnings || selectedSkill.warnings.length === 0) ? (
-                  <div className="p-6 rounded-2xl border border-emerald-500/20 bg-emerald-500/5 text-center">
+                  <div className="p-6 rounded-lg border border-emerald-500/20 bg-emerald-500/5 text-center">
                     <ShieldCheck size={28} className="mx-auto text-emerald-500 mb-2" />
                     <h4 className="text-sm font-semibold text-[var(--cc-text)]">Clean Security Profile</h4>
                     <p className="text-xs text-[var(--cc-muted)] mt-1">No security warnings, secrets, or prompt injection flags detected.</p>
@@ -809,7 +809,7 @@ export const AdminAnimationLibrary: React.FC<AdminAnimationLibraryProps> = ({
       {/* ========================================================================= */}
       {selectedStyleId && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fadeIn">
-          <div className="relative w-full max-w-3xl max-h-[90vh] rounded-2xl border border-[var(--cc-border-strong)] bg-[var(--cc-card)] shadow-2xl flex flex-col overflow-hidden">
+          <div className="relative w-full max-w-3xl max-h-[90vh] rounded-xl border border-[var(--cc-border-strong)] bg-[var(--cc-card)] shadow-2xl flex flex-col overflow-hidden">
             {/* Header */}
             <div className="p-5 border-b border-[var(--cc-border)] flex items-start justify-between gap-4 shrink-0 bg-[var(--cc-sidebar)]">
               <div>

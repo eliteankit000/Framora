@@ -56,18 +56,20 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
   },
 ];
 
-export const MENTION_FILES = [
-  { id: 'f1', name: 'audio/neon-beat-128bpm.wav', path: 'audio/neon-beat-128bpm.wav', type: 'audio' },
-  { id: 'f2', name: 'footage/earbud-macro-render.mp4', path: 'footage/earbud-macro-render.mp4', type: 'video' },
-  { id: 'f3', name: 'footage/urban-runner-night.mp4', path: 'footage/urban-runner-night.mp4', type: 'video' },
-  { id: 'f4', name: 'brand/framora-logo-mark.svg', path: 'brand/framora-logo-mark.svg', type: 'image' },
-  { id: 'f5', name: 'brand/typography-preset.json', path: 'brand/typography-preset.json', type: 'font' },
-];
+export interface MentionFileItem {
+  id: string;
+  name: string;
+  path: string;
+  type: string;
+}
+
+export const MENTION_FILES: MentionFileItem[] = [];
 
 interface SlashMenuProps {
   mode: 'slash' | 'mention';
   query: string;
   selectedIndex: number;
+  mentionFiles?: MentionFileItem[];
   onSelect: (item: any) => void;
   onClose: () => void;
 }
@@ -76,9 +78,11 @@ export const SlashMenu: React.FC<SlashMenuProps> = ({
   mode,
   query,
   selectedIndex,
+  mentionFiles,
   onSelect,
 }) => {
   const listRef = useRef<HTMLDivElement>(null);
+  const availableMentions = mentionFiles || MENTION_FILES;
 
   const items =
     mode === 'slash'
@@ -86,7 +90,7 @@ export const SlashMenu: React.FC<SlashMenuProps> = ({
           cmd.name.toLowerCase().includes(query.toLowerCase()) ||
           cmd.description.toLowerCase().includes(query.toLowerCase())
         )
-      : MENTION_FILES.filter((file) =>
+      : availableMentions.filter((file) =>
           file.name.toLowerCase().includes(query.toLowerCase()) ||
           file.path.toLowerCase().includes(query.toLowerCase())
         );
@@ -101,7 +105,7 @@ export const SlashMenu: React.FC<SlashMenuProps> = ({
   return (
     <div
       ref={listRef}
-      className="absolute bottom-full left-0 right-0 mb-2 max-h-56 overflow-y-auto rounded-xl p-1.5 shadow-2xl z-50 text-[13px] claude-scroll animate-fadeIn"
+      className="absolute bottom-full left-0 right-0 mb-2 max-h-56 overflow-y-auto rounded-md p-1.5 shadow-2xl z-50 text-[13px] claude-scroll animate-fadeIn"
       style={{
         backgroundColor: 'var(--cc-card)',
         border: '1px solid var(--cc-border-strong)',
@@ -117,7 +121,7 @@ export const SlashMenu: React.FC<SlashMenuProps> = ({
           <div
             key={item.id}
             onClick={() => onSelect(item)}
-            className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer transition-colors ${
+            className={`flex items-center justify-between px-2.5 py-1.5 rounded-sm cursor-pointer transition-colors ${
               isSelected
                 ? 'bg-[var(--cc-sidebar)] text-[var(--cc-text)]'
                 : 'hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)]'

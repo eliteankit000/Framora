@@ -42,7 +42,7 @@ export const FramoraLogo: React.FC<LogoProps> = ({
             src="/framora-icon.svg"
             alt="FRAMORA"
             style={{ width: `${size}px`, height: `${size}px` }}
-            className="rounded-[8px] shadow-sm block transition-all duration-300 group-hover:scale-105 group-hover:rotate-3 group-hover:shadow-[0_0_16px_rgba(217,119,87,0.4)]"
+            className="block object-contain transition-opacity duration-150 group-hover:opacity-90"
           />
         </div>
       )}

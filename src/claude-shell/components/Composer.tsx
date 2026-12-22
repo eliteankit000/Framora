@@ -5,28 +5,20 @@ import {
   Square,
   Upload,
   Sparkles,
-  ScanSearch,
   ChevronDown,
   X,
   Check,
-  ShieldCheck,
-  Zap,
-  ListTodo,
   Wand2,
-  Smartphone,
-  Square as SquareIcon,
-  Monitor,
   Scissors,
   Film,
   Music,
   Image as ImageIcon,
-  Search,
-  Play,
   HelpCircle,
   FileText,
   AlertCircle,
   RotateCw,
-  Sliders,
+  Cpu,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   Attachment,
@@ -39,17 +31,20 @@ import {
   ComposerModeAccessState,
   ApiComposerWorkspaceMode,
   EditAssetRole,
+  DIRECTION_PLAN_OPTIONS,
   fromApiComposerMode,
+  getComposerModeOptions,
   toApiComposerMode,
 } from '../types';
-import { ANIMATION_STYLES, STYLE_CATEGORIES } from '../animationStyles';
-import { SlashMenu, SLASH_COMMANDS, MENTION_FILES } from './SlashMenu';
+import { ANIMATION_STYLES } from '../animationStyles';
+import { SlashMenu, SLASH_COMMANDS, MENTION_FILES, type MentionFileItem } from './SlashMenu';
+import { AnimationStyleModal } from './AnimationStyleModal';
 import { ComposerPortal } from './ComposerPortal';
+import { ComposerPlanSelector } from './ComposerPlanSelector';
 import { ComposerModeSelector } from './ComposerModeSelector';
 import { EditMediaUploadPanel, type EditUploadCategoryOption } from './EditMediaUploadPanel';
-import { ReverseReferenceUploadControl, type ReSourceRole } from './ReverseReferenceUploadControl';
+import type { ReverseReferenceUploadController } from './useReverseReferenceUpload';
 import { editStudioApi, publicStylesApi, storageApi, workspaceApi } from '../../lib/api';
-import { reverseEngineeringApi } from '../../lib/reverse-engineering-api';
 
 export type ComposerWorkspaceMode = ApiComposerWorkspaceMode;
 
@@ -59,7 +54,11 @@ interface ComposerProps {
   initialStyleId?: string | null;
   initialAspectRatio?: AspectRatio;
   composerMode?: ComposerWorkspaceMode;
+  modeSelected?: boolean;
   onChangeComposerMode?: (mode: ComposerWorkspaceMode) => void;
+  onClearComposerMode?: () => void;
+  planSelected?: boolean;
+  onClearPlan?: () => void;
   createModeAuthorized?: boolean;
   editModeAuthorized?: boolean;
   reverseEngineeringModeAuthorized?: boolean;
@@ -67,11 +66,14 @@ interface ComposerProps {
   editModeAccess?: ComposerModeAccessState;
   reverseEngineeringModeAccess?: ComposerModeAccessState;
   composerModesLoading?: boolean;
-  onOpenCreateStudio?: () => void;
-  onOpenEditStudio?: () => void;
-  onOpenReLab?: () => void;
-  onReJobCreated?: (jobId: string | null, setId: string | null) => void;
+  onUnlockComposerModes?: (modes: Array<'create' | 'edit'>) => Promise<void> | void;
+  unlockingComposerModes?: boolean;
+  reUpload?: ReverseReferenceUploadController;
   editSelectionLabel?: string | null;
+  onClearSelectionContext?: () => void;
+  draftPromptRequest?: { id: number; text: string } | null;
+  onEditMediaSynced?: () => void;
+  mentionFiles?: MentionFileItem[];
   onSendMessage: (
     text: string,
     attachments: Attachment[],
@@ -82,7 +84,9 @@ interface ComposerProps {
       editingMode?: boolean;
       sourceVideo?: Attachment;
       composerMode?: ComposerWorkspaceMode;
-      attachmentRoles?: Record<string, EditAssetRole>;
+      attachmentRoles?: Record<string, string>;
+      attachmentRightsConfirmed?: Record<string, boolean>;
+      modelId?: string;
     }
   ) => void;
   onStopStreaming?: () => void;
@@ -95,14 +99,18 @@ interface ComposerProps {
   placeholder?: string;
   isEditingMode?: boolean;
   onToggleEditingMode?: (enabled: boolean) => void;
+  variant?: 'sticky' | 'inline';
+  workspaceMinimal?: boolean;
 }
 
 const UPLOAD_LIMITS: Record<string, number> = {
   script: 1 * 1024 * 1024, // 1MB
+  captions: 2 * 1024 * 1024, // 2MB
   voiceover: 50 * 1024 * 1024, // 50MB
   broll: 150 * 1024 * 1024, // 150MB
   reference_video: 150 * 1024 * 1024, // 150MB
   reference_image: 25 * 1024 * 1024, // 25MB
+  font_file: 15 * 1024 * 1024, // 15MB
   other: 50 * 1024 * 1024, // 50MB
 };
 
@@ -143,7 +151,11 @@ export const Composer: React.FC<ComposerProps> = ({
   initialStyleId,
   initialAspectRatio,
   composerMode = 'create',
+  modeSelected = true,
   onChangeComposerMode,
+  onClearComposerMode,
+  planSelected = false,
+  onClearPlan,
   createModeAuthorized = false,
   editModeAuthorized = false,
   reverseEngineeringModeAuthorized = false,
@@ -151,11 +163,14 @@ export const Composer: React.FC<ComposerProps> = ({
   editModeAccess,
   reverseEngineeringModeAccess,
   composerModesLoading = false,
-  onOpenCreateStudio,
-  onOpenEditStudio,
-  onOpenReLab,
-  onReJobCreated,
+  onUnlockComposerModes,
+  unlockingComposerModes = false,
+  reUpload,
   editSelectionLabel = null,
+  onClearSelectionContext,
+  draftPromptRequest = null,
+  onEditMediaSynced,
+  mentionFiles,
   onSendMessage,
   onStopStreaming,
   isStreaming = false,
@@ -164,37 +179,59 @@ export const Composer: React.FC<ComposerProps> = ({
   onSelectModel,
   editMode,
   onChangeEditMode,
-  placeholder = 'Describe your video, or paste your voice-over script...',
+  placeholder = 'Describe what you want FRAMORA to do...',
   isEditingMode = false,
   onToggleEditingMode,
+  variant = 'sticky',
+  workspaceMinimal = false,
 }) => {
   const [text, setText] = useState('');
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [workspaceRightsConfirmed, setWorkspaceRightsConfirmed] = useState(false);
+  const workspaceRightsConfirmedRef = useRef(false);
+  const workspaceFileInputRef = useRef<HTMLInputElement>(null);
+  const [attachmentsByMode, setAttachmentsByMode] = useState<Record<ComposerMode, Attachment[]>>({
+    create: [],
+    edit: [],
+    reverse_engineering: [],
+  });
+  const activeModeKeyRef = useRef<ComposerMode>('create');
+  const setAttachmentsForMode = useCallback(
+    (mode: ComposerMode, updater: Attachment[] | ((prev: Attachment[]) => Attachment[])) => {
+      setAttachmentsByMode((prevMap) => {
+        const prevList = prevMap[mode] ?? [];
+        const nextList = typeof updater === 'function' ? updater(prevList) : updater;
+        return { ...prevMap, [mode]: nextList };
+      });
+    },
+    [],
+  );
+  const setAttachments = useCallback(
+    (updater: Attachment[] | ((prev: Attachment[]) => Attachment[])) => {
+      setAttachmentsForMode(activeModeKeyRef.current, updater);
+    },
+    [setAttachmentsForMode],
+  );
   const [isDragging, setIsDragging] = useState(false);
 
-  // Ratio selector state
-  const [aspectRatio, setAspectRatio] = useState<AspectRatio>(initialAspectRatio || '9:16');
-  const [ratioPopoverOpen, setRatioPopoverOpen] = useState(false);
-  const [ratioFocusedIdx, setRatioFocusedIdx] = useState(0);
-  const [styleFocusedIdx, setStyleFocusedIdx] = useState(0);
+  const aspectRatio: AspectRatio = initialAspectRatio || '9:16';
+  const styleCloseTimerRef = useRef<number | null>(null);
 
-  const handleStyleKeyDown = (e: React.KeyboardEvent) => {
-    if (!stylePanelOpen || filteredStyles.length === 0) return;
-    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-      e.preventDefault();
-      setStyleFocusedIdx((prev) => (prev + 1) % filteredStyles.length);
-    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      setStyleFocusedIdx((prev) => (prev - 1 + filteredStyles.length) % filteredStyles.length);
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      const chosen = filteredStyles[styleFocusedIdx];
-      if (chosen) handleSelectStyle(chosen);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      setStylePanelOpen(false);
+  const closeStylePanel = useCallback(() => {
+    if (styleCloseTimerRef.current !== null) {
+      window.clearTimeout(styleCloseTimerRef.current);
+      styleCloseTimerRef.current = null;
     }
-  };
+    setStylePanelOpen(false);
+    setHoveredStyleId(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (styleCloseTimerRef.current !== null) {
+        window.clearTimeout(styleCloseTimerRef.current);
+      }
+    };
+  }, []);
 
   // Animation style catalog & selection
   const [stylesCatalog, setStylesCatalog] = useState<AnimationStylePreset[]>([AUTO_STYLE, ...ANIMATION_STYLES.slice(1)]);
@@ -218,14 +255,13 @@ export const Composer: React.FC<ComposerProps> = ({
 
   // Floating menus & inline Edit upload drawer state
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
-  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
   const [editUploadPanelOpen, setEditUploadPanelOpen] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<Attachment | null>(null);
 
-  // Isolated Reverse Engineering multi-video reference state (never carries into Create/Edit modes)
-  const [reRefs, setReRefs] = useState<Array<{ attachment: Attachment; role: ReSourceRole }>>([]);
-  const [reRightsConfirmed, setReRightsConfirmed] = useState(false);
-  const [reAnalyzing, setReAnalyzing] = useState(false);
+  // Optional Style Lab reference controller supplied by shell for coordinated RE prompt submission
+  const stagedReRefs = reUpload?.stagedRefs ?? [];
 
   // Strictly three operating modes ('create' | 'edit' | 'reverse_engineering') with synchronous ref-backed submit guarantee
   const resolvedCreateAccess: ComposerModeAccessState = createModeAccess ?? {
@@ -253,26 +289,34 @@ export const Composer: React.FC<ComposerProps> = ({
                 ? 'reverse_engineering'
                 : rawUiMode;
   const composerModeRef = useRef<ComposerMode>(activeUiMode);
+  activeModeKeyRef.current = activeUiMode;
+  const attachments = attachmentsByMode[activeUiMode] ?? [];
 
   useEffect(() => {
     composerModeRef.current = activeUiMode;
   }, [activeUiMode]);
 
-  const handleSelectWorkspaceMode = useCallback(
-    (nextMode: ComposerMode) => {
-      if (nextMode === 'create' && !resolvedCreateAccess.authorized) return;
-      if (nextMode === 'edit' && !resolvedEditAccess.authorized) return;
-      if (nextMode === 'reverse_engineering' && !resolvedReAccess.authorized) return;
-      composerModeRef.current = nextMode;
-      onChangeComposerMode?.(toApiComposerMode(nextMode));
-    },
-    [
-      onChangeComposerMode,
-      resolvedCreateAccess.authorized,
-      resolvedEditAccess.authorized,
-      resolvedReAccess.authorized,
-    ],
-  );
+  useEffect(() => {
+    if (!draftPromptRequest?.text) return;
+    setText(draftPromptRequest.text);
+    const raf = window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [draftPromptRequest]);
+
+  useEffect(() => {
+    const onOpenPicker = () => {
+      if (activeModeKeyRef.current === 'edit' && resolvedEditAccess.authorized) {
+        setEditUploadPanelOpen(true);
+      } else {
+        setAttachMenuOpen(true);
+      }
+      textareaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    };
+    window.addEventListener('framora:open-edit-media-picker', onOpenPicker);
+    return () => window.removeEventListener('framora:open-edit-media-picker', onOpenPicker);
+  }, [resolvedEditAccess.authorized]);
 
   // Slash / Mention menu state
   const [slashMenuMode, setSlashMenuMode] = useState<'slash' | 'mention' | null>(null);
@@ -282,10 +326,8 @@ export const Composer: React.FC<ComposerProps> = ({
   // Refs
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachButtonRef = useRef<HTMLButtonElement>(null);
-  const modeButtonRef = useRef<HTMLButtonElement>(null);
-  const ratioButtonRef = useRef<HTMLButtonElement>(null);
-  const ratioPopoverRef = useRef<HTMLDivElement>(null);
-  const stylePanelRef = useRef<HTMLDivElement>(null);
+  const modelButtonRef = useRef<HTMLButtonElement>(null);
+  const mobileSettingsButtonRef = useRef<HTMLButtonElement>(null);
   const styleButtonRef = useRef<HTMLButtonElement>(null);
 
   // File Inputs for multi-kind upload
@@ -304,12 +346,6 @@ export const Composer: React.FC<ComposerProps> = ({
       setEditingMode(isEditingMode);
     }
   }, [isEditingMode]);
-
-  useEffect(() => {
-    if (initialAspectRatio) {
-      setAspectRatio(initialAspectRatio);
-    }
-  }, [initialAspectRatio]);
 
   // Fetch Published Animation Styles
   const fetchPublishedStyles = useCallback(async () => {
@@ -380,14 +416,28 @@ export const Composer: React.FC<ComposerProps> = ({
     stylesCatalog.find((s) => s.id === 'auto') ||
     AUTO_STYLE;
 
-  // Auto-grow textarea height
-  useEffect(() => {
+  // Auto-grow textarea height (default: 1-line 36px/44px up to 160px; workspaceMinimal: 2-line 48px up to 120px)
+  const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    const newHeight = Math.min(Math.max(el.scrollHeight, 48), 220);
+    const isMobileInput = typeof window !== 'undefined' && window.innerWidth < 640;
+    const minH = workspaceMinimal ? 48 : isMobileInput ? 44 : 36;
+    const maxH = workspaceMinimal ? 120 : 160;
+    const newHeight = Math.min(Math.max(el.scrollHeight, minH), maxH);
     el.style.height = `${newHeight}px`;
-  }, [text]);
+    el.style.overflowY = el.scrollHeight > maxH ? 'auto' : 'hidden';
+  }, [workspaceMinimal]);
+
+  useEffect(() => {
+    syncTextareaHeight();
+  }, [text, syncTextareaHeight]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    window.addEventListener('resize', syncTextareaHeight);
+    return () => window.removeEventListener('resize', syncTextareaHeight);
+  }, [syncTextareaHeight]);
 
   // Pause all videos when style panel closes
   useEffect(() => {
@@ -404,57 +454,6 @@ export const Composer: React.FC<ComposerProps> = ({
   }, [stylePanelOpen]);
 
 
-
-  // Ratio items configuration
-  const RATIO_OPTIONS = [
-    {
-      id: '9:16' as AspectRatio,
-      ratio: '9:16',
-      label: 'Reels / Shorts / TikTok',
-      icon: <Smartphone size={13} strokeWidth={1.75} />,
-      aspectPreview: 'w-2.5 h-4',
-    },
-    {
-      id: '1:1' as AspectRatio,
-      ratio: '1:1',
-      label: 'Feed post',
-      icon: <SquareIcon size={12} strokeWidth={1.75} />,
-      aspectPreview: 'w-3.5 h-3.5',
-    },
-    {
-      id: '4:5' as AspectRatio,
-      ratio: '4:5',
-      label: 'Instagram portrait',
-      icon: <Smartphone size={13} strokeWidth={1.75} />,
-      aspectPreview: 'w-3 h-3.5',
-    },
-    {
-      id: '16:9' as AspectRatio,
-      ratio: '16:9',
-      label: 'YouTube landscape',
-      icon: <Monitor size={13} strokeWidth={1.75} />,
-      aspectPreview: 'w-4 h-2.5',
-    },
-  ];
-
-  const handleRatioKeyDown = (e: React.KeyboardEvent) => {
-    if (!ratioPopoverOpen) return;
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setRatioFocusedIdx((prev) => (prev + 1) % RATIO_OPTIONS.length);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setRatioFocusedIdx((prev) => (prev - 1 + RATIO_OPTIONS.length) % RATIO_OPTIONS.length);
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      const chosen = RATIO_OPTIONS[ratioFocusedIdx].id;
-      setAspectRatio(chosen);
-      setRatioPopoverOpen(false);
-      if (conversationId) {
-        workspaceApi.updateConversation(conversationId, { aspectRatio: chosen }).catch(() => {});
-      }
-    }
-  };
 
   const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
@@ -479,19 +478,21 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
+  const activeMentions = mentionFiles || MENTION_FILES;
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (slashMenuMode) {
       const itemsLength =
-        slashMenuMode === 'slash' ? SLASH_COMMANDS.length : MENTION_FILES.length;
+        slashMenuMode === 'slash' ? SLASH_COMMANDS.length : activeMentions.length;
 
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setSelectedIndex((prev) => (prev + 1) % itemsLength);
+        if (itemsLength > 0) setSelectedIndex((prev) => (prev + 1) % itemsLength);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setSelectedIndex((prev) => (prev - 1 + itemsLength) % itemsLength);
+        if (itemsLength > 0) setSelectedIndex((prev) => (prev - 1 + itemsLength) % itemsLength);
         return;
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
@@ -499,7 +500,7 @@ export const Composer: React.FC<ComposerProps> = ({
         const selected =
           slashMenuMode === 'slash'
             ? SLASH_COMMANDS[selectedIndex]
-            : MENTION_FILES[selectedIndex];
+            : activeMentions[selectedIndex];
         if (selected) {
           handleSelectSlashItem(selected);
         }
@@ -511,7 +512,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     }
 
-    // Shift + Tab cycles edit modes: Review -> Auto -> Storyboard
+    // Shift + Tab cycles execution plan modes: Review -> Auto -> Storyboard
     if (e.shiftKey && e.key === 'Tab') {
       e.preventDefault();
       const modes: EditMode[] = ['ask', 'auto', 'plan'];
@@ -520,7 +521,14 @@ export const Composer: React.FC<ComposerProps> = ({
       return;
     }
 
-    // Cmd/Ctrl + Enter sends
+    // Enter sends cleanly unless Shift is held (Shift+Enter inserts newline) or IME is composing
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
+      e.preventDefault();
+      handleSubmit();
+      return;
+    }
+
+    // Cmd/Ctrl + Enter also sends
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       handleSubmit();
@@ -551,7 +559,11 @@ export const Composer: React.FC<ComposerProps> = ({
       workspaceApi.updateConversation(conversationId, { selectedStyleId: preset.id }).catch(() => {});
     }
 
-    setTimeout(() => {
+    if (styleCloseTimerRef.current !== null) {
+      window.clearTimeout(styleCloseTimerRef.current);
+    }
+    styleCloseTimerRef.current = window.setTimeout(() => {
+      styleCloseTimerRef.current = null;
       setStylePanelOpen(false);
       setHoveredStyleId(null);
     }, 200);
@@ -605,14 +617,19 @@ export const Composer: React.FC<ComposerProps> = ({
   };
 
   // Multi-kind file upload & Edit category mapping
-  const detectKind = (f: File): 'script' | 'voiceover' | 'broll' | 'reference_image' | 'other' => {
+  const detectKind = (
+    f: File,
+  ): 'script' | 'captions' | 'voiceover' | 'broll' | 'reference_image' | 'font_file' | 'other' => {
     const name = f.name.toLowerCase();
     const type = f.type.toLowerCase();
     if (name.endsWith('.txt') || name.endsWith('.md') || type === 'text/plain' || type === 'text/markdown') {
       return 'script';
     }
-    if (name.endsWith('.srt') || name.endsWith('.vtt') || name.endsWith('.svg')) {
-      return 'other';
+    if (name.endsWith('.srt') || name.endsWith('.vtt')) {
+      return 'captions';
+    }
+    if (name.match(/\.(ttf|otf|woff2?)$/)) {
+      return 'font_file';
     }
     if (type.startsWith('audio/') || name.match(/\.(mp3|wav|aac|m4a|flac|ogg)$/)) {
       return 'voiceover';
@@ -620,19 +637,20 @@ export const Composer: React.FC<ComposerProps> = ({
     if (type.startsWith('video/') || name.match(/\.(mp4|mov|webm|mkv)$/)) {
       return 'broll';
     }
-    if (type.startsWith('image/') || name.match(/\.(jpg|jpeg|png|webp)$/)) {
+    if (type.startsWith('image/') || name.match(/\.(jpg|jpeg|png|webp|svg)$/)) {
       return 'reference_image';
     }
     return 'other';
   };
 
   const defaultEditRoleForKind = (
-    kind: 'script' | 'voiceover' | 'broll' | 'reference_video' | 'reference_image' | 'other',
+    kind: 'script' | 'captions' | 'voiceover' | 'broll' | 'reference_video' | 'reference_image' | 'font_file' | 'other',
   ): EditAssetRole => {
     if (kind === 'reference_video') return 'reference_video';
     if (kind === 'reference_image') return 'image_graphic';
     if (kind === 'voiceover') return 'voiceover';
     if (kind === 'broll') return 'raw_footage';
+    if (kind === 'font_file') return 'font_file';
     return 'other';
   };
 
@@ -644,10 +662,11 @@ export const Composer: React.FC<ComposerProps> = ({
   const uploadChunksAndFinalize = async (
     tempId: string,
     file: File,
-    kind: 'script' | 'voiceover' | 'broll' | 'reference_video' | 'reference_image' | 'other',
+    kind: 'script' | 'captions' | 'voiceover' | 'broll' | 'reference_video' | 'reference_image' | 'font_file' | 'other',
     editRole: EditAssetRole,
     abortCtrl: AbortController,
     resumeSession?: { ticketId: string; uploadUrl: string; confirmUrl: string; startOffset: number },
+    targetMode: ComposerMode = activeModeKeyRef.current,
   ) => {
     try {
       let ticketId = resumeSession?.ticketId;
@@ -671,7 +690,7 @@ export const Composer: React.FC<ComposerProps> = ({
         chunkSize = intentRes.chunkSize || chunkSize;
         uploadedBytes = 0;
 
-        setAttachments((prev) =>
+        setAttachmentsForMode(targetMode, (prev) =>
           prev.map((a) =>
             a.id === tempId ? { ...a, ticketId, uploadUrl, confirmUrl } : a
           )
@@ -692,7 +711,7 @@ export const Composer: React.FC<ComposerProps> = ({
           (loadedInChunk) => {
             const currentTotal = start + loadedInChunk;
             const pct = Math.min(99, Math.round((currentTotal / file.size) * 100));
-            setAttachments((prev) =>
+            setAttachmentsForMode(targetMode, (prev) =>
               prev.map((a) => (a.id === tempId ? { ...a, progress: pct } : a))
             );
           },
@@ -702,7 +721,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
         uploadedBytes = end;
         const pct = Math.min(99, Math.round((uploadedBytes / file.size) * 100));
-        setAttachments((prev) =>
+        setAttachmentsForMode(targetMode, (prev) =>
           prev.map((a) => (a.id === tempId ? { ...a, progress: pct } : a))
         );
       }
@@ -710,17 +729,20 @@ export const Composer: React.FC<ComposerProps> = ({
       const confirmRes = await storageApi.confirmUpload(confirmUrl);
       const asset = confirmRes.asset;
 
-      // Sync Edit Mode intake cleanly in backend when uploading inside an authorized Edit project
-      if (composerModeRef.current === 'edit' && resolvedEditAccess.authorized && projectId) {
-        editStudioApi.registerMedia(projectId, {
-          assetId: asset.id,
-          mediaRole: editRole,
-          rightsConfirmed: true,
-        }).catch(() => {});
+      // Sync Edit Mode intake strictly for uploads initiated in Edit Mode (zero cross-mode leak)
+      if (targetMode === 'edit' && resolvedEditAccess.authorized && projectId) {
+        await editStudioApi
+          .registerMedia(projectId, {
+            assetId: asset.id,
+            mediaRole: editRole,
+            rightsConfirmed: workspaceMinimal ? workspaceRightsConfirmedRef.current : true,
+          })
+          .catch(() => {});
+        onEditMediaSynced?.();
       }
 
       if (asset.status === 'processing') {
-        setAttachments((prev) =>
+        setAttachmentsForMode(targetMode, (prev) =>
           prev.map((a) =>
             a.id === tempId
               ? {
@@ -742,7 +764,7 @@ export const Composer: React.FC<ComposerProps> = ({
             const probed = probeRes.asset;
             if (probed.status === 'ready') {
               clearInterval(pollInterval);
-              setAttachments((prev) =>
+              setAttachmentsForMode(targetMode, (prev) =>
                 prev.map((a) =>
                   a.id === asset.id
                     ? {
@@ -757,9 +779,12 @@ export const Composer: React.FC<ComposerProps> = ({
                     : a
                 )
               );
+              if (targetMode === 'edit') {
+                onEditMediaSynced?.();
+              }
             } else if (probed.status === 'rejected') {
               clearInterval(pollInterval);
-              setAttachments((prev) =>
+              setAttachmentsForMode(targetMode, (prev) =>
                 prev.map((a) =>
                   a.id === asset.id
                     ? {
@@ -776,7 +801,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
         setTimeout(() => clearInterval(pollInterval), 45000);
       } else {
-        setAttachments((prev) =>
+        setAttachmentsForMode(targetMode, (prev) =>
           prev.map((a) =>
             a.id === tempId
               ? {
@@ -797,10 +822,10 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     } catch (err: any) {
       if (abortCtrl.signal.aborted) {
-        setAttachments((prev) => prev.filter((a) => a.id !== tempId));
+        setAttachmentsForMode(targetMode, (prev) => prev.filter((a) => a.id !== tempId));
         return;
       }
-      setAttachments((prev) =>
+      setAttachmentsForMode(targetMode, (prev) =>
         prev.map((a) =>
           a.id === tempId
             ? {
@@ -816,10 +841,11 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const startUpload = async (
     file: File,
-    kind: 'script' | 'voiceover' | 'broll' | 'reference_video' | 'reference_image' | 'other',
+    kind: 'script' | 'captions' | 'voiceover' | 'broll' | 'reference_video' | 'reference_image' | 'font_file' | 'other',
     explicitEditRole?: EditAssetRole,
     replaceAttachmentId?: string,
   ) => {
+    const targetMode: ComposerMode = activeModeKeyRef.current;
     const tempId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const abortCtrl = new AbortController();
     const editRole = explicitEditRole || defaultEditRoleForKind(kind);
@@ -841,26 +867,27 @@ export const Composer: React.FC<ComposerProps> = ({
       mime: file.type || undefined,
       status: 'uploading',
       progress: 0,
+      rightsConfirmed: false,
       abortController: abortCtrl,
     };
 
     if (replaceAttachmentId) {
-      setAttachments((prev) => {
+      setAttachmentsForMode(targetMode, (prev) => {
         const old = prev.find((a) => a.id === replaceAttachmentId);
         old?.abortController?.abort();
         const exists = prev.some((a) => a.id === replaceAttachmentId);
         return exists ? prev.map((a) => (a.id === replaceAttachmentId ? newAttachment : a)) : [...prev, newAttachment];
       });
     } else {
-      setAttachments((prev) => [...prev, newAttachment]);
+      setAttachmentsForMode(targetMode, (prev) => [...prev, newAttachment]);
     }
 
-    await uploadChunksAndFinalize(tempId, file, kind, editRole, abortCtrl);
+    await uploadChunksAndFinalize(tempId, file, kind, editRole, abortCtrl, undefined, targetMode);
   };
 
   const handleFilesSelected = (
     files: FileList | File[],
-    explicitKind?: 'script' | 'voiceover' | 'broll' | 'reference_video' | 'reference_image' | 'other',
+    explicitKind?: 'script' | 'captions' | 'voiceover' | 'broll' | 'reference_video' | 'reference_image' | 'font_file' | 'other',
     explicitEditRole?: EditAssetRole,
     replaceAttachmentId?: string,
   ) => {
@@ -906,7 +933,7 @@ export const Composer: React.FC<ComposerProps> = ({
     const fileArr = Array.from(files);
     for (const f of fileArr) {
       const guessed = detectKind(f);
-      let kind: 'script' | 'voiceover' | 'broll' | 'reference_video' | 'reference_image' | 'other' = guessed;
+      let kind: 'script' | 'captions' | 'voiceover' | 'broll' | 'reference_video' | 'reference_image' | 'font_file' | 'other' = guessed;
       let role: EditAssetRole = options.defaultRole;
 
       if (options.categoryId === 'primary_footage' || options.categoryId === 'b_roll') {
@@ -930,6 +957,12 @@ export const Composer: React.FC<ComposerProps> = ({
         if (guessed === 'reference_image') {
           kind = 'reference_image';
           role = 'image_graphic';
+        } else if (guessed === 'captions') {
+          kind = 'captions';
+          role = 'other';
+        } else if (guessed === 'font_file') {
+          kind = 'font_file';
+          role = 'font_file';
         } else {
           kind = guessed === 'script' ? 'script' : 'other';
           role = 'other';
@@ -942,21 +975,26 @@ export const Composer: React.FC<ComposerProps> = ({
   };
 
   const handleEditRoleChange = (id: string, nextRole: EditAssetRole) => {
-    setAttachments((prev) =>
+    const targetMode = activeModeKeyRef.current;
+    setAttachmentsForMode(targetMode, (prev) =>
       prev.map((a) => (a.id === id ? { ...a, editRole: nextRole } : a))
     );
     const target = attachments.find((a) => a.id === id);
-    if (target && !id.startsWith('up-') && resolvedEditAccess.authorized && projectId) {
-      editStudioApi.registerMedia(projectId, {
-        assetId: id,
-        mediaRole: nextRole,
-        rightsConfirmed: true,
-      }).catch(() => {});
+    if (targetMode === 'edit' && target && !id.startsWith('up-') && resolvedEditAccess.authorized && projectId) {
+      void editStudioApi
+        .registerMedia(projectId, {
+          assetId: id,
+          mediaRole: nextRole,
+          rightsConfirmed: workspaceMinimal ? workspaceRightsConfirmedRef.current : true,
+        })
+        .then(() => onEditMediaSynced?.())
+        .catch(() => {});
     }
   };
 
   const handleRetryUpload = async (att: Attachment) => {
     if (!att.rawFile || !att.kind) return;
+    const targetMode = activeModeKeyRef.current;
     const role = att.editRole || defaultEditRoleForKind(att.kind);
 
     if (att.ticketId && att.uploadUrl && att.confirmUrl) {
@@ -964,7 +1002,7 @@ export const Composer: React.FC<ComposerProps> = ({
         const statusRes = await storageApi.getUploadStatus(att.ticketId);
         if (!statusRes.complete && statusRes.receivedBytes < att.rawFile.size) {
           const abortCtrl = new AbortController();
-          setAttachments((prev) =>
+          setAttachmentsForMode(targetMode, (prev) =>
             prev.map((a) =>
               a.id === att.id ? { ...a, status: 'uploading', error: undefined, abortController: abortCtrl } : a
             )
@@ -974,7 +1012,7 @@ export const Composer: React.FC<ComposerProps> = ({
             uploadUrl: att.uploadUrl,
             confirmUrl: att.confirmUrl,
             startOffset: statusRes.receivedBytes,
-          });
+          }, targetMode);
           return;
         }
       } catch {
@@ -982,7 +1020,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     }
 
-    setAttachments((prev) => prev.filter((a) => a.id !== att.id));
+    setAttachmentsForMode(targetMode, (prev) => prev.filter((a) => a.id !== att.id));
     startUpload(att.rawFile, att.kind, role);
   };
 
@@ -1038,181 +1076,25 @@ export const Composer: React.FC<ComposerProps> = ({
       (a.kind === 'broll' || a.kind === 'reference_video' || a.type === 'video' || a.name.match(/\.(mp4|mov|webm|mkv)$/i))
   );
 
-  // Isolated chunked upload handlers for Reverse Engineering multi-video reference dock
-  const uploadReReference = async (tempId: string, file: File, abortCtrl: AbortController) => {
-    const kind = detectKind(file) === 'reference_image' ? 'reference_image' : 'reference_video';
-    try {
-      const intentRes = await storageApi.createUploadIntent({
-        filename: file.name,
-        size: file.size,
-        mimeType: file.type || (kind === 'reference_image' ? 'image/png' : 'video/mp4'),
-        kind,
-        conversationId,
-        projectId,
-      });
-      const chunkSize = intentRes.chunkSize || 5 * 1024 * 1024;
-      let uploadedBytes = 0;
-
-      setReRefs((prev) =>
-        prev.map((r) =>
-          r.attachment.id === tempId
-            ? { ...r, attachment: { ...r.attachment, ticketId: intentRes.ticketId, uploadUrl: intentRes.uploadUrl, confirmUrl: intentRes.confirmUrl } }
-            : r,
-        ),
-      );
-
-      while (uploadedBytes < file.size) {
-        if (abortCtrl.signal.aborted) throw new DOMException('Upload aborted', 'AbortError');
-        const start = uploadedBytes;
-        const end = Math.min(start + chunkSize, file.size);
-        await storageApi.uploadChunk(
-          intentRes.uploadUrl,
-          file.slice(start, end),
-          (loaded) => {
-            const pct = Math.min(99, Math.round(((start + loaded) / file.size) * 100));
-            setReRefs((prev) =>
-              prev.map((r) => (r.attachment.id === tempId ? { ...r, attachment: { ...r.attachment, progress: pct } } : r)),
-            );
-          },
-          abortCtrl.signal,
-          start,
-        );
-        uploadedBytes = end;
-      }
-
-      const confirmRes = await storageApi.confirmUpload(intentRes.confirmUrl);
-      const asset = confirmRes.asset;
-
-      setReRefs((prev) =>
-        prev.map((r) =>
-          r.attachment.id === tempId
-            ? {
-                ...r,
-                attachment: {
-                  ...r.attachment,
-                  id: asset.id,
-                  status: asset.status === 'processing' ? 'processing' : 'ready',
-                  progress: 100,
-                  mime: asset.mime,
-                  url: asset.downloadUrl,
-                  duration: asset.duration ? formatDuration(asset.duration) : undefined,
-                  width: asset.width,
-                  height: asset.height,
-                },
-              }
-            : r,
-        ),
-      );
-
-      if (asset.status === 'processing') {
-        const pollTimer = setInterval(async () => {
-          try {
-            const probeRes = await storageApi.getAssetStatus(asset.id);
-            const probed = probeRes.asset;
-            if (probed.status === 'ready') {
-              clearInterval(pollTimer);
-              setReRefs((prev) =>
-                prev.map((r) =>
-                  r.attachment.id === asset.id
-                    ? {
-                        ...r,
-                        attachment: {
-                          ...r.attachment,
-                          status: 'ready',
-                          duration: probed.duration ? formatDuration(probed.duration) : undefined,
-                          width: probed.width,
-                          height: probed.height,
-                        },
-                      }
-                    : r,
-                ),
-              );
-            } else if (probed.status === 'rejected') {
-              clearInterval(pollTimer);
-              setReRefs((prev) =>
-                prev.map((r) =>
-                  r.attachment.id === asset.id
-                    ? { ...r, attachment: { ...r.attachment, status: 'error', error: probed.error || 'Media validation failed' } }
-                    : r,
-                ),
-              );
-            }
-          } catch {}
-        }, 1200);
-        setTimeout(() => clearInterval(pollTimer), 45000);
-      }
-    } catch (err: any) {
-      if (abortCtrl.signal.aborted) {
-        setReRefs((prev) => prev.filter((r) => r.attachment.id !== tempId));
-        return;
-      }
-      setReRefs((prev) =>
-        prev.map((r) =>
-          r.attachment.id === tempId
-            ? { ...r, attachment: { ...r.attachment, status: 'error', error: err.message || 'Upload failed' } }
-            : r,
-        ),
-      );
-    }
-  };
-
-  const handleReAddFiles = (files: FileList) => {
-    const fileArr = Array.from(files);
-    for (const f of fileArr) {
-      if (reRefs.length >= 8) break;
-      const tempId = `reup-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const abortCtrl = new AbortController();
-      const att: Attachment = {
-        id: tempId,
-        name: f.name,
-        size: formatFileSize(f.size),
-        type: f.type.startsWith('image/') ? 'image' : 'video',
-        kind: f.type.startsWith('image/') ? 'reference_image' : 'reference_video',
-        rawFile: f,
-        mime: f.type || undefined,
-        status: 'uploading',
-        progress: 0,
-        abortController: abortCtrl,
-      };
-      setReRefs((prev) => [...prev, { attachment: att, role: 'overall' }]);
-      void uploadReReference(tempId, f, abortCtrl);
-    }
-  };
-
-  const handleStartReAnalysis = async () => {
-    const readyRefs = reRefs.filter((r) => r.attachment.status === 'ready');
-    if (readyRefs.length === 0 || !reRightsConfirmed) return;
-    setReAnalyzing(true);
-    try {
-      const created = await reverseEngineeringApi.createSet({
-        title: text.trim() ? text.trim().slice(0, 60) : `Style Set (${readyRefs.length} ref${readyRefs.length > 1 ? 's' : ''})`,
-        notes: text.trim(),
-        projectId: projectId ?? null,
-        conversationId: conversationId ?? null,
-        modeGoal: 'style_and_template',
-        targetAspectRatio: aspectRatio,
-        sources: readyRefs.map((r) => ({
-          assetId: r.attachment.id,
-          role: r.role,
-          rightsConfirmed: reRightsConfirmed,
-        })),
-        autoStart: true,
-      });
-      onReJobCreated?.(created.job?.id ?? null, created.set?.id ?? null);
-      onOpenReLab?.();
-      setReRefs([]);
-    } catch (err: any) {
-      alert(err.message || 'Failed to start reference analysis');
-    } finally {
-      setReAnalyzing(false);
-    }
-  };
-
   // Send validation & submit handler
   const hasUploading = attachments.some((a) => a.status === 'uploading');
   const hasProcessing = attachments.some((a) => a.status === 'processing');
   const hasReadyAttachments = attachments.some((a) => a.status === 'ready' || (!a.status && a.id));
-  const hasReadyReRefs = reRefs.some((r) => r.attachment.status === 'ready');
+  const hasMediaAttachments = attachments.some(
+    (a) =>
+      ['video', 'audio', 'image'].includes(a.type || '') ||
+      ['broll', 'reference_video', 'voiceover', 'reference_image'].includes(a.kind || ''),
+  );
+  const workspaceRightsBlocked = Boolean(workspaceMinimal && hasMediaAttachments && !workspaceRightsConfirmed);
+  const hasReadyReRefs =
+    activeUiMode === 'reverse_engineering' && stagedReRefs.some((r) => r.attachment.status === 'ready');
+
+  useEffect(() => {
+    if (attachments.length === 0 && workspaceRightsConfirmed) {
+      workspaceRightsConfirmedRef.current = false;
+      setWorkspaceRightsConfirmed(false);
+    }
+  }, [attachments.length, workspaceRightsConfirmed]);
 
   const noAuthorizedMode =
     !composerModesLoading &&
@@ -1225,81 +1107,108 @@ export const Composer: React.FC<ComposerProps> = ({
     isStreaming ||
     hasUploading ||
     hasProcessing ||
-    (activeUiMode === 'reverse_engineering'
-      ? !text.trim() && !hasReadyReRefs
-      : legacyInlineEditActive
-        ? !sourceVideoAttachment || !text.trim()
-        : !text.trim() && !hasReadyAttachments);
+    workspaceRightsBlocked ||
+    (legacyInlineEditActive
+      ? !sourceVideoAttachment || !text.trim()
+      : !text.trim() && !hasReadyAttachments && !hasReadyReRefs);
 
   const getSendDisabledTooltip = () => {
-    if (noAuthorizedMode) return 'Create, Edit, and Reverse Engineering modes require authorization';
-    if (isStreaming) return 'Scene directing in progress';
+    if (noAuthorizedMode) return 'Workspace capabilities require authorization';
+    if (isStreaming) return 'Production assistant is responding';
     if (hasUploading) return 'Waiting for uploads to finish';
     if (hasProcessing) return 'Validating media attachments (Checking...)';
+    if (workspaceRightsBlocked) return 'Confirm "I own or have rights to this media" before sending';
     if (legacyInlineEditActive && !sourceVideoAttachment) return 'Attach a video to edit before submitting';
     if (legacyInlineEditActive && !text.trim()) return 'Describe what changes you want to apply';
-    if (!text.trim() && !(activeUiMode === 'reverse_engineering' ? hasReadyReRefs : hasReadyAttachments)) {
-      if (activeUiMode === 'reverse_engineering') {
-        return 'Add reference videos or ask to extract, preview, or refine an editing style';
-      }
-      return activeUiMode === 'edit'
-        ? 'Upload footage or describe how you want FRAMORA to edit your video'
-        : 'Describe what you want to create, or attach references';
+    if (!text.trim() && !hasReadyAttachments && !hasReadyReRefs) {
+      return 'Describe what you want to create, edit, or reverse-engineer — or attach media via +';
     }
-    return 'Send instruction (Cmd+Enter)';
+    return 'Send instruction (Enter · Shift+Enter for newline)';
   };
 
   const handleSubmit = () => {
     if (isSendDisabled) return;
 
-    const latestUiMode = composerModeRef.current;
-    if (latestUiMode === 'reverse_engineering' && resolvedReAccess.authorized) {
-      const readyReAttachments = reRefs.filter((r) => r.attachment.status === 'ready').map((r) => r.attachment);
-      onSendMessage(
-        text.trim() || `Reverse-engineer ${readyReAttachments.length} reference video(s) into a reusable style profile.`,
-        readyReAttachments,
-        {
-          aspectRatio,
-          animationStyle: selectedStyleId,
-          visualMode,
-          editingMode: false,
-          composerMode: 'reverse_engineering',
-          attachmentRoles: Object.fromEntries(reRefs.map((r) => [r.attachment.id, 'reference_video' as EditAssetRole])),
-        },
-      );
-      setText('');
-      setSlashMenuMode(null);
-      return;
+    const submitMode = activeUiMode;
+    const readyReAttachments =
+      submitMode === 'reverse_engineering'
+        ? stagedReRefs.filter((r) => r.attachment.status === 'ready').map((r) => r.attachment)
+        : [];
+    const readyLocalAttachments = attachments.filter((a) => a.status === 'ready' || !a.status);
+    const seenIds = new Set<string>();
+    const combinedReadyAttachments: Attachment[] = [];
+    for (const att of [...readyLocalAttachments, ...readyReAttachments]) {
+      if (att.id && seenIds.has(att.id)) continue;
+      if (att.id) seenIds.add(att.id);
+      combinedReadyAttachments.push(att);
     }
 
-    const readyAttachments = attachments.filter((a) => a.status === 'ready' || !a.status);
-    const attachmentRoles: Record<string, EditAssetRole> = {};
-    for (const att of readyAttachments) {
+    const attachmentRoles: Record<string, string> = {};
+    const attachmentRightsConfirmed: Record<string, boolean> = {};
+    for (const r of readyReAttachments) {
+      if (r.id) attachmentRoles[r.id] = r.reRole || 'reference_video';
+    }
+    for (const att of readyLocalAttachments) {
       if (att.id) {
-        attachmentRoles[att.id] = att.editRole || defaultEditRoleForKind(att.kind || 'other');
+        attachmentRoles[att.id] =
+          submitMode === 'reverse_engineering' && att.reRole
+            ? att.reRole
+            : att.editRole || defaultEditRoleForKind(att.kind || 'other');
+        if (submitMode === 'create' || workspaceMinimal) {
+          attachmentRightsConfirmed[att.id] = workspaceMinimal
+            ? Boolean(workspaceRightsConfirmed || att.rightsConfirmed)
+            : Boolean(att.rightsConfirmed);
+        }
       }
     }
 
-    const effectiveComposerMode: ComposerWorkspaceMode =
-      latestUiMode === 'edit' && resolvedEditAccess.authorized
-        ? 'edit'
-        : 'create';
-
-    onSendMessage(text.trim(), readyAttachments, {
-      aspectRatio,
-      animationStyle: selectedStyleId,
-      visualMode,
-      editingMode,
-      sourceVideo: sourceVideoAttachment,
-      composerMode: effectiveComposerMode,
-      attachmentRoles,
-    });
+    onSendMessage(
+      text.trim() || `Process ${combinedReadyAttachments.length} attached media resource(s).`,
+      combinedReadyAttachments,
+      {
+        aspectRatio,
+        animationStyle: selectedStyleId,
+        visualMode,
+        editingMode,
+        sourceVideo: sourceVideoAttachment,
+        composerMode: composerModeRef.current,
+        attachmentRoles,
+        attachmentRightsConfirmed: submitMode === 'create' || workspaceMinimal ? attachmentRightsConfirmed : undefined,
+        modelId: selectedModel?.id,
+      },
+    );
 
     setText('');
-    setAttachments([]);
+    workspaceRightsConfirmedRef.current = false;
+    setWorkspaceRightsConfirmed(false);
+    setAttachmentsForMode(submitMode, []);
     setEditUploadPanelOpen(false);
     setSlashMenuMode(null);
   };
+
+  // Computed layout state for Plan & unified prompt placeholder
+  const activePlanOption =
+    DIRECTION_PLAN_OPTIONS.find((opt) => opt.id === editMode) ?? DIRECTION_PLAN_OPTIONS[0];
+
+  const composerPlaceholder = (() => {
+    if (editingMode) {
+      return 'Upload your video, then tell me what to change (cuts, captions, transitions, effects)...';
+    }
+    if (activeUiMode === 'edit') {
+      return planSelected
+        ? `${activePlanOption.shortLabel} · Attach or select footage, then describe cuts, B-roll, or pacing changes...`
+        : 'Describe cuts, B-roll pacing, captions, or audio changes for your footage...';
+    }
+    if (activeUiMode === 'reverse_engineering') {
+      return planSelected
+        ? `${activePlanOption.shortLabel} · Attach reference clips or frames to extract a reusable style recipe...`
+        : 'Attach reference video(s) or frames and describe the production style to extract...';
+    }
+    if (planSelected) {
+      return `${activePlanOption.shortLabel} · Describe a new video idea, script, voiceover, or storyboard to create...`;
+    }
+    return placeholder;
+  })();
 
   // Filtered styles for the panel
   const filteredStyles = stylesCatalog.filter((s) => {
@@ -1314,14 +1223,24 @@ export const Composer: React.FC<ComposerProps> = ({
   });
 
   return (
-    <div className="w-full max-w-[768px] mx-auto px-4 pb-3 pt-1 select-none">
-      <div className="relative">
+    <div
+      data-testid="composer-sticky-container"
+      className={
+        workspaceMinimal
+          ? 'relative z-[var(--z-composer,10)] w-full p-0 m-0 bg-[var(--cc-page)] select-none box-border'
+          : variant === 'inline'
+            ? 'relative z-[var(--z-composer,10)] w-full px-3 sm:px-6 select-none'
+            : 'sticky bottom-0 z-[var(--z-composer,10)] w-full px-3 sm:px-6 pt-1 pb-[max(8px,env(safe-area-inset-bottom))] bg-[var(--cc-page)] select-none'
+      }
+    >
+      <div className={workspaceMinimal ? 'relative w-full' : 'relative w-full max-w-[680px] mx-auto'}>
         {/* Floating Slash/Mention picker */}
         {slashMenuMode && (
           <SlashMenu
             mode={slashMenuMode}
             query={slashQuery}
             selectedIndex={selectedIndex}
+            mentionFiles={activeMentions}
             onSelect={handleSelectSlashItem}
             onClose={() => setSlashMenuMode(null)}
           />
@@ -1329,21 +1248,30 @@ export const Composer: React.FC<ComposerProps> = ({
 
         {/* Outer Composer Card */}
         <div
+          data-has-text={workspaceMinimal && text.trim().length > 0 ? 'true' : 'false'}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
           onPaste={handlePaste}
-          className={`relative overflow-visible rounded-[16px] border composer-card p-2 transition-all duration-200 shadow-sm ${
-            isStreaming ? 'composer-generating' : ''
-          } ${
-            isDragging
-              ? 'border-dashed border-[var(--cc-accent)] bg-[var(--cc-accent-subtle)]'
-              : 'border-[var(--cc-border)] bg-[var(--cc-card)]'
-          }`}
+          className={
+            workspaceMinimal
+              ? `relative overflow-visible w-full box-border rounded-[var(--radius-sm,9px)] border composer-card composer-card--workspace-minimal p-2 flex flex-col gap-1.5 transition-[border-color,box-shadow] motion-reduce:transition-none ${
+                  isDragging
+                    ? 'border-dashed !border-[var(--cc-accent)] bg-[var(--cc-sidebar)]/80'
+                    : ''
+                }`
+              : `relative overflow-visible w-full rounded-media border composer-card p-[10px] flex flex-col gap-[6px] transition-all duration-200 shadow-sm ${
+                  isStreaming ? 'composer-generating' : ''
+                } ${
+                  isDragging
+                    ? 'border-dashed border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)]/80'
+                    : 'border-[var(--cc-border)] bg-[var(--cc-card)]'
+                }`
+          }
         >
           {/* Drag and Drop Overlay */}
           {isDragging && (
-            <div className="absolute inset-0 z-40 rounded-[16px] border-2 border-dashed border-[var(--cc-border-strong)] bg-[var(--cc-card)]/90 backdrop-blur-xs flex flex-col items-center justify-center gap-2 pointer-events-none">
+            <div className="absolute inset-0 z-40 rounded-media border-2 border-dashed border-[var(--cc-border-strong)] bg-[var(--cc-card)]/90 backdrop-blur-xs flex flex-col items-center justify-center gap-2 pointer-events-none">
               <Upload size={24} className="text-[var(--cc-text)] animate-bounce" />
               <div className="text-[13px] font-medium text-[var(--cc-text)]">
                 Drop script, voice-over, B-roll or images
@@ -1351,52 +1279,35 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
           )}
 
-          {/* Inner Prompt Box */}
+          {/* Zone B: Inner Prompt Input Box */}
           <div className="composer-inner-box">
-            {/* Left-anchored Multi-Reference Upload Control when Reverse Engineering Mode is active */}
-            {activeUiMode === 'reverse_engineering' && resolvedReAccess.authorized && (
-              <ReverseReferenceUploadControl
-                stagedRefs={reRefs}
-                rightsConfirmed={reRightsConfirmed}
-                onToggleRights={setReRightsConfirmed}
-                onAddFiles={handleReAddFiles}
-                onChangeRole={(id, nextRole) =>
-                  setReRefs((prev) => prev.map((r) => (r.attachment.id === id ? { ...r, role: nextRole } : r)))
-                }
-                onRemoveRef={(id) =>
-                  setReRefs((prev) => {
-                    const target = prev.find((r) => r.attachment.id === id);
-                    target?.attachment.abortController?.abort();
-                    return prev.filter((r) => r.attachment.id !== id);
-                  })
-                }
-                onRetryRef={(att) => {
-                  if (att.rawFile) {
-                    const ctrl = new AbortController();
-                    setReRefs((prev) =>
-                      prev.map((r) =>
-                        r.attachment.id === att.id
-                          ? { ...r, attachment: { ...r.attachment, status: 'uploading', error: undefined, abortController: ctrl } }
-                          : r,
-                      ),
-                    );
-                    void uploadReReference(att.id, att.rawFile, ctrl);
-                  }
-                }}
-                onStartAnalysis={handleStartReAnalysis}
-                analyzing={reAnalyzing}
-                onOpenLabPanel={onOpenReLab}
-              />
+            {/* Target Context Indicator (inside prompt box when user targets a scene/clip) */}
+            {editSelectionLabel && (
+              <div className="flex flex-wrap items-center gap-1.5 pb-2 mb-1.5 claude-hairline-b">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-[10.5px] border border-[var(--cc-accent)]/50 bg-[var(--cc-accent-subtle)] text-[var(--cc-text)]">
+                  <span>Target: {editSelectionLabel}</span>
+                  {onClearSelectionContext && (
+                    <button
+                      type="button"
+                      aria-label="Clear timeline selection"
+                      onClick={onClearSelectionContext}
+                      className="hover:text-[var(--cc-accent)] ml-0.5 cursor-pointer"
+                    >
+                      <X size={10} />
+                    </button>
+                  )}
+                </span>
+              </div>
             )}
 
-            {/* Zone 1: Attachment Row (Create / Edit modes) */}
-            {activeUiMode !== 'reverse_engineering' && (attachments.length > 0 || (editingMode && !sourceVideoAttachment)) && (
+            {/* Attachment Row (Create / Edit / Reverse Engineering modes) */}
+            {(attachments.length > 0 || (editingMode && !sourceVideoAttachment)) && (
               <div className="flex flex-wrap items-center gap-1.5 pb-2 mb-1.5 claude-hairline-b">
                 {/* Editing mode "Upload video" slot when no video is attached */}
                 {editingMode && !sourceVideoAttachment && (
                   <button
                     onClick={() => brollInputRef.current?.click()}
-                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] border border-dashed border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)] text-[var(--cc-accent)] hover:border-[var(--cc-accent)] transition-all group"
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-control text-[11.5px] border border-dashed border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)] text-[var(--cc-text)] hover:border-[var(--cc-text)]/40 transition-all group"
                   >
                     <Upload size={12} strokeWidth={2} className="group-hover:-translate-y-0.5 transition-transform" />
                     <span className="font-medium">Upload source video to edit</span>
@@ -1407,7 +1318,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 {attachments.map((att) => (
                   <div
                     key={att.id}
-                    className={`flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] font-mono border bg-[var(--cc-card)] text-[var(--cc-text)] shadow-xs animate-fadeIn ${
+                    className={`flex items-center gap-1.5 px-2 py-1 rounded-sm text-[11.5px] font-mono border bg-[var(--cc-card)] text-[var(--cc-text)] shadow-xs animate-fadeIn ${
                       att.status === 'error'
                         ? 'border-rose-500/50 bg-rose-500/10'
                         : 'border-[var(--cc-border)]'
@@ -1450,16 +1361,70 @@ export const Composer: React.FC<ComposerProps> = ({
                       </span>
                     ) : (
                       <>
+                        {att.size && workspaceMinimal && (
+                          <span className="text-[10px] text-[var(--cc-muted)] font-mono">
+                            {att.size}
+                          </span>
+                        )}
                         {att.duration && (
                           <span className="text-[10px] text-[var(--cc-muted)] font-mono">
                             ({att.duration})
                           </span>
                         )}
+                        {!workspaceMinimal && activeUiMode === 'reverse_engineering' && (
+                          <select
+                            data-testid="attachment-re-role-select"
+                            aria-label={`Reference role for ${att.name}`}
+                            value={att.reRole || 'overall'}
+                            onChange={(e) => {
+                              const nextRole = e.target.value as Attachment['reRole'];
+                              setAttachments((prev) =>
+                                prev.map((item) => (item.id === att.id ? { ...item, reRole: nextRole } : item)),
+                              );
+                            }}
+                            className="bg-[var(--cc-sidebar)] border border-[var(--cc-border)] rounded px-1 py-0.5 text-[10px] font-mono text-[var(--cc-text)] outline-none"
+                          >
+                            <option value="overall">role: overall</option>
+                            <option value="pacing">role: pacing</option>
+                            <option value="color">role: color</option>
+                            <option value="typography">role: type</option>
+                            <option value="transitions">role: cuts</option>
+                            <option value="audio">role: audio</option>
+                            <option value="camera">role: camera</option>
+                          </select>
+                        )}
+                        {!workspaceMinimal && activeUiMode === 'create' && (
+                          <button
+                            type="button"
+                            data-testid="attachment-rights-toggle"
+                            onClick={() =>
+                              setAttachmentsForMode('create', (prev) =>
+                                prev.map((item) =>
+                                  item.id === att.id
+                                    ? { ...item, rightsConfirmed: !item.rightsConfirmed }
+                                    : item,
+                                ),
+                              )
+                            }
+                            title={
+                              att.rightsConfirmed
+                                ? 'Usage rights confirmed'
+                                : 'Click to confirm usage rights before processing this asset'
+                            }
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors cursor-pointer ${
+                              att.rightsConfirmed
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
+                                : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                            }`}
+                          >
+                            {att.rightsConfirmed ? 'Rights OK' : 'Confirm rights'}
+                          </button>
+                        )}
                         {att.scriptText && (
                           <button
                             onClick={() => handleInsertScript(att.scriptText!)}
                             title="Insert script into prompt"
-                            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-[var(--cc-sidebar)] hover:bg-[var(--cc-accent-subtle)] text-[var(--cc-accent)] transition-colors"
+                            className="flex items-center gap-1 px-1.5 py-0.5 rounded-xs text-[10px] bg-[var(--cc-sidebar)] hover:bg-[var(--cc-accent-subtle)] text-[var(--cc-accent)] transition-colors"
                           >
                             <Sparkles size={9} />
                             <span>Insert</span>
@@ -1489,31 +1454,79 @@ export const Composer: React.FC<ComposerProps> = ({
                     </button>
                   </div>
                 ))}
+
+                {/* Single required rights confirmation when media attached in workspace minimal mode */}
+                {workspaceMinimal && hasMediaAttachments && (
+                  <label className="w-full inline-flex items-center gap-1.5 pt-1 text-[11px] text-[var(--cc-text)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="ew-composer-rights-checkbox"
+                      checked={workspaceRightsConfirmed}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        workspaceRightsConfirmedRef.current = checked;
+                        setWorkspaceRightsConfirmed(checked);
+                        const isMediaItem = (item: Attachment) =>
+                          ['video', 'audio', 'image'].includes(item.type || '') ||
+                          ['broll', 'reference_video', 'voiceover', 'reference_image'].includes(item.kind || '');
+                        setAttachments((prev) =>
+                          prev.map((item) =>
+                            isMediaItem(item) ? { ...item, rightsConfirmed: checked } : item,
+                          ),
+                        );
+                        if (activeModeKeyRef.current === 'edit' && resolvedEditAccess.authorized && projectId) {
+                          const syncedIds = attachments
+                            .filter((item) => isMediaItem(item) && item.id && !item.id.startsWith('up-'))
+                            .map((item) => item.id);
+                          if (syncedIds.length > 0) {
+                            Promise.all(
+                              syncedIds.map((id) =>
+                                editStudioApi
+                                  .updateMedia(projectId, id, { rightsConfirmed: checked })
+                                  .catch(() => {}),
+                              ),
+                            ).then(() => onEditMediaSynced?.());
+                          }
+                        }
+                      }}
+                      className="accent-[var(--cc-accent)]"
+                    />
+                    <span>I own or have rights to this media</span>
+                  </label>
+                )}
               </div>
             )}
 
-            {/* Zone 2: Auto-growing Textarea */}
+            {/* Main Auto-growing Prompt Textarea */}
             <textarea
+              data-testid="composer-textarea"
+              aria-label={composerPlaceholder}
               ref={textareaRef}
               value={text}
               onChange={handleTextChange}
               onKeyDown={handleKeyDown}
-              placeholder={
-                activeUiMode === 'reverse_engineering'
-                  ? 'Upload reference videos on the left, confirm rights, or ask to inspect/refine a style...'
-                  : activeUiMode === 'edit'
-                    ? 'Describe what you want FRAMORA to edit...'
-                    : editingMode
-                      ? 'Upload your video, then tell me what to change (cuts, captions, transitions, effects)...'
-                      : placeholder
+              placeholder={composerPlaceholder}
+              rows={workspaceMinimal ? 2 : 1}
+              className={
+                workspaceMinimal
+                  ? 'composer-textarea-input block w-full bg-transparent resize-none border-none focus:outline-none text-[16px] md:text-[14px] leading-[20px] py-1 px-0.5 text-[var(--cc-text)] caret-[var(--cc-accent)] placeholder-[var(--cc-muted)] claude-scroll'
+                  : 'composer-textarea-input block w-full bg-transparent resize-none border-none focus:outline-none text-[14px] leading-[20px] py-[8px] px-0.5 text-[var(--cc-text)] placeholder-[var(--cc-muted)] claude-scroll'
               }
-              rows={2}
-              className="w-full bg-transparent resize-none border-none focus:outline-none text-[14px] leading-relaxed text-[var(--cc-text)] placeholder-[var(--cc-muted)] claude-scroll"
-              style={{ minHeight: '48px', maxHeight: '220px' }}
+              style={{ minHeight: workspaceMinimal ? '48px' : '36px', maxHeight: workspaceMinimal ? '120px' : '160px' }}
             />
 
-            {/* Zone 3: Automatic Edit Mode "+ Upload Media" Control & Categorized Attachment Interface */}
-            {activeUiMode === 'edit' && resolvedEditAccess.authorized && (
+            {/* Categorized Media Role Tray (hidden in minimal workspace variant; roles inferred automatically) */}
+            {!workspaceMinimal &&
+              activeUiMode === 'edit' &&
+              resolvedEditAccess.authorized &&
+              (editUploadPanelOpen ||
+                attachments.some(
+                  (a) =>
+                    a.kind === 'broll' ||
+                    a.kind === 'reference_video' ||
+                    a.editRole === 'raw_footage' ||
+                    a.editRole === 'b_roll',
+                )) && (
               <EditMediaUploadPanel
                 attachments={attachments}
                 isExpanded={editUploadPanelOpen}
@@ -1571,8 +1584,10 @@ export const Composer: React.FC<ComposerProps> = ({
           />
           <input
             type="file"
+            data-testid="composer-ref-video-input"
             ref={refVideoInputRef}
             accept="video/*,.mp4,.mov,.webm"
+            multiple
             onChange={(e) => {
               if (e.target.files) handleFilesSelected(e.target.files, 'reference_video');
               e.target.value = '';
@@ -1580,255 +1595,170 @@ export const Composer: React.FC<ComposerProps> = ({
             className="hidden"
           />
 
-          {/* Optional Create Mode contextual prompt-first suggestions */}
-          {resolvedCreateAccess.authorized && activeUiMode === 'create' && (
+          {/* Hidden unified file picker for minimal workspace variant */}
+          {workspaceMinimal && (
+            <input
+              type="file"
+              data-testid="composer-workspace-file-input"
+              ref={workspaceFileInputRef}
+              multiple
+              accept="video/*,audio/*,image/*,.mp4,.mov,.webm,.mp3,.wav,.aac,.m4a,.jpg,.jpeg,.png,.webp,.txt,.md,.srt,.vtt"
+              onChange={(e) => {
+                if (e.target.files) handleFilesSelected(e.target.files);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+          )}
+
+          {/* Zone C: Bottom Toolbar */}
+          {workspaceMinimal ? (
             <div
-              data-testid="create-mode-suggestions"
-              className="flex items-center justify-between gap-2 pb-2 pt-0.5 px-1 border-b border-[var(--cc-border)]/70 flex-wrap"
+              data-testid="composer-bottom-toolbar"
+              className="flex items-center justify-between gap-2 min-h-[30px]"
             >
-              <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium border border-[var(--cc-accent)]/40 bg-[var(--cc-accent)]/10 text-[var(--cc-text)]">
-                  <Sparkles size={10} style={{ color: 'var(--cc-accent)' }} />
-                  Create Mode
-                </span>
-                {[
-                  'Find 20 trending topics in my niche.',
-                  'Write a 1,500-word documentary script.',
-                  'Create a storyboard.',
-                  'Create a YouTube Shorts version.',
-                ].map((suggestion) => (
-                  <button
-                    key={suggestion}
-                    type="button"
-                    onClick={() => {
-                      setText(suggestion);
-                      textareaRef.current?.focus();
-                    }}
-                    className="px-2 py-0.5 rounded-md border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] transition-colors"
-                  >
-                    {suggestion}
-                  </button>
-                ))}
-              </div>
-              {onOpenCreateStudio && (
+              <span aria-live="polite" aria-atomic="true" className="sr-only">
+                {isStreaming
+                  ? 'Sending message'
+                  : workspaceRightsBlocked
+                    ? 'Confirm media ownership or rights before sending'
+                    : hasUploading
+                      ? 'Uploading attachments'
+                      : attachments.some((a) => a.status === 'error')
+                        ? 'Attachment upload failed'
+                        : ''}
+              </span>
+              <button
+                type="button"
+                data-testid="composer-attach-btn"
+                onClick={() => workspaceFileInputRef.current?.click()}
+                title="Attach media or script"
+                aria-label="Attach media or script"
+                className="min-h-[44px] min-w-[44px] md:min-h-[30px] md:min-w-[30px] md:h-[30px] md:w-[30px] inline-flex items-center justify-center rounded-[var(--radius-sm,9px)] border border-[var(--cc-subtle)] bg-[var(--cc-card)] text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] hover:border-[var(--cc-text)]/70 active:scale-95 transition-colors motion-reduce:transition-none motion-reduce:active:scale-100 shrink-0 cursor-pointer"
+              >
+                <Plus size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+
+              {isStreaming ? (
                 <button
                   type="button"
-                  onClick={onOpenCreateStudio}
-                  className="text-[11px] font-medium px-2 py-0.5 rounded-md border border-[var(--cc-border-strong)] text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] transition-colors shrink-0"
+                  onClick={onStopStreaming}
+                  aria-label="Stop generation"
+                  title="Stop generation (Esc)"
+                  className="min-h-[44px] min-w-[44px] md:min-h-[30px] md:min-w-[30px] md:h-[30px] md:w-[30px] rounded-[var(--radius-sm,9px)] flex items-center justify-center bg-rose-500 hover:bg-rose-600 active:scale-95 text-white border border-rose-400 shadow-xs shrink-0 cursor-pointer motion-reduce:active:scale-100"
                 >
-                  Open Create Studio
+                  <Square size={11} strokeWidth={2} fill="currentColor" aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="composer-submit-btn"
+                  data-send-state={isSendDisabled ? 'disabled' : 'enabled'}
+                  onClick={handleSubmit}
+                  disabled={isSendDisabled}
+                  aria-label={isSendDisabled ? getSendDisabledTooltip() : 'Send message'}
+                  title={getSendDisabledTooltip()}
+                  className={`min-h-[44px] min-w-[44px] md:min-h-[30px] md:min-w-[30px] md:h-[30px] md:w-[30px] rounded-[var(--radius-sm,9px)] border flex items-center justify-center shrink-0 transition-colors motion-reduce:transition-none ${
+                    isSendDisabled
+                      ? 'text-[var(--cc-muted)] border-[var(--cc-subtle)]/60 cursor-not-allowed'
+                      : 'text-[#111111] border-[var(--cc-accent)] hover:brightness-110 active:scale-95 motion-reduce:active:scale-100 shadow-xs cursor-pointer'
+                  }`}
+                  style={{
+                    backgroundColor: isSendDisabled ? 'var(--cc-border-strong)' : 'var(--cc-accent)',
+                  }}
+                >
+                  <ArrowUp size={14} strokeWidth={2.25} aria-hidden="true" />
                 </button>
               )}
             </div>
-          )}
-
-          {/* Optional Edit Mode contextual suggestions & selection indicator */}
-          {resolvedEditAccess.authorized && activeUiMode === 'edit' && (
-            <div
-              data-testid="edit-mode-suggestions"
-              className="flex items-center justify-between gap-2 pb-2 pt-0.5 px-1 border-b border-[var(--cc-border)]/70 flex-wrap"
-            >
-              <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium border border-[var(--cc-accent)]/40 bg-[var(--cc-accent)]/10 text-[var(--cc-text)]">
-                  <Scissors size={10} style={{ color: 'var(--cc-accent)' }} />
-                  Edit Mode
-                </span>
-                {editSelectionLabel && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-[10.5px] border border-[var(--cc-border-strong)] text-[var(--cc-text)]">
-                    Target: {editSelectionLabel}
-                  </span>
-                )}
-                {[
-                  'Analyze my footage and find the best takes.',
-                  'Remove pauses and tighten pacing to match my reference.',
-                  'Add punchy captions and export 9:16 Reels.',
-                ].map((suggestion) => (
-                  <button
-                    key={suggestion}
-                    type="button"
-                    onClick={() => {
-                      setText(suggestion);
-                      textareaRef.current?.focus();
-                    }}
-                    className="px-2 py-0.5 rounded-md border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] transition-colors"
-                  >
-                    {suggestion}
-                  </button>
-                ))}
-              </div>
-              {onOpenEditStudio && (
-                <button
-                  type="button"
-                  onClick={onOpenEditStudio}
-                  className="text-[11px] font-medium px-2 py-0.5 rounded-md border border-[var(--cc-border-strong)] text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] transition-colors shrink-0"
-                >
-                  Open Edit Studio
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Reverse Engineering Mode contextual suggestions */}
-          {resolvedReAccess.authorized && activeUiMode === 'reverse_engineering' && (
-            <div
-              data-testid="re-mode-suggestions"
-              className="flex items-center justify-between gap-2 pb-2 pt-0.5 px-1 border-b border-[var(--cc-border)]/70 flex-wrap"
-            >
-              <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium border border-[var(--cc-accent)]/40 bg-[var(--cc-accent)]/10 text-[var(--cc-text)]">
-                  <ScanSearch size={10} style={{ color: 'var(--cc-accent)' }} />
-                  Reverse Engineering
-                </span>
-                {[
-                  'Extract recurring pacing and color rules across these references.',
-                  'Make the extracted style cuts faster and warmer.',
-                  'Save this extracted style as a Personal Video Template.',
-                ].map((suggestion) => (
-                  <button
-                    key={suggestion}
-                    type="button"
-                    onClick={() => {
-                      setText(suggestion);
-                      textareaRef.current?.focus();
-                    }}
-                    className="px-2 py-0.5 rounded-md border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] transition-colors"
-                  >
-                    {suggestion}
-                  </button>
-                ))}
-              </div>
-              {onOpenReLab && (
-                <button
-                  type="button"
-                  onClick={onOpenReLab}
-                  className="text-[11px] font-medium px-2 py-0.5 rounded-md border border-[var(--cc-border-strong)] text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] transition-colors shrink-0"
-                >
-                  Open Style Lab
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Toolbar Row */}
+          ) : (
           <div
             data-testid="composer-bottom-toolbar"
-            className="flex flex-nowrap items-center justify-between pt-2 px-1 text-[12.5px] gap-x-2 gap-y-1.5 overflow-visible"
+            className="composer-toolbar flex items-center gap-[6px] min-h-[30px] text-[12.5px]"
           >
-            {/* Left Group (Three-Mode Selector [Create | Edit | Reverse Engineering], Attach / Media badge, Mode chip, Ratio selector, Editing mode toggle) */}
-            <div className="flex flex-nowrap items-center gap-1 sm:gap-1.5 min-w-0 flex-1 overflow-x-auto overflow-y-visible scrollbar-none">
-              {/* 0. Left-side Three-Mode Selector */}
-              <ComposerModeSelector
-                mode={activeUiMode}
-                onChangeMode={handleSelectWorkspaceMode}
-                createAccess={resolvedCreateAccess}
-                editAccess={resolvedEditAccess}
-                reverseEngineeringAccess={resolvedReAccess}
-                modesLoading={composerModesLoading}
+            {/* Left Group: +, Tools, Create/Edit/Reverse with uniform 6px gaps */}
+            <div className="composer-toolbar-left flex items-center gap-[6px] min-w-0 shrink-0">
+              {/* 1. Attach '+' Menu Button */}
+              <button
+                ref={attachButtonRef}
+                type="button"
+                data-testid="composer-attach-btn"
+                onClick={() => setAttachMenuOpen(!attachMenuOpen)}
+                title="Attach media or script"
+                aria-label="Attach media or script"
+                className="composer-attach-btn h-[30px] w-[30px] inline-flex items-center justify-center rounded-sm border border-[var(--cc-border)] bg-[var(--cc-sidebar)]/60 text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:border-[var(--cc-border-strong)] transition-colors group focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--cc-border-strong)] shrink-0 cursor-pointer"
+              >
+                <span className="inline-flex items-center justify-center transition-transform duration-200 group-hover:rotate-90">
+                  <Plus size={14} strokeWidth={1.75} />
+                </span>
+              </button>
+
+              {/* 2. Select Execution & Visual Plan Toggle ("Tools") */}
+              <ComposerPlanSelector
+                plan={editMode}
+                planSelected={planSelected}
+                onChangePlan={(nextPlan) => onChangeEditMode(nextPlan)}
+                onClearPlan={onClearPlan}
+                visualMode={visualMode}
+                onChangeVisualMode={handleVisualModeChange}
               />
 
-              {/* Edit mode quick media count chip when attachments exist */}
-              {activeUiMode === 'edit' && attachments.length > 0 && (
+              {/* Quick media count chip when attachments exist */}
+              {resolvedEditAccess.authorized && attachments.length > 0 && (
                 <button
                   type="button"
                   data-testid="edit-media-attached-badge"
                   onClick={() => setEditUploadPanelOpen((prev) => !prev)}
-                  className="px-2 py-1 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-sidebar)] text-[11.5px] font-medium text-[var(--cc-text)] hover:border-[var(--cc-accent)] transition-colors shrink-0"
+                  className="composer-media-badge hidden sm:inline-flex h-[30px] items-center px-2 rounded-sm border border-[var(--cc-border)] bg-[var(--cc-sidebar)] text-[12px] font-medium text-[var(--cc-text)] hover:border-[var(--cc-border-strong)] transition-colors shrink-0 cursor-pointer whitespace-nowrap"
                 >
-                  Media attached: {attachments.length}
+                  Media: {attachments.length}
                 </button>
               )}
 
-              {/* 1. Attach '+' Menu Button */}
-              <button
-                ref={attachButtonRef}
-                onClick={() => setAttachMenuOpen(!attachMenuOpen)}
-                title="Attach media or script"
-                className="p-1.5 rounded-lg text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] transition-colors icon-plus-hover focus:outline-none focus:ring-1 focus:ring-[var(--cc-border-strong)] shrink-0"
-              >
-                <Plus size={16} strokeWidth={1.75} />
-              </button>
-
-              {/* 2. Mode Chip ("Review each step" dropdown + Visual Mode) */}
-              <button
-                ref={modeButtonRef}
-                onClick={() => setModeMenuOpen(!modeMenuOpen)}
-                title="Direction mode (Shift+Tab to cycle)"
-                className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg border border-[var(--cc-border)] hover:bg-[var(--cc-sidebar)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors focus:outline-none focus:ring-1 focus:ring-[var(--cc-border-strong)] shrink-0"
-              >
-                {editMode === 'ask' && (
-                  <ShieldCheck size={13} strokeWidth={1.75} className="text-emerald-400 shrink-0" />
-                )}
-                {editMode === 'auto' && (
-                  <Zap size={13} strokeWidth={1.75} style={{ color: 'var(--cc-accent)' }} className="shrink-0" />
-                )}
-                {editMode === 'plan' && (
-                  <ListTodo size={13} strokeWidth={1.75} className="text-purple-400 shrink-0" />
-                )}
-
-                <span className="composer-mode-text text-[12px] font-medium">
-                  {editMode === 'ask'
-                    ? 'Review each step'
-                    : editMode === 'auto'
-                    ? 'Auto-generate'
-                    : 'Storyboard first'}
-                </span>
-                <ChevronDown size={11} strokeWidth={1.75} className="opacity-60 shrink-0" />
-              </button>
-
-              {/* 3. Ratio Selector */}
-              <button
-                ref={ratioButtonRef}
-                onClick={() => setRatioPopoverOpen(!ratioPopoverOpen)}
-                title={`Aspect ratio: ${aspectRatio}`}
-                className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg border border-[var(--cc-border)] hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)] transition-colors focus:outline-none focus:ring-1 focus:ring-[var(--cc-border-strong)] shrink-0"
-              >
-                {aspectRatio === '9:16' && <Smartphone size={13} strokeWidth={1.75} className="shrink-0" />}
-                {aspectRatio === '1:1' && <SquareIcon size={12} strokeWidth={1.75} className="shrink-0" />}
-                {aspectRatio === '4:5' && <Smartphone size={13} strokeWidth={1.75} className="shrink-0" />}
-                {aspectRatio === '16:9' && <Monitor size={13} strokeWidth={1.75} className="shrink-0" />}
-
-                <span className="composer-ratio-text font-mono text-[11.5px] font-semibold">{aspectRatio}</span>
-                <ChevronDown size={11} strokeWidth={1.75} className="opacity-60 shrink-0" />
-              </button>
-
-              {/* 4. Editing Mode Toggle Switch */}
-              <button
-                onClick={handleToggleEditing}
-                title="Edit your own video and watch the changes live"
-                className={`flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg border transition-all duration-150 focus:outline-none focus:ring-1 focus:ring-[var(--cc-border-strong)] shrink-0 ${
-                  editingMode
-                    ? 'border-[var(--cc-accent)] bg-[var(--cc-accent-subtle)] text-[var(--cc-accent)] font-semibold shadow-xs'
-                    : 'border-[var(--cc-border)] hover:bg-[var(--cc-sidebar)] text-[var(--cc-muted)] hover:text-[var(--cc-text)]'
-                }`}
-              >
-                <Scissors size={12} strokeWidth={1.75} className="shrink-0" />
-                <span className="composer-editing-text text-[11.5px]">Editing mode</span>
-                <span
-                  className={`w-2 h-2 rounded-full transition-colors shrink-0 ${
-                    editingMode ? 'bg-[var(--cc-accent)]' : 'bg-transparent border border-current'
-                  }`}
+              {/* 3. Create / Edit / Reverse Switch */}
+              <div className="composer-mode-slot min-w-0">
+                <ComposerModeSelector
+                  embedded={true}
+                  activeMode={activeUiMode}
+                  options={getComposerModeOptions({
+                    create: resolvedCreateAccess,
+                    edit: resolvedEditAccess,
+                    reverseEngineering: resolvedReAccess,
+                    loading: composerModesLoading,
+                  })}
+                  onSelectMode={(nextMode) => onChangeComposerMode?.(nextMode)}
+                  onUnlockMode={(mode) => {
+                    void onUnlockComposerModes?.([mode]);
+                  }}
+                  disabled={isStreaming}
+                  loading={unlockingComposerModes}
                 />
-              </button>
+              </div>
             </div>
 
-            {/* Right Group: Animation style selector + Send button */}
-            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0 flex-nowrap">
-              {/* Animation Style Selector Button */}
+            {/* Right Group: Style selector + Engine Model + Send pushed cleanly to end with 6px gaps */}
+            <div className="composer-toolbar-right ml-auto flex items-center gap-[6px] min-w-0 shrink">
+              {/* Animation Style Selector Button (up to 180px wide, ellipsis only on overflow, full name tooltip) */}
               <button
                 ref={styleButtonRef}
+                type="button"
+                data-testid="composer-style-selector"
                 onClick={() => setStylePanelOpen(!stylePanelOpen)}
+                aria-label={`Animation style: ${selectedStyle.title}`}
+                aria-haspopup="dialog"
+                aria-expanded={stylePanelOpen}
                 title={
                   styleUnavailableWarning
                     ? 'Selected style is no longer available. Click to choose another.'
-                    : `Animation style: ${selectedStyle.title}`
+                    : selectedStyle.title
                 }
-                className={`flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-lg border border-[var(--cc-border)] hover:bg-[var(--cc-sidebar)] transition-all group focus:outline-none focus:ring-1 focus:ring-[var(--cc-border-strong)] min-w-0 shrink ${
+                className={`composer-style-btn h-[30px] inline-flex items-center gap-1.5 px-[7px] rounded-sm border border-[var(--cc-border)] hover:bg-[var(--cc-sidebar)] hover:border-[var(--cc-border-strong)] transition-all group focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--cc-border-strong)] min-w-0 shrink cursor-pointer ${
                   justSelectedStyle ? 'animate-sparkle-burst' : ''
                 }`}
               >
-                {/* Mini Thumbnail */}
+                {/* Mini 14px Swatch */}
                 <div
-                  className="w-4 h-6 rounded-xs overflow-hidden shrink-0 shadow-2xs border border-white/10 flex items-center justify-center text-[7px] text-white font-mono"
+                  className="w-[14px] h-[14px] rounded-xs overflow-hidden shrink-0 border border-white/10 flex items-center justify-center text-white"
                   style={{ background: selectedStyle.gradient }}
                 >
                   {selectedStyle.id === 'auto' ? (
@@ -1838,61 +1768,103 @@ export const Composer: React.FC<ComposerProps> = ({
                   )}
                 </div>
 
-                <span className="composer-style-text truncate max-w-[90px] sm:max-w-[120px] lg:max-w-[140px] text-[12px] font-medium text-[var(--cc-text)]">
-                  {styleUnavailableWarning ? 'Style no longer available' : selectedStyle.title}
+                <span className="composer-style-text truncate min-w-0 text-[12px] font-medium text-[var(--cc-text)] leading-none">
+                  {styleUnavailableWarning ? 'Unavailable' : selectedStyle.title}
                 </span>
 
                 {styleUnavailableWarning ? (
                   <AlertCircle size={12} className="text-amber-400 shrink-0" />
                 ) : (
-                  <ChevronDown size={11} strokeWidth={1.75} className="opacity-60 shrink-0" />
+                  <ChevronDown size={12} strokeWidth={1.75} className="opacity-60 shrink-0" />
                 )}
               </button>
 
-              {/* Circular Send Button / Stop Button */}
+              {/* Engine Model Selector Button (Cinema 3.7) */}
+              {models && models.length > 0 && selectedModel && (
+                <button
+                  ref={modelButtonRef}
+                  type="button"
+                  data-testid="composer-model-selector"
+                  onClick={() => setModelMenuOpen((prev) => !prev)}
+                  title={`${selectedModel.name} — ${selectedModel.description}`}
+                  aria-label={`Engine model: ${selectedModel.name}`}
+                  aria-haspopup="menu"
+                  aria-expanded={modelMenuOpen}
+                  className="composer-model-btn h-[30px] inline-flex items-center gap-1 px-[7px] rounded-sm border border-[var(--cc-border)] hover:bg-[var(--cc-sidebar)] hover:border-[var(--cc-border-strong)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--cc-border-strong)] min-w-0 shrink cursor-pointer"
+                >
+                  <Cpu size={14} strokeWidth={1.75} className="shrink-0" />
+                  <span className="composer-model-text truncate min-w-0 text-[12px] font-medium text-[var(--cc-text)] leading-none">
+                    {selectedModel.name.replace(/^FRAMORA\s+/i, '')}
+                  </span>
+                  <ChevronDown size={12} strokeWidth={1.75} className="opacity-60 shrink-0" />
+                </button>
+              )}
+
+              {/* Narrow Mobile (<480px) Settings Button consolidating Style + Engine Model */}
+              <button
+                ref={mobileSettingsButtonRef}
+                type="button"
+                data-testid="composer-mobile-settings-btn"
+                onClick={() => setMobileSettingsOpen((prev) => !prev)}
+                aria-label="Animation style and engine model"
+                title={`Style: ${selectedStyle.title} · Model: ${selectedModel?.name || 'Cinema 3.7'}`}
+                aria-haspopup="dialog"
+                aria-expanded={mobileSettingsOpen}
+                className="composer-mobile-settings-btn h-[30px] px-2.5 items-center justify-center rounded-sm border border-[var(--cc-border)] bg-[var(--cc-sidebar)]/60 text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:border-[var(--cc-border-strong)] transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--cc-border-strong)] shrink-0 cursor-pointer"
+              >
+                <SlidersHorizontal size={14} strokeWidth={1.75} />
+              </button>
+
+              {/* Circular Send / Stop Button (30px desktop, 44px mobile) */}
               {isStreaming ? (
                 <button
+                  type="button"
                   onClick={onStopStreaming}
+                  aria-label="Stop generation"
                   title="Stop generation (Esc)"
-                  className="w-8 h-8 rounded-full flex items-center justify-center transition-all bg-rose-500 hover:bg-rose-600 text-white shadow-xs relative group shrink-0"
+                  className="composer-stop-btn w-[30px] h-[30px] rounded-full flex items-center justify-center transition-all bg-rose-500 hover:bg-rose-600 text-white shadow-xs relative group shrink-0 cursor-pointer"
                 >
-                  <Square size={12} strokeWidth={2} fill="currentColor" />
-                  <svg className="absolute inset-0 w-8 h-8 animate-spin text-white/40" viewBox="0 0 32 32">
+                  <Square size={11} strokeWidth={2} fill="currentColor" />
+                  <svg className="absolute inset-0 w-full h-full animate-spin text-white/40" viewBox="0 0 30 30">
                     <circle
-                      cx="16"
-                      cy="16"
-                      r="14"
+                      cx="15"
+                      cy="15"
+                      r="13"
                       fill="none"
                       stroke="currentColor"
                       strokeWidth="2"
-                      strokeDasharray="40 60"
+                      strokeDasharray="36 56"
                     />
                   </svg>
                 </button>
               ) : (
                 <button
+                  type="button"
+                  data-testid="composer-submit-btn"
+                  data-send-state={isSendDisabled ? 'disabled' : 'enabled'}
                   onClick={handleSubmit}
                   disabled={isSendDisabled}
+                  aria-label={isSendDisabled ? 'Send (enter a prompt or attach media first)' : 'Send prompt'}
                   title={getSendDisabledTooltip()}
-                  className="w-8 h-8 rounded-full flex items-center justify-center transition-all duration-200 disabled:opacity-40 disabled:cursor-not-allowed shadow-xs btn-primary-sheen group relative text-white focus:outline-none focus:ring-2 focus:ring-[var(--cc-accent)] shrink-0"
+                  className={`composer-submit-btn w-[30px] h-[30px] rounded-full flex items-center justify-center transition-transform duration-150 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cc-accent)] ${
+                    isSendDisabled
+                      ? 'text-[var(--cc-muted)] border border-[var(--cc-border-strong)] opacity-60 cursor-not-allowed'
+                      : 'hover:brightness-110 text-white shadow-xs group cursor-pointer'
+                  }`}
                   style={{
-                    backgroundColor: 'var(--cc-accent)',
+                    backgroundColor: isSendDisabled ? 'var(--cc-border)' : 'var(--cc-accent)',
                   }}
                 >
                   <ArrowUp
-                    size={15}
-                    strokeWidth={2.4}
-                    className="transition-transform group-hover:-translate-y-0.5"
-                  />
-                  <Sparkles
-                    size={9}
-                    strokeWidth={2}
-                    className="absolute -top-1 -right-1 text-amber-200 opacity-0 group-hover:opacity-100 transition-opacity"
+                    size={14}
+                    strokeWidth={2.25}
+                    className={isSendDisabled ? '' : 'transition-transform group-hover:-translate-y-0.5'}
                   />
                 </button>
               )}
             </div>
           </div>
+          )}
 
           {/* 1. Attach Menu Portal */}
           <ComposerPortal
@@ -1903,7 +1875,7 @@ export const Composer: React.FC<ComposerProps> = ({
             panelWidth={240}
             isBottomSheetOnMobile={true}
             ariaLabel="Attach media or script"
-            className="w-56 py-1.5 rounded-xl text-[12px] bg-[var(--cc-card)] border border-[var(--cc-border-strong)] shadow-xl overflow-hidden"
+            className="w-56 py-1.5 text-[12px] bg-[var(--cc-card)] border border-[var(--cc-border-strong)] shadow-xl overflow-hidden"
           >
             <button
               onClick={() => {
@@ -1955,6 +1927,20 @@ export const Composer: React.FC<ComposerProps> = ({
               <Film size={14} strokeWidth={1.75} className="text-purple-400" />
               <span>Reference video</span>
             </button>
+            {resolvedEditAccess.authorized && (
+              <button
+                type="button"
+                data-testid="composer-attach-footage-tray"
+                onClick={() => {
+                  setEditUploadPanelOpen(true);
+                  setAttachMenuOpen(false);
+                }}
+                className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)] text-left transition-colors"
+              >
+                <Upload size={14} strokeWidth={1.75} style={{ color: 'var(--cc-accent)' }} />
+                <span>Footage &amp; role tray</span>
+              </button>
+            )}
 
             <div className="claude-hairline-t my-1" />
             <div className="px-3 py-1.5 text-[11px] text-[var(--cc-muted)] flex items-center gap-1.5 italic">
@@ -1963,402 +1949,173 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
           </ComposerPortal>
 
-          {/* 2. Direction & Visual Mode Menu Portal */}
-          <ComposerPortal
-            isOpen={modeMenuOpen}
-            onClose={() => setModeMenuOpen(false)}
-            triggerRef={modeButtonRef}
-            align="left"
-            panelWidth={250}
-            isBottomSheetOnMobile={true}
-            ariaLabel="Direction and visual mode"
-            className="w-60 py-1.5 rounded-xl text-[12px] bg-[var(--cc-card)] border border-[var(--cc-border-strong)] shadow-xl overflow-hidden"
-          >
-            <div className="px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-[var(--cc-muted)]">
-              Direction Mode
-            </div>
-
-            {[
-              {
-                key: 'ask',
-                label: 'Review each step',
-                icon: <ShieldCheck size={14} strokeWidth={1.75} className="text-emerald-400" />,
-                desc: 'Inspects each scene cut and audio track before rendering',
-              },
-              {
-                key: 'auto',
-                label: 'Auto-generate',
-                icon: <Zap size={14} strokeWidth={1.75} style={{ color: 'var(--cc-accent)' }} />,
-                desc: 'Generates full motion reel directly without pauses',
-              },
-              {
-                key: 'plan',
-                label: 'Storyboard first',
-                icon: <ListTodo size={14} strokeWidth={1.75} className="text-purple-400" />,
-                desc: 'Outlines shot-by-shot sequence before generating visuals',
-              },
-            ].map((m) => (
-              <button
-                key={m.key}
-                onClick={() => {
-                  onChangeEditMode(m.key as EditMode);
-                  if (conversationId) {
-                    workspaceApi.updateConversation(conversationId, { directionMode: m.key as 'ask' | 'auto' }).catch(() => {});
-                  }
-                  setModeMenuOpen(false);
-                }}
-                className="w-full px-3 py-1.5 hover:bg-[var(--cc-sidebar)] text-left flex items-start justify-between text-[var(--cc-text)] transition-colors"
-              >
-                <div className="flex items-start gap-2">
-                  <span className="mt-0.5">{m.icon}</span>
-                  <div>
-                    <div className="font-medium text-[12px]">{m.label}</div>
-                    <div className="text-[10.5px] text-[var(--cc-muted)] leading-tight">
-                      {m.desc}
-                    </div>
-                  </div>
-                </div>
-                {editMode === m.key && (
-                  <Check size={13} strokeWidth={1.75} style={{ color: 'var(--cc-accent)' }} />
-                )}
-              </button>
-            ))}
-
-            {/* Visual Mode Section inside Mode Popover */}
-            <div className="claude-hairline-t my-1.5" />
-            <div className="px-3 py-1 flex items-center justify-between">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--cc-muted)]">
-                Visual Mode
-              </span>
-              <Sliders size={11} className="text-[var(--cc-muted)] opacity-60" />
-            </div>
-
-            {[
-              {
-                key: 'custom',
-                label: 'Custom dynamic',
-                desc: 'AI invents visual execution to match script tone',
-              },
-              {
-                key: 'user_selected',
-                label: 'User-selected',
-                desc: 'Strictly follows the chosen animation style',
-              },
-              {
-                key: 'hybrid',
-                label: 'Hybrid',
-                desc: 'Bases look on chosen style with AI adaptations',
-              },
-            ].map((vm) => (
-              <button
-                key={vm.key}
-                onClick={() => {
-                  handleVisualModeChange(vm.key as 'custom' | 'user_selected' | 'hybrid');
-                  setModeMenuOpen(false);
-                }}
-                className="w-full px-3 py-1.5 hover:bg-[var(--cc-sidebar)] text-left flex items-start justify-between text-[var(--cc-text)] transition-colors"
-              >
-                <div>
-                  <div className="font-medium text-[12px]">{vm.label}</div>
-                  <div className="text-[10.5px] text-[var(--cc-muted)] leading-tight">
-                    {vm.desc}
-                  </div>
-                </div>
-                {visualMode === vm.key && (
-                  <Check size={13} strokeWidth={2} style={{ color: 'var(--cc-accent)' }} className="shrink-0 mt-0.5" />
-                )}
-              </button>
-            ))}
-          </ComposerPortal>
-
-          {/* 3. Ratio Selector Portal */}
-          <ComposerPortal
-            isOpen={ratioPopoverOpen}
-            onClose={() => setRatioPopoverOpen(false)}
-            triggerRef={ratioButtonRef}
-            align="left"
-            panelWidth={260}
-            isBottomSheetOnMobile={true}
-            ariaLabel="Aspect ratio selector"
-            onKeyDown={handleRatioKeyDown}
-            contentRef={ratioPopoverRef}
-            tabIndex={0}
-            className="w-64 py-1.5 rounded-xl text-[12px] bg-[var(--cc-card)] border border-[var(--cc-border-strong)] shadow-xl overflow-hidden"
-          >
-            <div className="px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-[var(--cc-muted)]">
-              Aspect Ratio
-            </div>
-
-            {RATIO_OPTIONS.map((opt, idx) => {
-              const isSelected = aspectRatio === opt.id;
-              const isFocused = ratioFocusedIdx === idx;
-              return (
-                <button
-                  key={opt.id}
-                  onClick={() => {
-                    setAspectRatio(opt.id);
-                    setRatioPopoverOpen(false);
-                    if (conversationId) {
-                      workspaceApi.updateConversation(conversationId, { aspectRatio: opt.id }).catch(() => {});
-                    }
-                  }}
-                  onMouseEnter={() => setRatioFocusedIdx(idx)}
-                  className={`w-full px-3 py-2 text-left flex items-center justify-between transition-colors ${
-                    isFocused || isSelected
-                      ? 'bg-[var(--cc-sidebar)] text-[var(--cc-text)]'
-                      : 'text-[var(--cc-muted)] hover:text-[var(--cc-text)]'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-5 flex items-center justify-center">
-                      <div
-                        className={`rounded-xs border border-current ${opt.aspectPreview} ${
-                          isSelected ? 'bg-[var(--cc-accent)] text-white' : 'opacity-80'
-                        }`}
-                      />
-                    </div>
-                    <div>
-                      <div className="font-mono font-semibold text-[12px]">{opt.ratio}</div>
-                      <div className="text-[10.5px] text-[var(--cc-muted)]">
-                        {opt.label}
-                      </div>
-                    </div>
-                  </div>
-                  {isSelected && (
-                    <Check
-                      size={13}
-                      strokeWidth={2}
-                      style={{ color: 'var(--cc-accent)' }}
-                    />
-                  )}
-                </button>
-              );
-            })}
-          </ComposerPortal>
-
-          {/* 4. Animation Style Panel Portal */}
-          <ComposerPortal
+          {/* 2. Animation Style Centered Modal (>=768px) & Mobile Bottom Sheet (<768px) */}
+          <AnimationStyleModal
             isOpen={stylePanelOpen}
-            onClose={() => {
-              setStylePanelOpen(false);
-              setHoveredStyleId(null);
+            onClose={closeStylePanel}
+            returnFocusRef={styleButtonRef}
+            fallbackReturnFocusRef={mobileSettingsButtonRef}
+            selectedStyleId={selectedStyleId}
+            filteredStyles={filteredStyles}
+            loadingStyles={loadingStyles}
+            stylesError={stylesError}
+            onRetryLoad={fetchPublishedStyles}
+            styleCategory={styleCategory}
+            onChangeCategory={setStyleCategory}
+            styleSearchQuery={styleSearchQuery}
+            onChangeSearchQuery={setStyleSearchQuery}
+            onSelectStyle={handleSelectStyle}
+            onClearStyle={() => {
+              setSelectedStyleId('auto');
+              setStyleUnavailableWarning(false);
+              if (conversationId) {
+                workspaceApi.updateConversation(conversationId, { selectedStyleId: 'auto' }).catch(() => {});
+              }
+              closeStylePanel();
             }}
-            triggerRef={styleButtonRef}
+            onApplyStyle={closeStylePanel}
+            activeHoverVideoId={activeHoverVideoId}
+            onCardMouseEnter={handleCardMouseEnter}
+            onCardMouseLeave={handleCardMouseLeave}
+            onVideoError={(presetId) => {
+              setVideoErrors((prev) => ({ ...prev, [presetId]: true }));
+            }}
+            videoRefs={videoRefs}
+          />
+
+          {/* 3. Engine Model Selection Portal */}
+          {models && models.length > 0 && selectedModel && (
+            <ComposerPortal
+              isOpen={modelMenuOpen}
+              onClose={() => setModelMenuOpen(false)}
+              triggerRef={modelButtonRef}
+              align="right"
+              panelWidth={280}
+              isBottomSheetOnMobile={true}
+              ariaLabel="Select production engine model"
+              className="w-full sm:w-[280px] py-1.5 text-[12px] bg-[var(--cc-card)] border border-[var(--cc-border-strong)] shadow-xl overflow-hidden"
+            >
+              <div role="menu" aria-label="Engine models" className="px-1">
+                <div className="px-2.5 pt-1 pb-1 text-[10px] font-mono uppercase tracking-wider text-[var(--cc-muted)]">
+                  Production Engine Model
+                </div>
+                {models.map((m) => {
+                  const isActive = m.id === selectedModel.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      role="menuitemradio"
+                      data-testid={`composer-model-option-${m.id}`}
+                      aria-checked={isActive}
+                      onClick={() => {
+                        onSelectModel(m);
+                        setModelMenuOpen(false);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-sm hover:bg-[var(--cc-sidebar)] text-left flex items-start justify-between gap-2 text-[var(--cc-text)] transition-colors cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-medium text-[12px] truncate">{m.name}</span>
+                          {m.badge && (
+                            <span className="px-1.5 py-0.2 rounded-full text-[9.5px] font-mono bg-[var(--cc-sidebar)] border border-[var(--cc-border)] text-[var(--cc-muted)]">
+                              {m.badge}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10.5px] text-[var(--cc-muted)] leading-snug">
+                          {m.description}
+                        </div>
+                      </div>
+                      {isActive && (
+                        <Check
+                          size={13}
+                          strokeWidth={2}
+                          style={{ color: 'var(--cc-accent)' }}
+                          className="shrink-0 mt-0.5"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </ComposerPortal>
+          )}
+
+          {/* 4. Narrow Mobile Unified Settings Portal (Animation Style + Engine Model) */}
+          <ComposerPortal
+            isOpen={mobileSettingsOpen}
+            onClose={() => setMobileSettingsOpen(false)}
+            triggerRef={mobileSettingsButtonRef}
             align="right"
-            panelWidth={560}
-            panelMaxHeight={580}
+            panelWidth={300}
             isBottomSheetOnMobile={true}
-            ariaLabel="Animation style catalog"
-            onKeyDown={handleStyleKeyDown}
-            contentRef={stylePanelRef}
-            tabIndex={0}
-            className="w-[calc(100vw-32px)] sm:w-[560px] max-h-[70vh] rounded-xl overflow-hidden text-[12px] flex flex-col bg-[var(--cc-card)] border border-[var(--cc-border-strong)] shadow-xl"
+            ariaLabel="Style and engine settings"
+            className="w-full sm:w-[300px] py-2 text-[12.5px] bg-[var(--cc-card)] border border-[var(--cc-border-strong)] shadow-xl overflow-hidden"
           >
-            {/* Sticky Header */}
-            <div className="p-3.5 border-b border-[var(--cc-border-strong)] bg-[var(--cc-card)] shrink-0 flex flex-col gap-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Wand2 size={15} style={{ color: 'var(--cc-accent)' }} />
-                  <span className="font-semibold text-[13px] text-[var(--cc-text)]">
-                    Animation style
-                  </span>
+            <div data-testid="composer-mobile-settings-sheet" className="px-3 pb-2 space-y-3 overflow-y-auto claude-scroll">
+              <div>
+                <div className="text-[10.5px] font-mono uppercase tracking-wider text-[var(--cc-muted)] mb-1.5">
+                  Animation Style
                 </div>
                 <button
+                  type="button"
+                  data-testid="composer-mobile-style-trigger"
                   onClick={() => {
-                    setStylePanelOpen(false);
-                    setHoveredStyleId(null);
+                    setMobileSettingsOpen(false);
+                    setStylePanelOpen(true);
                   }}
-                  className="p-1 rounded-md text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] transition-colors cursor-pointer"
-                  aria-label="Close"
+                  className="w-full h-11 px-3 rounded-sm border border-[var(--cc-border)] bg-[var(--cc-sidebar)] hover:border-[var(--cc-border-strong)] flex items-center justify-between gap-2 text-left cursor-pointer"
                 >
-                  <X size={14} />
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="w-4 h-4 rounded-xs shrink-0 border border-white/10 flex items-center justify-center text-white"
+                      style={{ background: selectedStyle.gradient }}
+                    >
+                      {selectedStyle.id === 'auto' ? <Wand2 size={9} /> : <Sparkles size={8} />}
+                    </span>
+                    <span className="truncate font-medium text-[var(--cc-text)]">
+                      {styleUnavailableWarning ? 'Unavailable' : selectedStyle.title}
+                    </span>
+                  </span>
+                  <ChevronDown size={14} className="text-[var(--cc-muted)] -rotate-90 shrink-0" />
                 </button>
               </div>
 
-              {/* Quiet Catalog Failure Notice (only on real request error, muted helper size, no amber) */}
-              {stylesError && (
-                <div className="flex items-center justify-between px-1 text-[11px] text-[var(--cc-muted)]">
-                  <span>Couldn&apos;t load styles right now. Showing the built-in set.</span>
-                  <button
-                    onClick={fetchPublishedStyles}
-                    className="ml-2 underline hover:text-[var(--cc-text)] cursor-pointer text-[11px]"
-                  >
-                    Retry
-                  </button>
+              {models && models.length > 0 && selectedModel && (
+                <div>
+                  <div className="text-[10.5px] font-mono uppercase tracking-wider text-[var(--cc-muted)] mb-1.5">
+                    Production Engine Model
+                  </div>
+                  <div className="space-y-1">
+                    {models.map((m) => {
+                      const isActive = m.id === selectedModel.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          data-testid={`composer-mobile-model-option-${m.id}`}
+                          onClick={() => {
+                            onSelectModel(m);
+                            setMobileSettingsOpen(false);
+                          }}
+                          className={`w-full min-h-[44px] px-3 py-2 rounded-sm text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            isActive
+                              ? 'bg-[var(--cc-accent-subtle)] text-[var(--cc-text)] border border-[var(--cc-accent)]/50'
+                              : 'hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)] border border-transparent'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-medium text-[13px] truncate">{m.name}</div>
+                            <div className="text-[11px] text-[var(--cc-muted)] truncate">{m.description}</div>
+                          </div>
+                          {isActive && <Check size={14} style={{ color: 'var(--cc-accent)' }} className="shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
-
-              {/* Search styles input */}
-              <div className="relative">
-                <Search
-                  size={13}
-                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--cc-muted)]"
-                />
-                <input
-                  type="text"
-                  value={styleSearchQuery}
-                  onChange={(e) => setStyleSearchQuery(e.target.value)}
-                  placeholder="Search styles (typography, 3D, glitch...)"
-                  className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-page)] text-[12px] text-[var(--cc-text)] placeholder-[var(--cc-muted)] focus:outline-none focus:border-[var(--cc-border-strong)]"
-                />
-              </div>
-            </div>
-
-            {/* Scrollable Body: Category pills row + Presets Grid */}
-            <div className="flex-1 overflow-y-auto claude-scroll min-h-0 flex flex-col p-3.5 gap-3">
-              {/* Category Pills Row */}
-              <div className="flex items-center gap-1.5 overflow-x-auto claude-scroll pb-1 shrink-0">
-                {STYLE_CATEGORIES.map((cat) => (
-                  <button
-                    key={cat.id}
-                    onClick={() => setStyleCategory(cat.id)}
-                    className={`px-2.5 py-1 rounded-full text-[11px] whitespace-nowrap transition-colors cursor-pointer ${
-                      styleCategory === cat.id
-                        ? 'bg-[var(--cc-accent)] text-white font-medium shadow-xs'
-                        : 'bg-[var(--cc-sidebar)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] border border-[var(--cc-border)]'
-                    }`}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* Presets Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                {loadingStyles ? (
-                  Array.from({ length: 6 }).map((_, i) => (
-                    <div
-                      key={i}
-                      className="rounded-xl border border-[var(--cc-border)] bg-[var(--cc-sidebar)] animate-pulse h-48"
-                    />
-                  ))
-                ) : (
-                  filteredStyles.map((preset) => {
-                    const isSelected = selectedStyleId === preset.id;
-
-                    return (
-                      <div
-                        key={preset.id}
-                        onClick={() => handleSelectStyle(preset)}
-                        onMouseEnter={() => handleCardMouseEnter(preset.id)}
-                        onMouseLeave={() => handleCardMouseLeave(preset.id)}
-                        className={`group relative flex flex-col rounded-xl overflow-hidden border cursor-pointer transition-all duration-200 ${
-                          isSelected
-                            ? 'border-[var(--cc-accent)] ring-2 ring-[var(--cc-accent)]/30 shadow-md'
-                            : 'border-[var(--cc-border)] hover:border-[var(--cc-accent)] hover:-translate-y-0.5 shadow-xs'
-                        }`}
-                        style={{ backgroundColor: 'var(--cc-sidebar)' }}
-                      >
-                        {/* 9:16 Video Thumbnail Canvas */}
-                        <div
-                          className="relative w-full aspect-[9/16] rounded-t-lg overflow-hidden flex flex-col justify-between p-2.5 text-white"
-                          style={{ background: preset.gradient }}
-                        >
-                          {/* Active Video Player for Hover Preview */}
-                          {preset.sampleVideoUrl && (
-                            <video
-                              ref={(el) => {
-                                if (el) videoRefs.current[preset.id] = el;
-                              }}
-                              src={preset.sampleVideoUrl}
-                              poster={preset.posterUrl}
-                              muted
-                              loop
-                              playsInline
-                              preload="none"
-                              className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-200 ${
-                                activeHoverVideoId === preset.id
-                                  ? 'opacity-100 z-10'
-                                  : 'opacity-0 pointer-events-none'
-                              }`}
-                              onError={() => {
-                                setVideoErrors((prev) => ({ ...prev, [preset.id]: true }));
-                              }}
-                            />
-                          )}
-
-                          {/* Fallback Poster Image */}
-                          {preset.posterUrl && !preset.sampleVideoUrl && (
-                            <img
-                              src={preset.posterUrl}
-                              alt={preset.title}
-                              className="absolute inset-0 w-full h-full object-cover opacity-80"
-                            />
-                          )}
-
-                          {/* Corner check badge if selected */}
-                          {isSelected && (
-                            <div className="absolute top-2 right-2 w-5 h-5 rounded-full bg-[var(--cc-accent)] text-white flex items-center justify-center shadow-md z-20">
-                              <Check size={11} strokeWidth={2.5} />
-                            </div>
-                          )}
-
-                          {/* Play badge */}
-                          {preset.sampleVideoUrl && activeHoverVideoId !== preset.id && (
-                            <div className="absolute inset-0 flex items-center justify-center bg-black/20 transition-opacity duration-200">
-                              <div className="w-8 h-8 rounded-full bg-white/20 backdrop-blur-xs flex items-center justify-center text-white">
-                                <Play size={13} fill="currentColor" className="ml-0.5" />
-                              </div>
-                            </div>
-                          )}
-
-                          {/* Top category chip */}
-                          <div className="relative z-20">
-                            <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-black/50 backdrop-blur-xs text-white/90">
-                              {preset.categoryLabel}
-                            </span>
-                          </div>
-
-                          {/* Bottom tags */}
-                          <div className="relative z-20 text-[10px] font-mono text-white/90 line-clamp-1 drop-shadow-sm">
-                            {preset.tags?.[0]}
-                          </div>
-                        </div>
-
-                        {/* Card Details */}
-                        <div className="p-2.5 flex-1 flex flex-col justify-between bg-[var(--cc-card)]">
-                          <div>
-                            <div className="font-semibold text-[12px] text-[var(--cc-text)] group-hover:text-[var(--cc-accent)] transition-colors">
-                              {preset.title}
-                            </div>
-                            <div className="text-[10.5px] text-[var(--cc-muted)] line-clamp-2 mt-0.5 leading-snug">
-                              {preset.description}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-
-            {/* Sticky Footer */}
-            <div className="p-3 border-t border-[var(--cc-border-strong)] bg-[var(--cc-card)] shrink-0 flex items-center justify-between">
-              <button
-                onClick={() => {
-                  setSelectedStyleId('auto');
-                  setStyleUnavailableWarning(false);
-                  if (conversationId) {
-                    workspaceApi.updateConversation(conversationId, { selectedStyleId: 'auto' }).catch(() => {});
-                  }
-                  setStylePanelOpen(false);
-                }}
-                className="text-[12px] text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors cursor-pointer"
-              >
-                Clear
-              </button>
-
-              <button
-                onClick={() => {
-                  setStylePanelOpen(false);
-                  setHoveredStyleId(null);
-                }}
-                className="px-3.5 py-1.5 rounded-lg text-[12px] font-semibold text-white transition-all shadow-xs cursor-pointer"
-                style={{ backgroundColor: 'var(--cc-accent)' }}
-              >
-                Apply style
-              </button>
             </div>
           </ComposerPortal>
         </div>
@@ -2384,32 +2141,27 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 type="button"
                 onClick={() => setPreviewAttachment(null)}
-                className="p-1 rounded hover:bg-[var(--cc-sidebar)] text-[var(--cc-muted)] hover:text-[var(--cc-text)]"
+                className="p-1 rounded-sm hover:bg-[var(--cc-sidebar)] text-[var(--cc-muted)] hover:text-[var(--cc-text)]"
               >
                 <X size={15} />
               </button>
             </div>
             {previewAttachment.scriptText ? (
-              <pre className="max-h-80 overflow-auto p-3 rounded-lg bg-[var(--cc-code-bg)] text-[12px] text-[var(--cc-text)] whitespace-pre-wrap">
+              <pre className="max-h-80 overflow-auto p-3 rounded-md bg-[var(--cc-code-bg)] text-[12px] text-[var(--cc-text)] whitespace-pre-wrap">
                 {previewAttachment.scriptText}
               </pre>
             ) : previewAttachment.url && (previewAttachment.type === 'video' || previewAttachment.mime?.startsWith('video/')) ? (
-              <video controls src={previewAttachment.url} className="w-full max-h-96 rounded-lg bg-black" />
+              <video controls src={previewAttachment.url} className="w-full max-h-96 rounded-media bg-black" />
             ) : previewAttachment.url && (previewAttachment.type === 'audio' || previewAttachment.mime?.startsWith('audio/')) ? (
               <audio controls src={previewAttachment.url} className="w-full" />
             ) : previewAttachment.url ? (
-              <img src={previewAttachment.url} alt={previewAttachment.name} className="max-h-96 mx-auto rounded-lg object-contain" />
+              <img src={previewAttachment.url} alt={previewAttachment.name} className="max-h-96 mx-auto rounded-media object-contain" />
             ) : (
               <div className="text-[12px] text-[var(--cc-muted)]">Preview will be ready once upload finishes.</div>
             )}
           </div>
         </div>
       )}
-
-      {/* Creator Microcopy Footer */}
-      <div className="mt-1.5 text-center text-[11px] text-[var(--cc-muted)] select-none">
-        FRAMORA motion engine directs scenes deterministically. Preview and refine before exporting.
-      </div>
     </div>
   );
 };

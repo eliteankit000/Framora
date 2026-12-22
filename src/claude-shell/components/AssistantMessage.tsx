@@ -7,13 +7,17 @@ import {
   ThumbsDown,
   Terminal,
 } from 'lucide-react';
-import { Message, FileDiffSummary } from '../types';
+import { Message, FileDiffSummary, type AspectRatio, type ComposerMode, type WorkspaceSelectionContext } from '../types';
 import { ThinkingBlock } from './ThinkingBlock';
 import { ToolCallBlock } from './ToolCallBlock';
 import { DiffBlock } from './DiffBlock';
 import { TodoCard } from './TodoCard';
 import { PermissionCard } from './PermissionCard';
 import { ComposerStructuredCard } from './ComposerStructuredCard';
+import type { GenerativeActionHandlers } from '../generative-ui/actions';
+import type { StyleFoundryController } from './foundry/useStyleFoundryController';
+import type { CreateWorkspaceController } from './workspace/useCreateWorkspace';
+import type { EditWorkspaceController } from './workspace/useEditWorkspace';
 
 interface AssistantMessageProps {
   message: Message;
@@ -23,6 +27,19 @@ interface AssistantMessageProps {
   onTodoToggle?: (todoId: string) => void;
   onFeedback?: (messageId: string, feedback: 'up' | 'down' | null) => void;
   onActionCompleted?: (title: string, detail: string, responseData?: any) => void;
+  onRequestPrompt?: (prompt: string) => void;
+  aspectRatio?: AspectRatio;
+  durationSec?: number;
+  onChangeAspectRatio?: (ratio: AspectRatio) => Promise<void> | void;
+  selectionContext?: WorkspaceSelectionContext | null;
+  onChangeSelectionContext?: (ctx: WorkspaceSelectionContext | null) => void;
+  createController?: CreateWorkspaceController;
+  editController?: EditWorkspaceController;
+  reController?: StyleFoundryController;
+  onSwitchMode?: (mode: ComposerMode) => void;
+  isLatestReMessage?: boolean;
+  isLatestMessage?: boolean;
+  generativeActionHandlers?: GenerativeActionHandlers;
 }
 
 export const AssistantMessage: React.FC<AssistantMessageProps> = ({
@@ -33,6 +50,19 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
   onTodoToggle,
   onFeedback,
   onActionCompleted,
+  onRequestPrompt,
+  aspectRatio,
+  durationSec,
+  onChangeAspectRatio,
+  selectionContext,
+  onChangeSelectionContext,
+  createController,
+  editController,
+  reController,
+  onSwitchMode,
+  isLatestReMessage = false,
+  isLatestMessage = false,
+  generativeActionHandlers,
 }) => {
   const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null);
   const [copiedFull, setCopiedFull] = useState(false);
@@ -75,7 +105,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
               <span className="capitalize">{language}</span>
               <button
                 onClick={() => handleCopyCode(code, currentIdx)}
-                className="flex items-center gap-1 hover:text-[var(--cc-text)] p-1 rounded transition-colors"
+                className="flex items-center gap-1 hover:text-[var(--cc-text)] p-1 rounded-sm transition-colors"
                 title="Copy snippet"
               >
                 {copiedCodeIdx === currentIdx ? (
@@ -195,7 +225,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
         return (
           <code
             key={sIdx}
-            className="px-1.5 py-0.5 rounded text-[12.5px] font-mono bg-[var(--cc-code-bg)] border border-[var(--cc-border)] text-[var(--cc-accent)] mx-0.5"
+            className="px-1.5 py-0.5 rounded-xs text-[12.5px] font-mono bg-[var(--cc-code-bg)] border border-[var(--cc-border)] text-[var(--cc-accent)] mx-0.5"
           >
             {sub.slice(1, -1)}
           </code>
@@ -264,10 +294,23 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
         {message.isStreaming && <span className="claude-cursor" />}
       </div>
 
-      {/* 7. Structured Create/Edit results & inline workflow actions */}
+      {/* 7. Structured Create/Edit/RE Style Artifact & inline workflow actions */}
       <ComposerStructuredCard
         structuredParts={message.structuredParts}
         onActionCompleted={onActionCompleted}
+        onRequestPrompt={onRequestPrompt}
+        aspectRatio={aspectRatio}
+        durationSec={durationSec}
+        onChangeAspectRatio={onChangeAspectRatio}
+        selectionContext={selectionContext}
+        onChangeSelectionContext={onChangeSelectionContext}
+        createController={createController}
+        editController={editController}
+        reController={reController}
+        onSwitchMode={onSwitchMode}
+        isLatestReMessage={isLatestReMessage}
+        isLatestMessage={isLatestMessage}
+        generativeActionHandlers={generativeActionHandlers}
       />
 
       {/* Message Hover Actions */}
@@ -275,7 +318,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
         <button
           onClick={handleCopyFullMessage}
           title="Copy response"
-          className="p-1.5 rounded hover:bg-[var(--cc-card)] hover:text-[var(--cc-text)] transition-colors"
+          className="p-1.5 rounded-sm hover:bg-[var(--cc-card)] hover:text-[var(--cc-text)] transition-colors"
         >
           {copiedFull ? <Check size={13} className="text-emerald-500" /> : <Copy size={13} />}
         </button>
@@ -284,7 +327,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
           <button
             onClick={onRetry}
             title="Retry response"
-            className="p-1.5 rounded hover:bg-[var(--cc-card)] hover:text-[var(--cc-text)] transition-colors"
+            className="p-1.5 rounded-sm hover:bg-[var(--cc-card)] hover:text-[var(--cc-text)] transition-colors"
           >
             <RotateCcw size={13} />
           </button>
@@ -299,7 +342,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
             onFeedback?.(message.id, next);
           }}
           title="Good response"
-          className={`p-1.5 rounded hover:bg-[var(--cc-card)] transition-colors ${
+          className={`p-1.5 rounded-sm hover:bg-[var(--cc-card)] transition-colors ${
             thumb === 'up' ? 'text-emerald-500 bg-[var(--cc-card)]' : 'hover:text-[var(--cc-text)]'
           }`}
         >
@@ -313,7 +356,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
             onFeedback?.(message.id, next);
           }}
           title="Bad response"
-          className={`p-1.5 rounded hover:bg-[var(--cc-card)] transition-colors ${
+          className={`p-1.5 rounded-sm hover:bg-[var(--cc-card)] transition-colors ${
             thumb === 'down' ? 'text-rose-500 bg-[var(--cc-card)]' : 'hover:text-[var(--cc-text)]'
           }`}
         >

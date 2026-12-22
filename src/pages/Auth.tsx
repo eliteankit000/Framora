@@ -139,7 +139,7 @@ function PasswordInputWithToggle({
         aria-label={toggleLabel}
         aria-pressed={visible}
         className={cx(
-          'absolute right-2 top-1/2 -translate-y-1/2 rounded p-1',
+          'absolute right-2 top-1/2 -translate-y-1/2 rounded-xs p-1',
           splitTheme
             ? 'auth-password-toggle'
             : 'text-muted hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',

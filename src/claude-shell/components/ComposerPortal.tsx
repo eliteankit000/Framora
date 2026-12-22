@@ -8,6 +8,7 @@ export interface ComposerPortalProps {
   children: React.ReactNode;
   align?: 'left' | 'right';
   className?: string;
+  radiusClass?: string;
   isBottomSheetOnMobile?: boolean;
   panelWidth?: number;
   panelMaxHeight?: number;
@@ -24,6 +25,7 @@ export const ComposerPortal: React.FC<ComposerPortalProps> = ({
   children,
   align = 'left',
   className = '',
+  radiusClass = 'rounded-md',
   isBottomSheetOnMobile = true,
   panelWidth = 260,
   panelMaxHeight = 520,
@@ -33,6 +35,7 @@ export const ComposerPortal: React.FC<ComposerPortalProps> = ({
   tabIndex = 0,
 }) => {
   const innerRef = useRef<HTMLDivElement>(null);
+  const scrollerRef = useRef<HTMLDivElement>(null);
   const activeRef = contentRef || innerRef;
 
   const [isMobile, setIsMobile] = useState(() =>
@@ -62,46 +65,34 @@ export const ComposerPortal: React.FC<ComposerPortalProps> = ({
     const gap = 8;
     const w = panelWidth;
 
-    // Vertical positioning with collision guard
-    if (rect.top >= 200) {
-      // Normal: position above trigger
+    const horizCoords =
+      align === 'right'
+        ? {
+            right: Math.max(
+              8,
+              Math.min(window.innerWidth - rect.right, Math.max(8, window.innerWidth - w - 8)),
+            ),
+          }
+        : {
+            left: Math.max(8, Math.min(rect.left, Math.max(8, window.innerWidth - w - 8))),
+          };
+
+    const spaceAbove = Math.max(120, rect.top - 16);
+    const spaceBelow = Math.max(120, window.innerHeight - rect.bottom - 16);
+    const measuredHeight = scrollerRef.current
+      ? scrollerRef.current.scrollHeight + 16
+      : panelMaxHeight;
+    const desiredHeight = Math.min(measuredHeight, panelMaxHeight);
+    const placeAbove = spaceAbove >= desiredHeight || spaceAbove >= spaceBelow;
+
+    if (placeAbove) {
       const bottom = Math.max(8, window.innerHeight - rect.top + gap);
-      const maxHeight = Math.min(Math.max(160, rect.top - 16), panelMaxHeight);
-
-      if (align === 'right') {
-        const desiredRight = window.innerWidth - rect.right;
-        const minRight = 8;
-        const maxRight = Math.max(minRight, window.innerWidth - w - 8);
-        const right = Math.max(minRight, Math.min(desiredRight, maxRight));
-        setCoords({ bottom, right, maxHeight });
-      } else {
-        const desiredLeft = rect.left;
-        const minLeft = 8;
-        const maxLeft = Math.max(minLeft, window.innerWidth - w - 8);
-        const left = Math.max(minLeft, Math.min(desiredLeft, maxLeft));
-        setCoords({ bottom, left, maxHeight });
-      }
+      const maxHeight = Math.min(spaceAbove, panelMaxHeight);
+      setCoords({ bottom, maxHeight, ...horizCoords });
     } else {
-      // Flip below trigger if space above is too cramped
       const top = Math.max(8, rect.bottom + gap);
-      const maxHeight = Math.min(
-        Math.max(160, window.innerHeight - rect.bottom - 16),
-        panelMaxHeight
-      );
-
-      if (align === 'right') {
-        const desiredRight = window.innerWidth - rect.right;
-        const minRight = 8;
-        const maxRight = Math.max(minRight, window.innerWidth - w - 8);
-        const right = Math.max(minRight, Math.min(desiredRight, maxRight));
-        setCoords({ top, right, maxHeight });
-      } else {
-        const desiredLeft = rect.left;
-        const minLeft = 8;
-        const maxLeft = Math.max(minLeft, window.innerWidth - w - 8);
-        const left = Math.max(minLeft, Math.min(desiredLeft, maxLeft));
-        setCoords({ top, left, maxHeight });
-      }
+      const maxHeight = Math.min(spaceBelow, panelMaxHeight);
+      setCoords({ top, maxHeight, ...horizCoords });
     }
   }, [triggerRef, align, isBottomSheetOnMobile, panelWidth, panelMaxHeight]);
 
@@ -189,7 +180,7 @@ export const ComposerPortal: React.FC<ComposerPortalProps> = ({
           aria-label={ariaLabel}
           tabIndex={tabIndex}
           onKeyDown={onKeyDown}
-          className={`fixed inset-x-0 bottom-0 rounded-t-2xl border-t border-[var(--cc-border-strong)] bg-[var(--cc-card)] shadow-2xl flex flex-col max-h-[85vh] overflow-hidden animate-slideUp focus:outline-none ${className}`}
+          className={`fixed inset-x-0 bottom-0 rounded-t-xl border-t border-[var(--cc-border-strong)] bg-[var(--cc-card)] shadow-2xl flex flex-col max-h-[85dvh] overflow-hidden animate-slideUp focus:outline-none ${className}`}
           style={{
             backgroundColor: 'var(--cc-card)',
             zIndex: 'var(--z-popover, 50)',
@@ -197,7 +188,13 @@ export const ComposerPortal: React.FC<ComposerPortalProps> = ({
         >
           {/* Mobile Handle Pill */}
           <div className="w-10 h-1 bg-[var(--cc-border)] rounded-full mx-auto my-2.5 shrink-0" />
-          {children}
+          <div
+            ref={scrollerRef}
+            data-composer-portal-scroller="true"
+            className="flex-1 min-h-0 overflow-y-auto overscroll-contain claude-scroll"
+          >
+            {children}
+          </div>
         </div>
       </div>,
       document.body
@@ -212,19 +209,26 @@ export const ComposerPortal: React.FC<ComposerPortalProps> = ({
       aria-label={ariaLabel}
       tabIndex={tabIndex}
       onKeyDown={onKeyDown}
-      className={`fixed rounded-xl shadow-xl flex flex-col overflow-hidden animate-fadeIn focus:outline-none bg-[var(--cc-card)] border border-[var(--cc-border-strong)] ${className}`}
+      className={`fixed ${radiusClass} shadow-xl flex flex-col overflow-hidden animate-fadeIn focus:outline-none bg-[var(--cc-card)] border border-[var(--cc-border-strong)] ${className}`}
       style={{
         top: coords.top !== undefined ? `${coords.top}px` : undefined,
         bottom: coords.bottom !== undefined ? `${coords.bottom}px` : undefined,
         left: coords.left !== undefined ? `${coords.left}px` : undefined,
         right: coords.right !== undefined ? `${coords.right}px` : undefined,
+        maxWidth: 'calc(100vw - 16px)',
         maxHeight: `${coords.maxHeight}px`,
         zIndex: 'var(--z-popover, 50)',
         backgroundColor: 'var(--cc-card)',
         border: '1px solid var(--cc-border-strong)',
       }}
     >
-      {children}
+      <div
+        ref={scrollerRef}
+        data-composer-portal-scroller="true"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain claude-scroll"
+      >
+        {children}
+      </div>
     </div>,
     document.body
   );

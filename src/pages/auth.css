@@ -27,7 +27,7 @@
   align-items: center;
   gap: 10px;
   text-decoration: none;
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   padding: 2px 4px 2px 2px;
   transition: opacity 150ms ease;
 }
@@ -127,7 +127,7 @@
   align-items: flex-start;
   gap: 12px;
   padding: 12px 14px;
-  border-radius: 12px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--framora-border);
   background-color: rgba(255, 255, 255, 0.72);
 }
@@ -136,7 +136,7 @@
   flex: none;
   width: 30px;
   height: 30px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -163,7 +163,7 @@
 /* Lightweight storyboard illustration */
 .auth-storyboard {
   max-width: 540px;
-  border-radius: 14px;
+  border-radius: var(--radius-media);
   border: 1px solid var(--framora-border);
   background-color: var(--framora-surface);
   padding: 14px 16px 12px;
@@ -211,7 +211,7 @@
 
 .auth-storyboard-card {
   position: relative;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--framora-border);
   background-color: var(--framora-ivory);
   padding: 6px;
@@ -228,7 +228,7 @@
 
 .auth-storyboard-preview {
   height: 36px;
-  border-radius: 5px;
+  border-radius: var(--radius-xs);
   border: 1px solid var(--framora-border);
   background-color: var(--framora-surface);
   overflow: hidden;
@@ -344,7 +344,7 @@
   font-weight: 500;
   color: var(--framora-text-secondary);
   text-decoration: none;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 4px 6px 4px 2px;
   transition: color 150ms ease;
 }
@@ -374,7 +374,7 @@
   width: 100%;
   background-color: var(--framora-surface);
   border: 1px solid var(--framora-border);
-  border-radius: 16px;
+  border-radius: var(--radius-lg);
   padding: 28px 24px;
   box-shadow:
     0 1px 2px rgba(37, 37, 35, 0.04),
@@ -524,7 +524,7 @@
 
 .auth-split-root .auth-input {
   height: 44px;
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   border-color: var(--framora-border);
   background-color: var(--framora-surface);
   color: var(--framora-charcoal);
@@ -549,7 +549,7 @@
 
 .auth-split-root .auth-primary-btn {
   height: 44px;
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   background-color: var(--framora-charcoal);
   border-color: var(--framora-charcoal);
   color: var(--framora-surface);

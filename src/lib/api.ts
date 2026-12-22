@@ -124,7 +124,9 @@ export interface ProjectItem {
   name: string;
   title: string;
   description?: string;
+  format?: 'short' | 'long';
   aspect_ratio: AspectRatio;
+  target_duration_sec?: number;
   status: string;
   is_archived: number;
   timeGroup: TimeGroup;
@@ -146,6 +148,7 @@ export interface ConversationItem {
   visual_mode: string;
   editing_mode: number;
   aspect_ratio: AspectRatio;
+  target_duration_sec?: number | null;
   direction_mode: DirectionMode;
   last_right_panel_tab: string;
   right_panel_open: number;
@@ -187,7 +190,7 @@ export interface MessageItem {
   id: string;
   conversation_id: string;
   user_id?: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system';
   content: string;
   metadata?: Record<string, any>;
   structured_parts?: StructuredParts | null;
@@ -243,9 +246,9 @@ export const workspaceApi = {
     return api.get<{ projects: ProjectItem[]; nextCursor: string | null; totalCount: number }>(`/api/projects${qs ? `?${qs}` : ''}`);
   },
   getProject: (projectId: string) => api.get<{ project: ProjectItem; conversations: ConversationItem[] }>(`/api/projects/${projectId}`),
-  createProject: (data: { title?: string; name?: string; description?: string; aspectRatio?: AspectRatio }) =>
+  createProject: (data: { title?: string; name?: string; description?: string; format?: 'short' | 'long'; aspectRatio?: AspectRatio; targetDurationSec?: number }) =>
     api.post<{ project: ProjectItem }>(`/api/projects`, data),
-  updateProject: (projectId: string, data: Partial<{ title: string; name: string; description: string; aspectRatio: AspectRatio; isArchived: boolean }>) =>
+  updateProject: (projectId: string, data: Partial<{ title: string; name: string; description: string; format: 'short' | 'long'; aspectRatio: AspectRatio; targetDurationSec: number; isArchived: boolean }>) =>
     api.patch<{ project: ProjectItem }>(`/api/projects/${projectId}`, data),
   archiveProject: (projectId: string, archived?: boolean) =>
     api.patch<{ project: ProjectItem }>(`/api/projects/${projectId}/archive`, { archived }),
@@ -259,11 +262,12 @@ export const workspaceApi = {
     api.get<{ conversations: RecentConversationItem[] }>(`/api/conversations/recent${limit ? `?limit=${limit}` : ''}`),
   getConversation: (conversationId: string) =>
     api.get<{ conversation: ConversationItem }>(`/api/conversations/${conversationId}`),
-  createConversation: (projectId: string, data?: { title?: string; aspectRatio?: AspectRatio; selectedStyleId?: string | null }) =>
+  createConversation: (projectId: string, data?: { title?: string; aspectRatio?: AspectRatio; targetDurationSec?: number; selectedStyleId?: string | null; directionMode?: DirectionMode }) =>
     api.post<{ conversation: ConversationItem }>(`/api/projects/${projectId}/conversations`, data),
   updateConversation: (conversationId: string, data: Partial<{
     title: string;
     aspectRatio: AspectRatio;
+    targetDurationSec: number;
     selectedStyleId: string | null;
     visualMode: string;
     editingMode: boolean;
@@ -286,6 +290,7 @@ export const workspaceApi = {
     content: string;
     attachments?: string[];
     attachmentRoles?: Record<string, string>;
+    attachmentRightsConfirmed?: Record<string, boolean>;
     selectionContext?: Record<string, unknown>;
     directionMode?: DirectionMode;
     animationStyle?: string;
@@ -293,9 +298,15 @@ export const workspaceApi = {
     aspectRatio?: AspectRatio;
     editingMode?: boolean;
     sourceVideo?: string;
-    composerMode?: 'create' | 'edit' | 'reverse_engineering';
+    composerMode?: 'create' | 'edit' | 'reverse_engineering' | 'auto';
+    requestedTool?: string;
   }) =>
     api.post<{ userMessage: MessageItem; assistantMessage: MessageItem }>(`/api/conversations/${conversationId}/messages`, data),
+  updateMessageArtifacts: (conversationId: string, messageId: string, generativeArtifacts: unknown[]) =>
+    api.patch<{ message: MessageItem }>(
+      `/api/conversations/${conversationId}/messages/${encodeURIComponent(messageId)}/artifacts`,
+      { generativeArtifacts },
+    ),
   setMessageFeedback: (messageId: string, feedback: 'up' | 'down' | null) =>
     api.patch<{ message: MessageItem }>(`/api/messages/${messageId}/feedback`, { feedback }),
   retryMessage: (messageId: string) =>
@@ -571,6 +582,7 @@ export interface CreateModeCapabilities {
   internalOnly: boolean;
   publicEnabled: boolean;
   killSwitchActive: boolean;
+  canUnlockInWorkspace?: boolean;
   reason: string;
   userRole: string;
   entitlementSource: string;
@@ -581,6 +593,23 @@ export interface CreateModeCapabilities {
     ffmpegAvailable: boolean;
   };
 }
+
+export const composerApi = {
+  unlockModes: (
+    modes: Array<'create' | 'edit'>,
+    opts?: { scope?: 'workspace_user' | 'public_release'; confirmReleaseApproval?: boolean },
+  ) =>
+    api.post<{
+      ok: boolean;
+      unlockedModes: Array<'create' | 'edit'>;
+      create: CreateModeCapabilities;
+      edit: any;
+      reverseEngineering: any;
+    }>('/api/composer/modes/unlock', {
+      modes,
+      ...(opts ?? {}),
+    }),
+};
 
 export const createModeApi = {
   getCapabilities: () => api.get<CreateModeCapabilities>('/api/create/capabilities'),

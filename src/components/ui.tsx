@@ -170,7 +170,7 @@ export function buttonClasses({
   className?: string;
 } = {}) {
   const base =
-    'inline-flex items-center justify-center gap-2 font-medium rounded-md transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed select-none whitespace-nowrap';
+    'inline-flex items-center justify-center gap-2 font-medium rounded-control transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed select-none whitespace-nowrap';
   const sizes: Record<ButtonSize, string> = { sm: 'h-8 px-2.5 text-[13px]', md: 'h-9 px-3.5 text-[13.5px]', lg: 'h-11 px-5 text-[15px]' };
   const variants: Record<ButtonVariant, string> = {
     primary: 'bg-ink text-white hover:bg-ink-hover active:bg-ink-active shadow-xs',
@@ -244,7 +244,7 @@ export function IconButton({ type = 'button', label, className, children, ...res
       type={type}
       aria-label={label}
       title={label}
-      className={cx('inline-flex h-8 w-8 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-ink transition-colors', className)}
+      className={cx('inline-flex h-8 w-8 items-center justify-center rounded-sm text-muted hover:bg-hover hover:text-ink transition-colors', className)}
       {...rest}
     >
       {children}
@@ -257,7 +257,7 @@ export function IconAnchor({ label, className, children, ...rest }: React.Anchor
     <a
       aria-label={label}
       title={label}
-      className={cx('inline-flex h-8 w-8 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-ink transition-colors', className)}
+      className={cx('inline-flex h-8 w-8 items-center justify-center rounded-sm text-muted hover:bg-hover hover:text-ink transition-colors', className)}
       {...rest}
     >
       {children}
@@ -290,7 +290,7 @@ export const Input = React.forwardRef<HTMLInputElement, React.InputHTMLAttribute
         aria-describedby={mergedDescribedBy}
         aria-invalid={ariaInvalid ?? (isInvalid ? true : undefined)}
         className={cx(
-          'w-full h-9 px-3 rounded-md border bg-surface text-[14px] placeholder:text-muted transition-colors',
+          'w-full h-9 px-3 rounded-control border bg-surface text-[14px] placeholder:text-muted transition-colors',
           isInvalid ? 'border-danger focus:border-danger' : 'border-line focus:border-accent/60',
           'focus:outline-none focus:ring-2 focus:ring-accent/15 disabled:bg-hover disabled:text-muted',
           className,
@@ -314,7 +314,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTML
         aria-describedby={mergedDescribedBy}
         aria-invalid={ariaInvalid ?? (isInvalid ? true : undefined)}
         className={cx(
-          'w-full px-3 py-2.5 rounded-md border bg-surface text-[14px] leading-6 placeholder:text-muted transition-colors',
+          'w-full px-3 py-2.5 rounded-control border bg-surface text-[14px] leading-6 placeholder:text-muted transition-colors',
           isInvalid ? 'border-danger focus:border-danger' : 'border-line focus:border-accent/60',
           'focus:outline-none focus:ring-2 focus:ring-accent/15 resize-y disabled:bg-hover disabled:text-muted',
           className,
@@ -336,7 +336,7 @@ export function Select({ className, children, id, 'aria-describedby': ariaDescri
         aria-describedby={mergedDescribedBy}
         aria-invalid={ariaInvalid ?? (field?.hasError ? true : undefined)}
         className={cx(
-          'w-full h-9 pl-3 pr-8 rounded-md border border-line bg-surface text-[14px] appearance-none transition-colors',
+          'w-full h-9 pl-3 pr-8 rounded-control border border-line bg-surface text-[14px] appearance-none transition-colors',
           'focus:outline-none focus:border-accent/60 focus:ring-2 focus:ring-accent/15',
           className,
         )}
@@ -409,7 +409,7 @@ export function Badge({ children, tone = 'neutral', className }: { children: Rea
     info: 'bg-infosoft text-info border-info/20',
     custom: '',
   };
-  return <span className={cx('inline-flex items-center gap-1 rounded-xs border px-1.5 h-5 text-[11.5px] font-medium whitespace-nowrap', tones[tone], className)}>{children}</span>;
+  return <span className={cx('inline-flex items-center gap-1 rounded-full border px-2 h-5 text-[11.5px] font-medium whitespace-nowrap', tones[tone], className)}>{children}</span>;
 }
 
 export function Card({ className, children, ...rest }: React.HTMLAttributes<HTMLDivElement>) {
@@ -453,14 +453,14 @@ export function PageHeader({ title, description, breadcrumbs, actions }: { title
 }
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cx('skeleton rounded-md', className)} aria-hidden="true" />;
+  return <div className={cx('skeleton rounded-sm', className)} aria-hidden="true" />;
 }
 
 export function EmptyState({ icon, title, description, action, className, headingLevel = 'h2' }: { icon?: React.ReactNode; title: string; description?: string; action?: React.ReactNode; className?: string; headingLevel?: 'h1' | 'h2' | 'h3' }) {
   const Heading = headingLevel;
   return (
     <div className={cx('flex flex-col items-center justify-center text-center py-14 px-6', className)}>
-      {icon && <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-lg border border-line bg-surface text-muted" aria-hidden="true">{icon}</div>}
+      {icon && <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-control border border-line bg-surface text-muted" aria-hidden="true">{icon}</div>}
       <Heading className="text-[14.5px] font-semibold">{title}</Heading>
       {description && <p className="text-[13px] text-muted mt-1 max-w-sm">{description}</p>}
       {action && <div className="mt-4">{action}</div>}
@@ -745,7 +745,7 @@ export function Dropdown({ trigger, items, align = 'right', side = 'bottom' }: {
           ref={menuRef}
           role="menu"
           onKeyDown={handleMenuKeyDown}
-          className={cx('absolute z-popover min-w-[190px] animate-fadeIn rounded-lg border border-line bg-surface p-1 shadow-md', side === 'top' ? 'bottom-full mb-2' : 'top-full mt-1', align === 'right' ? 'right-0' : 'left-0')}
+          className={cx('absolute z-popover min-w-[190px] animate-fadeIn rounded-md border border-line bg-surface p-1 shadow-md', side === 'top' ? 'bottom-full mb-2' : 'top-full mt-1', align === 'right' ? 'right-0' : 'left-0')}
         >
           {items.map((it) => (
             <button
@@ -777,7 +777,7 @@ export function Tooltip({ label, children }: { label: string; children: React.Re
   return (
     <span className="group relative inline-flex">
       {children}
-      <span role="tooltip" className="pointer-events-none absolute bottom-full left-1/2 z-popover mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-sm bg-ink px-2 py-1 text-[11.5px] text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+      <span role="tooltip" className="pointer-events-none absolute bottom-full left-1/2 z-popover mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-tooltip bg-ink px-2 py-1 text-[11.5px] text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
         {label}
       </span>
     </span>
@@ -857,7 +857,7 @@ export function Stat({ label, value, hint, icon }: { label: string; value: React
         </div>
         {icon && (
           <span
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-bg text-muted"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-control border border-line bg-bg text-muted"
             aria-hidden="true"
           >
             {icon}

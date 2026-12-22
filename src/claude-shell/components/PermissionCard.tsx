@@ -12,7 +12,7 @@ export const PermissionCard: React.FC<PermissionCardProps> = ({ permission, onRe
 
   return (
     <div
-      className={`my-3.5 rounded-xl border p-4 shadow-sm transition-all ${
+      className={`my-3.5 rounded-lg border p-4 shadow-sm transition-all ${
         permission.status === 'denied'
           ? 'border-rose-500/30 bg-rose-500/5'
           : permission.status === 'allowed' || permission.status === 'always_allowed'
@@ -49,33 +49,27 @@ export const PermissionCard: React.FC<PermissionCardProps> = ({ permission, onRe
       )}
 
       {/* Render specification card */}
-      <div className="rounded-lg bg-[var(--cc-code-bg)] p-3 mb-3 border border-[var(--cc-border)] font-mono text-[12px] flex items-start gap-2.5 overflow-x-auto claude-scroll">
+      <div className="rounded-md bg-[var(--cc-code-bg)] p-3 mb-3 border border-[var(--cc-border)] font-mono text-[12px] flex items-start gap-2.5 overflow-x-auto claude-scroll">
         <Film size={14} strokeWidth={1.75} className="text-[var(--cc-accent)] mt-0.5 shrink-0" />
         <span className="text-[var(--cc-text)] break-all">{permission.command}</span>
       </div>
 
-      {/* Action buttons: Approve, Always approve, Skip */}
+      {/* Action buttons: Approve this step explicitly or Skip (never auto/always-approve) */}
       {!isResolved ? (
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <button
+            type="button"
             onClick={() => onRespond('allowed')}
-            className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-medium text-white shadow-xs transition-all flex items-center gap-1.5 btn-primary-sheen"
-            style={{ backgroundColor: 'var(--cc-accent)' }}
+            className="cc-btn-accent px-3.5 py-1.5 rounded-control text-[12.5px] shadow-xs transition-all flex items-center gap-1.5"
           >
             <Check size={13} strokeWidth={2} />
-            Approve
+            Approve this revision
           </button>
 
           <button
-            onClick={() => onRespond('always_allowed')}
-            className="px-3 py-1.5 rounded-lg text-[12.5px] font-medium border border-[var(--cc-border)] hover:bg-[var(--cc-page)] text-[var(--cc-text)] transition-colors"
-          >
-            Always approve
-          </button>
-
-          <button
+            type="button"
             onClick={() => onRespond('denied')}
-            className="px-3 py-1.5 rounded-lg text-[12.5px] font-medium border border-[var(--cc-border)] hover:bg-[var(--cc-page)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors flex items-center gap-1.5"
+            className="px-3 py-1.5 rounded-control text-[12.5px] font-medium border border-[var(--cc-border)] hover:bg-[var(--cc-page)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors flex items-center gap-1.5"
           >
             <SkipForward size={13} strokeWidth={1.75} />
             Skip
@@ -84,7 +78,7 @@ export const PermissionCard: React.FC<PermissionCardProps> = ({ permission, onRe
       ) : (
         <div className="text-[12px] text-[var(--cc-muted)] font-mono flex items-center gap-1.5">
           <span>Decision:</span>
-          <span className="font-semibold uppercase text-[11px] px-1.5 py-0.5 rounded bg-[var(--cc-page)] border border-[var(--cc-border)]">
+          <span className="font-semibold uppercase text-[11px] px-2 py-0.5 rounded-full bg-[var(--cc-page)] border border-[var(--cc-border)]">
             {permission.status === 'denied' ? 'Skipped' : 'Approved'}
           </span>
         </div>

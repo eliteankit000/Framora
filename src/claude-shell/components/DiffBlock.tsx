@@ -54,7 +54,7 @@ export const DiffBlock: React.FC<DiffBlockProps> = ({ diff, onOpenDiff }) => {
           return (
             <div
               key={idx}
-              className="flex items-center px-2 py-0.5 rounded truncate"
+              className="flex items-center px-2 py-0.5 rounded-xs truncate"
               style={{ backgroundColor: lineBg, color: textColor }}
             >
               <span className="w-4 select-none opacity-50 shrink-0 font-bold">{prefix}</span>

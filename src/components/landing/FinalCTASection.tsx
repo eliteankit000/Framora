@@ -28,7 +28,7 @@ export function FinalCTASection({ isAuthenticated }: { isAuthenticated: boolean 
 
         <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
           <ButtonLink
-            to={isAuthenticated ? '/app' : '/signup'}
+            to={isAuthenticated ? '/legacy-ui' : '/signup'}
             size="lg"
             variant="primary"
             className="landing-cta-btn"
@@ -37,14 +37,16 @@ export function FinalCTASection({ isAuthenticated }: { isAuthenticated: boolean 
             <Icon.arrowRight size={16} />
           </ButtonLink>
 
-          <ButtonLink
-            to={isAuthenticated ? '/app/studios/projects' : '/signin'}
-            size="lg"
-            variant="secondary"
-            className="landing-cta-btn"
-          >
-            {isAuthenticated ? 'Browse studios' : 'Sign in'}
-          </ButtonLink>
+          {!isAuthenticated && (
+            <ButtonLink
+              to="/signin"
+              size="lg"
+              variant="secondary"
+              className="landing-cta-btn"
+            >
+              Sign in
+            </ButtonLink>
+          )}
         </div>
 
         <p className="mt-5 text-[12px] text-muted">

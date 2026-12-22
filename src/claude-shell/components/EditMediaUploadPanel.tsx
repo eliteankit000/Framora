@@ -62,10 +62,10 @@ export const EDIT_UPLOAD_CATEGORIES: EditUploadCategoryOption[] = [
   {
     id: 'other_media',
     label: 'Other media',
-    shortDesc: 'Images, logos, graphics, captions, subtitles (.srt/.vtt/.txt) & brand materials',
+    shortDesc: 'Images, logos, graphics, captions (.srt/.vtt), fonts (.ttf/.otf/.woff) & brand materials',
     defaultRole: 'image_graphic',
     defaultKind: 'other',
-    accept: 'image/*,.jpg,.jpeg,.png,.webp,.svg,.srt,.vtt,.txt,.md',
+    accept: 'image/*,.jpg,.jpeg,.png,.webp,.svg,.srt,.vtt,.txt,.md,.ttf,.otf,.woff,.woff2',
   },
 ];
 
@@ -79,6 +79,9 @@ export const EDIT_ROLE_LABELS: Array<{ value: EditAssetRole; label: string }> = 
   { value: 'sound_effect', label: 'Sound effect' },
   { value: 'image_graphic', label: 'Image / Graphic' },
   { value: 'logo_watermark', label: 'Logo / Brand' },
+  { value: 'font_file', label: 'Font file' },
+  { value: 'existing_framora_video', label: 'FRAMORA Video' },
+  { value: 'flattened_video', label: 'Flattened video' },
   { value: 'other', label: 'Captions / Other' },
 ];
 
@@ -136,13 +139,13 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
           data-testid="edit-media-upload-toggle"
           aria-expanded={isExpanded}
           onClick={onToggleExpanded}
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[12px] font-medium transition-colors focus:outline-none focus:ring-1 focus:ring-[var(--cc-border-strong)] ${
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-control border text-[12px] font-medium transition-colors focus:outline-none ${
             isExpanded
-              ? 'border-[var(--cc-accent)] bg-[var(--cc-accent)]/12 text-[var(--cc-text)]'
-              : 'border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)] text-[var(--cc-text)] hover:border-[var(--cc-accent)]'
+              ? 'border-[var(--cc-border-strong)] bg-[var(--cc-card-hover)] text-[var(--cc-text)]'
+              : 'border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)] text-[var(--cc-text)] hover:bg-[var(--cc-card-hover)]'
           }`}
         >
-          <Plus size={13} strokeWidth={2} style={{ color: 'var(--cc-accent)' }} />
+          <Plus size={13} strokeWidth={2} className="text-[var(--cc-text)]" />
           <span>Upload Media</span>
           {attachments.length > 0 && (
             <span className="px-1.5 py-0.2 rounded-full text-[10.5px] font-mono bg-[var(--cc-card)] border border-[var(--cc-border)] text-[var(--cc-text)]">
@@ -181,9 +184,9 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
               });
             }
           }}
-          className={`mt-2 rounded-xl border p-2.5 transition-colors ${
+          className={`mt-2 rounded-lg border p-2.5 transition-colors ${
             isDropActive
-              ? 'border-dashed border-[var(--cc-accent)] bg-[var(--cc-accent-subtle)]'
+              ? 'border-dashed border-[var(--cc-border-strong)] bg-[var(--cc-card-hover)]'
               : 'border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)]/70'
           }`}
         >
@@ -197,9 +200,9 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
                   type="button"
                   data-testid={`edit-upload-category-${cat.id}`}
                   onClick={() => setSelectedCategoryId(cat.id)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium transition-colors ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm border text-[11.5px] font-medium transition-colors ${
                     selected
-                      ? 'border-[var(--cc-accent)] bg-[var(--cc-accent)]/15 text-[var(--cc-text)]'
+                      ? 'border-[var(--cc-border-strong)] bg-[var(--cc-card-hover)] text-[var(--cc-text)] shadow-xs'
                       : 'border-[var(--cc-border)] bg-[var(--cc-card)] text-[var(--cc-muted)] hover:text-[var(--cc-text)]'
                   }`}
                 >
@@ -221,9 +224,9 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
                 type="button"
                 data-testid="edit-upload-select-files"
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium border border-[var(--cc-accent)]/60 bg-[var(--cc-card)] text-[var(--cc-text)] hover:bg-[var(--cc-accent)]/10 transition-colors"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-control text-[11.5px] font-medium border border-[var(--cc-border-strong)] bg-[var(--cc-card)] text-[var(--cc-text)] hover:bg-[var(--cc-card-hover)] transition-colors"
               >
-                <Upload size={12} style={{ color: 'var(--cc-accent)' }} />
+                <Upload size={12} className="text-[var(--cc-text)]" />
                 <span>Select files</span>
               </button>
               <button
@@ -231,7 +234,7 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
                 data-testid="edit-upload-select-folder"
                 onClick={() => folderInputRef.current?.click()}
                 title="Upload all supported media files from a folder"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium border border-[var(--cc-border-strong)] bg-[var(--cc-card)] text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] transition-colors"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-control text-[11.5px] font-medium border border-[var(--cc-border-strong)] bg-[var(--cc-card)] text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] transition-colors"
               >
                 <FolderUp size={12} />
                 <span>Folder</span>
@@ -300,7 +303,7 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
                 <div
                   key={att.id}
                   data-testid={`edit-attachment-row-${att.name}`}
-                  className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-card)] text-[11.5px]"
+                  className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-[var(--cc-border)] bg-[var(--cc-card)] text-[11.5px]"
                 >
                   <div className="flex items-center gap-2 min-w-0 flex-1">
                     <span className="truncate font-medium text-[var(--cc-text)] max-w-[180px]" title={att.name}>
@@ -333,7 +336,7 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
                       aria-label={`Category for ${att.name}`}
                       value={att.editRole || 'raw_footage'}
                       onChange={(e) => onChangeRole(att.id, e.target.value as EditAssetRole)}
-                      className="px-1.5 py-0.5 rounded border border-[var(--cc-border)] bg-[var(--cc-sidebar)] text-[11px] text-[var(--cc-text)] focus:outline-none"
+                      className="px-1.5 py-0.5 rounded-sm border border-[var(--cc-border)] bg-[var(--cc-sidebar)] text-[11px] text-[var(--cc-text)] focus:outline-none"
                     >
                       {EDIT_ROLE_LABELS.map((r) => (
                         <option key={r.value} value={r.value}>
@@ -348,7 +351,7 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
                         type="button"
                         onClick={() => onPreviewAttachment(att)}
                         title="Preview media"
-                        className="p-1 rounded border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)]"
+                        className="p-1 rounded-sm border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)]"
                       >
                         <Eye size={12} />
                       </button>
@@ -362,7 +365,7 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
                         replaceInputRef.current?.click();
                       }}
                       title="Replace file"
-                      className="p-1 rounded border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)]"
+                      className="p-1 rounded-sm border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)]"
                     >
                       <RefreshCw size={12} />
                     </button>
@@ -373,7 +376,7 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
                         type="button"
                         onClick={() => onRetryOrResume(att)}
                         title="Retry / resume upload"
-                        className="p-1 rounded border border-amber-500/40 text-amber-400 hover:bg-amber-500/10"
+                        className="p-1 rounded-sm border border-amber-500/40 text-amber-400 hover:bg-amber-500/10"
                       >
                         <RotateCw size={12} />
                       </button>
@@ -384,7 +387,7 @@ export const EditMediaUploadPanel: React.FC<EditMediaUploadPanelProps> = ({
                       type="button"
                       onClick={() => onRemoveAttachment(att.id)}
                       title="Remove media"
-                      className="p-1 rounded border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-rose-400 hover:bg-rose-500/10"
+                      className="p-1 rounded-sm border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-rose-400 hover:bg-rose-500/10"
                     >
                       <X size={12} />
                     </button>

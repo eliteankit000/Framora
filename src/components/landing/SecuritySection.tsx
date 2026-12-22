@@ -112,7 +112,7 @@ export function SecuritySection() {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-2">
-                          <span className="flex h-7 w-7 items-center justify-center rounded-md border border-line bg-accentsoft/60 text-accent">
+                          <span className="flex h-7 w-7 items-center justify-center rounded-sm border border-line bg-accentsoft/60 text-accent">
                             <ModeIcon size={14} />
                           </span>
                           <span className="font-mono text-[11.5px] font-semibold tracking-[0.08em] text-ink">
@@ -132,7 +132,7 @@ export function SecuritySection() {
                         {mode.tags.map((tag) => (
                           <span
                             key={tag}
-                            className="rounded-xs border border-line bg-bg px-2 py-0.5 text-[11px] font-medium text-muted"
+                            className="rounded-full border border-line bg-bg px-2 py-0.5 text-[11px] font-medium text-muted"
                           >
                             {tag}
                           </span>
@@ -196,7 +196,7 @@ export function SecuritySection() {
                 </span>
                 <span
                   aria-hidden="true"
-                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-ink text-white"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm bg-ink text-white"
                 >
                   <Icon.send size={13} />
                 </span>

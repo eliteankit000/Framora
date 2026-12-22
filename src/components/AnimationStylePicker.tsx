@@ -184,7 +184,7 @@ export function AnimationStylePicker({ selectedStyleId, onSelect }: Props) {
           aria-hidden={!open}
           inert={!open || closing ? true : undefined}
           onKeyDown={handlePanelKeyDown}
-          className={cx('style-picker-panel fixed z-[70] flex flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-xl', closing && 'style-picker-panel-closing', !open && 'pointer-events-none')}
+          className={cx('style-picker-panel fixed z-[70] flex flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-xl', closing && 'style-picker-panel-closing', !open && 'pointer-events-none')}
           style={{ left: position.left, bottom: position.bottom, width: position.width, maxHeight: position.maxHeight }}
         >
           <div className="shrink-0 border-b border-line px-4 py-3">
@@ -202,7 +202,7 @@ export function AnimationStylePicker({ selectedStyleId, onSelect }: Props) {
             <label className="relative mt-2 block">
               <span className="sr-only">Search animation styles</span>
               <Icon.search size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
-              <input ref={searchRef} type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search styles…" className="h-8 w-full rounded-lg border border-line bg-bg pl-8 pr-3 text-[12px] outline-none transition focus:border-accent/50 focus:ring-2 focus:ring-accent/10" />
+              <input ref={searchRef} type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search styles…" className="h-8 w-full rounded-md border border-line bg-bg pl-8 pr-3 text-[12px] outline-none transition focus:border-accent/50 focus:ring-2 focus:ring-accent/10" />
             </label>
           </div>
 
@@ -210,7 +210,7 @@ export function AnimationStylePicker({ selectedStyleId, onSelect }: Props) {
             {selectionError && <p role="alert" className="mb-3 rounded-lg border border-danger/20 bg-dangersoft px-3 py-2 text-[11px] text-danger-ink">{selectionError}</p>}
             {styles.loading ? (
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3" aria-label="Loading animation styles">
-                {Array.from({ length: 3 }, (_, index) => <Skeleton key={index} className="h-[270px] rounded-xl" />)}
+                {Array.from({ length: 3 }, (_, index) => <Skeleton key={index} className="h-[270px] rounded-md" />)}
               </div>
             ) : styles.error ? (
               <div role="alert" className="rounded-xl border border-danger/20 bg-dangersoft p-4 text-center">
@@ -237,8 +237,8 @@ export function AnimationStylePicker({ selectedStyleId, onSelect }: Props) {
                   const canPreview = style.example_status === 'uploaded' && style.hasExamplePreview && !unavailablePreviews.includes(style.id);
                   const previewing = previewId === style.id;
                   return (
-                    <article key={style.id} className={cx('min-w-0 rounded-xl border p-2 transition-[border-color,box-shadow,transform] duration-150 hover:-translate-y-0.5 hover:shadow-md', selected ? 'border-accent bg-accentsoft/40 shadow-sm' : 'border-line bg-bg/60')}>
-                      <div className="relative mx-auto aspect-[9/16] w-[108px] overflow-hidden rounded-lg bg-subtle">
+                    <article key={style.id} className={cx('min-w-0 rounded-md border p-2 transition-[border-color,box-shadow,transform] duration-150 hover:-translate-y-0.5 hover:shadow-md', selected ? 'border-accent bg-accentsoft/40 shadow-sm' : 'border-line bg-bg/60')}>
+                      <div className="relative mx-auto aspect-[9/16] w-[108px] overflow-hidden rounded-sm bg-subtle">
                         {canPreview ? (
                           <>
                             {!previewing && style.hasThumbnail && !unavailableThumbnails.includes(style.id) && <img src={`/api/animation-styles/${style.id}/thumbnail`} alt="" loading="lazy" className="absolute inset-0 h-full w-full object-cover" onError={() => setUnavailableThumbnails((current) => current.includes(style.id) ? current : [...current, style.id])} />}

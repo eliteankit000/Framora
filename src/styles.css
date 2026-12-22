@@ -5,6 +5,20 @@
 @layer base {
   :root {
     color-scheme: light only;
+
+    /* Centralized FRAMORA Border Radius Design System */
+    --radius-xs: 6px;
+    --radius-tooltip: 8px;
+    --radius-sm: 9px;
+    --radius-control: 10px;
+    --radius-action: 11px;
+    --radius-md: 12px;
+    --radius-media: 14px;
+    --radius-lg: 16px;
+    --radius-xl: 20px;
+    --radius-2xl: 24px;
+    --radius-3xl: 28px;
+    --radius-full: 9999px;
   }
   html, body, #root { height: 100%; }
   body {
@@ -15,9 +29,9 @@
   }
   * { scrollbar-width: thin; scrollbar-color: #dcd9d2 transparent; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
-  ::-webkit-scrollbar-thumb { background: #e0ddd6; border-radius: 8px; border: 3px solid transparent; background-clip: content-box; }
+  ::-webkit-scrollbar-thumb { background: #e0ddd6; border-radius: var(--radius-full); border: 3px solid transparent; background-clip: content-box; }
   ::-webkit-scrollbar-track { background: transparent; }
-  :focus-visible { outline: 2px solid #6244c5; outline-offset: 2px; border-radius: 4px; }
+  :focus-visible { outline: 2px solid #6244c5; outline-offset: 2px; border-radius: var(--radius-xs); }
   ::selection { background: #e9e2ff; }
   h1, h2, h3, h4 { @apply text-ink; letter-spacing: -0.015em; }
   input, textarea, select, button { font: inherit; }

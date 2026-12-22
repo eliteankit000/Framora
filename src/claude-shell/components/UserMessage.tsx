@@ -21,7 +21,7 @@ export const UserMessage: React.FC<UserMessageProps> = ({
           {attachments.map((att) => (
             <div
               key={att.id}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-mono border border-[var(--cc-border)] bg-[var(--cc-card)] text-[var(--cc-muted)]"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11.5px] font-mono border border-[var(--cc-border)] bg-[var(--cc-card)] text-[var(--cc-muted)]"
             >
               {att.type === 'image' ? (
                 <ImageIcon size={12} className="text-[var(--cc-accent)]" />
@@ -35,9 +35,9 @@ export const UserMessage: React.FC<UserMessageProps> = ({
         </div>
       )}
 
-      {/* Bubble in card color, 12px radius, max-width 80% */}
+      {/* Bubble in card color, 16px radius, max-width 80% */}
       <div
-        className="max-w-[80%] px-4 py-3 rounded-[12px] shadow-xs text-[14px] leading-[1.6] whitespace-pre-wrap break-words border border-[var(--cc-border)]"
+        className="max-w-[80%] px-4 py-3 rounded-lg shadow-xs text-[14px] leading-[1.6] whitespace-pre-wrap break-words border border-[var(--cc-border)]"
         style={{
           backgroundColor: 'var(--cc-card)',
           color: 'var(--cc-text)',

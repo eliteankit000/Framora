@@ -3,8 +3,10 @@
 :root,
 .claude-theme-dark,
 [data-theme="dark"] {
-  /* Z-index token scale: composer 10, popovers 50, modals 60, toasts 70 */
+  /* Z-index token scale: composer 10, panel 20, drawer 40, popovers 50, modals 60, toasts 70 */
   --z-composer: 10;
+  --z-panel: 20;
+  --z-drawer: 40;
   --z-popover: 50;
   --z-modal: 60;
   --z-toast: 70;
@@ -41,6 +43,10 @@
   --cc-scrollbar-thumb: #292929;
   --cc-scrollbar-thumb-hover: #383838;
   --cc-composer-inner-bg: #111111;
+
+  /* Inset Content Panel Frame Tokens (reuses --radius-md: 12px & shell/page surface tokens) */
+  --panel-gutter: 8px;
+  --panel-radius: var(--radius-md);
 
   /* Official FRAMORA Icon System Tokens */
   --cc-icon: #B8B8B8;
@@ -101,8 +107,9 @@ html[data-theme="light"],
   font-size: 14px;
   line-height: 1.6;
   color: var(--cc-text);
-  background-color: var(--cc-page);
+  background-color: var(--cc-sidebar);
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
   overflow: hidden;
   position: relative;
@@ -110,10 +117,81 @@ html[data-theme="light"],
   -webkit-font-smoothing: antialiased;
 }
 
+/* Inset Content Panel Container & Shell-Colored Right/Bottom Gutters */
+.framora-panel-slot {
+  background-color: var(--cc-sidebar);
+  padding-right: var(--panel-gutter);
+  padding-bottom: var(--panel-gutter);
+}
+
+.framora-inset-panel {
+  background-color: var(--cc-page);
+  border: 1px solid var(--cc-border);
+  border-radius: var(--panel-radius);
+}
+
+/* Desktop shell draggable top chrome regions with interactive buttons kept clickable */
+.desktop-drag-region {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.desktop-no-drag,
+.desktop-drag-region button,
+.desktop-drag-region a,
+.desktop-drag-region input,
+.desktop-drag-region select,
+.desktop-drag-region [role="menu"] {
+  -webkit-app-region: no-drag;
+}
+
+/* Borderless monochrome top-row icon buttons (focus ring strictly keyboard-only) */
+.framora-top-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: transparent;
+  border: none;
+  color: var(--cc-icon);
+  border-radius: var(--radius-tooltip);
+  transition: color 150ms ease, background-color 150ms ease, opacity 150ms ease, transform 100ms ease;
+}
+
+.framora-top-icon-btn:not(:disabled):hover {
+  color: var(--cc-icon-hover);
+  background-color: var(--cc-card-hover);
+}
+
+.framora-top-icon-btn:not(:disabled):active {
+  transform: scale(0.95);
+}
+
+.framora-top-icon-btn:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
+}
+
+.framora-top-icon-btn:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* Accessible high-contrast dark ink on solid terracotta #D97757 controls (clears WCAG AA 4.5:1) */
+.cc-btn-accent {
+  background-color: var(--cc-accent);
+  color: #111111;
+  font-weight: 600;
+}
+.cc-btn-accent:hover:not(:disabled) {
+  background-color: var(--cc-accent-hover);
+}
+.cc-btn-accent:active:not(:disabled) {
+  background-color: var(--cc-accent-pressed);
+}
+
 .claude-shell-root :focus-visible {
   outline: 2px solid var(--cc-accent);
   outline-offset: 2px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
 }
 
 /* Official FRAMORA Icon System: Monochrome-to-Terracotta Interaction & Micro-Animations */
@@ -147,16 +225,16 @@ html[data-theme="light"],
 .framora-icon-container--minimal {
   background-color: transparent;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
 }
 .framora-icon-container--minimal:not(:disabled):hover {
-  background-color: var(--cc-icon-container-hover, rgba(255, 255, 255, 0.06));
+  background-color: var(--cc-card-hover, #202020);
 }
 
 .framora-icon-container--square {
   background-color: var(--cc-icon-container, #111111);
   border: 1px solid var(--cc-border, #292929);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
 }
 .framora-icon-container--square:not(:disabled):hover {
   background-color: var(--cc-icon-container-hover, #202020);
@@ -166,7 +244,7 @@ html[data-theme="light"],
 .framora-icon-container--circle {
   background-color: var(--cc-icon-container, #111111);
   border: 1px solid var(--cc-border, #292929);
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
 }
 .framora-icon-container--circle:not(:disabled):hover {
   background-color: var(--cc-icon-container-hover, #202020);
@@ -258,7 +336,7 @@ html[data-theme="light"],
 
 .claude-scroll::-webkit-scrollbar-thumb {
   background-color: transparent;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   transition: background-color 0.2s ease;
 }
 
@@ -332,6 +410,30 @@ html[data-theme="light"],
   outline-offset: 1px;
 }
 
+/* Composer & upload areas: NEVER paint an orange focus outline, ring, border, or glow */
+.claude-shell-root .composer-card :focus-visible,
+.claude-shell-root .composer-card button:focus-visible,
+.claude-shell-root .composer-card input:focus-visible,
+.claude-shell-root .composer-card textarea:focus-visible,
+.claude-shell-root .composer-card select:focus-visible,
+.claude-shell-root [data-testid="edit-media-upload-section"] :focus-visible,
+.claude-shell-root [data-testid="re-studio-upload-dock"] :focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1.5px var(--cc-border-strong);
+}
+
+.claude-shell-root .composer-card.composer-card--workspace-minimal button:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+.claude-shell-root .composer-card textarea:focus-visible,
+.claude-shell-root .composer-inner-box textarea:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 /* ==========================================================================
    Motion & Animation Polish for Video Creator Experience
    ========================================================================== */
@@ -350,21 +452,6 @@ html[data-theme="light"],
 
 .animate-logo-entrance {
   animation: logo-entrance 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes empty-logo-pulse {
-  0%, 100% {
-    filter: drop-shadow(0 4px 12px rgba(217, 119, 87, 0.2));
-    transform: scale(1);
-  }
-  50% {
-    filter: drop-shadow(0 6px 26px rgba(217, 119, 87, 0.5));
-    transform: scale(1.02);
-  }
-}
-
-.animate-empty-logo-glow {
-  animation: empty-logo-pulse 4s ease-in-out infinite;
 }
 
 /* Primary Button Light Sheen Sweep & Hover Lift */
@@ -413,41 +500,40 @@ html[data-theme="light"],
   }
 }
 
-/* Sidebar Project Row Accent Slide-in Indicator */
+/* Sidebar Project Row Hover & Subtle Active Indicator */
 .project-row-item {
   position: relative;
-  transition: all 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
 }
 
 .project-row-item::before {
   content: '';
   position: absolute;
   left: 0;
-  top: 15%;
-  bottom: 15%;
-  width: 3px;
+  top: 20%;
+  bottom: 20%;
+  width: 2.5px;
   background-color: var(--cc-accent);
-  border-radius: 0 3px 3px 0;
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
   transform: scaleY(0);
   opacity: 0;
-  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+  transition: transform 150ms ease, opacity 150ms ease;
 }
 
-.project-row-item:hover::before,
 .project-row-item.active-row::before {
   transform: scaleY(1);
   opacity: 1;
 }
 
-.project-row-item:hover {
-  background-color: rgba(217, 119, 87, 0.08);
+.project-row-item:hover:not(.active-row) {
+  background-color: var(--cc-card-hover, #202020);
 }
 
 /* Animated Equalizer Waveform for Rendering Projects */
 .waveform-bar {
   display: inline-block;
   width: 2px;
-  border-radius: 1px;
+  border-radius: var(--radius-full);
   background-color: var(--cc-accent);
   animation: soundwave 1s ease-in-out infinite;
 }
@@ -482,54 +568,150 @@ html[data-theme="light"],
   display: none;
 }
 
-/* Strict collapse order based on composer container width */
-/* 1. First to collapse when tight: Direction Mode chip text -> icon-only */
-@container composer (max-width: 640px) {
-  .composer-mode-text {
+/* Keep all controls at crisp 30px desktop centerline & adapt cleanly to container width */
+.composer-mobile-settings-btn {
+  display: none;
+}
+
+.composer-style-btn {
+  max-width: 180px;
+}
+
+.composer-model-btn {
+  max-width: 150px;
+}
+
+/* Narrow / split container (480px - 639px): Tools icon-only, Edit & Reverse icons-only, Create keeps label, selectors shrink */
+@container composer (min-width: 480px) and (max-width: 639px) {
+  .composer-tools-text,
+  .composer-mode-secondary-text {
     display: none !important;
+  }
+  .composer-plan-btn {
+    width: 30px !important;
+    padding-left: 0 !important;
+    padding-right: 0 !important;
+  }
+  .composer-style-btn {
+    max-width: 108px !important;
+  }
+  .composer-model-btn {
+    max-width: 88px !important;
   }
 }
 
-/* 2. Second to collapse: Editing mode toggle text -> icon-only */
-@container composer (max-width: 560px) {
-  .composer-editing-text {
+/* Narrow phone container (< 480px): Two-row toolbar + >=44px tap areas + unified settings sheet */
+@container composer (max-width: 479px) {
+  .composer-toolbar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    column-gap: 6px;
+  }
+  .composer-toolbar-left,
+  .composer-toolbar-right {
+    display: contents;
+  }
+  .composer-mode-slot {
+    order: 1;
+    flex: 1 0 100%;
+    width: 100%;
+  }
+  .composer-mode-track {
+    width: 100%;
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    height: 46px !important;
+  }
+  .composer-mode-btn {
+    height: 44px !important;
+    width: 100%;
+    justify-content: center;
+    padding-left: 6px !important;
+    padding-right: 6px !important;
+  }
+  .composer-attach-btn {
+    order: 2;
+    min-width: 44px !important;
+    height: 44px !important;
+  }
+  .composer-plan-btn {
+    order: 3;
+    min-width: 44px !important;
+    height: 44px !important;
+    padding-left: 10px !important;
+    padding-right: 10px !important;
+  }
+  .composer-media-badge {
     display: none !important;
+  }
+  .composer-style-btn,
+  .composer-model-btn {
+    display: none !important;
+  }
+  .composer-mobile-settings-btn {
+    order: 4;
+    margin-left: auto;
+    display: inline-flex !important;
+    min-width: 44px !important;
+    height: 44px !important;
+  }
+  .composer-submit-btn,
+  .composer-stop-btn {
+    order: 5;
+    width: 44px !important;
+    height: 44px !important;
   }
 }
 
-/* 3. Third to collapse: Aspect Ratio & Animation Style text -> compact icons/thumbnail */
-@container composer (max-width: 490px) {
-  .composer-ratio-text {
-    display: none !important;
-  }
-  .composer-style-text {
-    display: none !important;
+@media (max-width: 639px) {
+  .composer-textarea-input {
+    font-size: 16px !important;
+    line-height: 22px !important;
   }
 }
 
-/* Neutral inner prompt box - NO orange focus outline or glow */
+/* Unified borderless prompt area inside single outer .composer-card container */
 .composer-inner-box {
-  background-color: var(--cc-composer-inner-bg);
-  border: 1px solid var(--cc-border);
-  border-radius: 12px;
-  padding: 12px;
-  transition: border-color 150ms ease, box-shadow 150ms ease;
+  background-color: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
 }
 
-.composer-inner-box:focus-within {
-  border-color: rgba(255, 255, 255, 0.16);
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.12);
+.composer-card:focus-within {
+  border-color: rgba(255, 255, 255, 0.18);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
-.claude-theme-light .composer-inner-box:focus-within {
-  border-color: rgba(0, 0, 0, 0.16);
-  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.08);
+.claude-theme-light .composer-card:focus-within {
+  border-color: rgba(0, 0, 0, 0.18);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06);
+}
+
+/* Workspace-minimal Composer variant ONLY: high-visibility matte surface, >=3:1 border contrast, small radius, orange focus/active ring */
+.composer-card.composer-card--workspace-minimal {
+  box-sizing: border-box;
+  background-color: var(--cc-card-hover);
+  border: 1px solid var(--cc-subtle);
+  border-radius: var(--radius-sm, 9px);
+  box-shadow: none;
+}
+
+.composer-card.composer-card--workspace-minimal:focus-within,
+.composer-card.composer-card--workspace-minimal[data-has-text="true"] {
+  border-color: var(--cc-accent);
+  box-shadow: inset 0 0 0 2px var(--cc-accent-glow);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-card.composer-card--workspace-minimal {
+    transition: none;
+  }
 }
 
 .composer-generating {
-  border-color: var(--cc-accent) !important;
-  box-shadow: 0 0 16px rgba(217, 119, 87, 0.25) !important;
-  animation: composer-glow-pulse 2s ease-in-out infinite;
+  border-color: var(--cc-border-strong) !important;
+  box-shadow: 0 0 0 1px var(--cc-border-strong) !important;
 }
 
 @keyframes composer-glow-pulse {
@@ -608,12 +790,122 @@ html[data-theme="light"],
   animation: slideUp 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+/* Animation Style Picker: Mobile Bottom Sheet (<768px) & Centered Modal (>=768px) */
+.style-picker-dialog {
+  container-type: inline-size;
+  container-name: style-picker;
+  width: 100%;
+  max-height: 90dvh;
+  border-top: 1px solid var(--cc-border-strong);
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  background-color: var(--cc-card);
+}
+
+@media (min-width: 768px) {
+  .style-picker-dialog {
+    width: min(960px, 92vw);
+    height: min(680px, 85vh);
+    max-height: 85vh;
+    border: 1px solid var(--cc-border-strong);
+    border-radius: var(--radius-xl);
+  }
+}
+
+.style-picker-dialog :focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+}
+
+.style-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(1, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+@container style-picker (min-width: 360px) {
+  .style-picker-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container style-picker (min-width: 718px) {
+  .style-picker-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container style-picker (min-width: 958px) {
+  .style-picker-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+/* Unified Empty-State Centered Stage (Create / Edit / Reverse share identical centered prompt position) */
+.home-empty-stage {
+  margin-top: auto;
+  margin-bottom: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 20px;
+  padding-bottom: 36px;
+  flex-shrink: 0;
+}
+
+.home-empty-top {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  padding-bottom: 8px;
+}
+
+.home-empty-bottom {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+}
+
+@media (min-width: 768px) and (min-height: 600px) {
+  .home-empty-stage {
+    min-height: 100%;
+    margin-top: 0;
+    margin-bottom: 0;
+    padding-top: 6px;
+    padding-bottom: 8px;
+    display: grid;
+    grid-template-rows: 1fr auto 1fr;
+    align-items: center;
+  }
+  .home-empty-top {
+    align-self: end;
+    padding-bottom: 6px;
+  }
+  .home-empty-bottom {
+    align-self: start;
+  }
+}
+
+/* Unified Workflow Rail & Previewer Focus / Motion */
+[data-testid="right-workflow-rail"] button:focus-visible,
+[data-testid="unified-previewer"] button:focus-visible,
+[data-testid="unified-previewer"] select:focus-visible,
+[data-testid="previewer-timeline-resizer"]:focus-visible,
+[data-testid="dock-previewer-resizer"]:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 1px;
+}
+
 /* Reduced motion preference */
 @media (prefers-reduced-motion: reduce) {
   .btn-primary-sheen,
   .btn-primary-sheen::after,
   .animate-logo-entrance,
-  .animate-empty-logo-glow,
   .composer-generating,
   .waveform-bar,
   .icon-rotate-hover,

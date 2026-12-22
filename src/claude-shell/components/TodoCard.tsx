@@ -12,7 +12,7 @@ export const TodoCard: React.FC<TodoCardProps> = ({ data, onToggleItem }) => {
   const progressPercent = Math.round((completedCount / (data.items.length || 1)) * 100);
 
   return (
-    <div className="my-3.5 rounded-xl border border-[var(--cc-border)] bg-[var(--cc-card)] p-3.5 shadow-xs select-none">
+    <div className="my-3.5 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-card)] p-3.5 shadow-xs select-none">
       {/* Header with Title and Progress */}
       <div className="flex items-center justify-between mb-2.5">
         <div className="flex items-center gap-2">
@@ -49,7 +49,7 @@ export const TodoCard: React.FC<TodoCardProps> = ({ data, onToggleItem }) => {
             <div
               key={item.id}
               onClick={() => onToggleItem && onToggleItem(item.id)}
-              className={`flex items-start gap-2.5 px-2 py-1.5 rounded-lg transition-all duration-200 cursor-pointer ${
+              className={`flex items-start gap-2.5 px-2 py-1.5 rounded-sm transition-all duration-200 cursor-pointer ${
                 isDone
                   ? 'text-[var(--cc-muted)] line-through'
                   : 'text-[var(--cc-text)] hover:bg-[var(--cc-page)] hover:translate-x-0.5'
@@ -74,7 +74,7 @@ export const TodoCard: React.FC<TodoCardProps> = ({ data, onToggleItem }) => {
                 <span>{item.text}</span>
                 {isInProgress && (
                   <span
-                    className="ml-2 text-[10px] uppercase font-mono px-1.5 py-0.2 rounded font-semibold"
+                    className="ml-2 text-[10px] uppercase font-mono px-2 py-0.2 rounded-full font-semibold"
                     style={{
                       backgroundColor: 'var(--cc-accent-subtle)',
                       color: 'var(--cc-accent)',

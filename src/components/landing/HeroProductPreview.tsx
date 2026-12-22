@@ -104,7 +104,7 @@ export function HeroProductPreview() {
     <div className="relative min-w-0">
       <Card
         aria-label="Illustrative FRAMORA workspace preview"
-        className="overflow-hidden border-line-strong/80 bg-surface p-0 shadow-md"
+        className="overflow-hidden rounded-xl border-line-strong/80 bg-surface p-0 shadow-md"
       >
         {/* Top frame */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-sidebar px-4 py-2.5">

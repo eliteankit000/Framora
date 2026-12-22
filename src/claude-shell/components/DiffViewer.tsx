@@ -71,7 +71,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
             <button
               key={d.id}
               onClick={() => setSelectedDiff(d)}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-mono shrink-0 transition-colors ${
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-control text-[11.5px] font-mono shrink-0 transition-colors ${
                 selectedDiff.id === d.id
                   ? 'bg-[var(--cc-sidebar)] text-[var(--cc-text)] font-semibold border border-[var(--cc-border)]'
                   : 'text-[var(--cc-muted)] hover:text-[var(--cc-text)]'
@@ -86,11 +86,11 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
         </div>
 
         {/* Unified vs Split View Toggle */}
-        <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--cc-sidebar)] shrink-0 border border-[var(--cc-border)]">
+        <div className="flex items-center gap-1 p-0.5 rounded-md bg-[var(--cc-sidebar)] shrink-0 border border-[var(--cc-border)]">
           <button
             onClick={() => setViewMode('unified')}
             title="Unified timeline comparison"
-            className={`p-1 rounded ${
+            className={`p-1 rounded-sm ${
               viewMode === 'unified'
                 ? 'bg-[var(--cc-card)] text-[var(--cc-text)] shadow-xs'
                 : 'text-[var(--cc-muted)] hover:text-[var(--cc-text)]'
@@ -101,7 +101,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
           <button
             onClick={() => setViewMode('split')}
             title="Split side-by-side comparison"
-            className={`p-1 rounded ${
+            className={`p-1 rounded-sm ${
               viewMode === 'split'
                 ? 'bg-[var(--cc-card)] text-[var(--cc-text)] shadow-xs'
                 : 'text-[var(--cc-muted)] hover:text-[var(--cc-text)]'
@@ -132,7 +132,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
             return (
               <div
                 key={idx}
-                className="flex items-start px-2 py-0.5 rounded leading-relaxed whitespace-pre font-mono"
+                className="flex items-start px-2 py-0.5 rounded-xs leading-relaxed whitespace-pre font-mono"
                 style={{ backgroundColor: lineBg, color: textColor }}
               >
                 <span className="w-8 select-none opacity-40 shrink-0 text-right pr-3 text-[11px]">
@@ -155,7 +155,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
 
         <button
           onClick={handleExportClick}
-          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[13px] font-medium text-white shadow-xs transition-colors btn-primary-sheen"
+          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-control text-[13px] font-medium text-white shadow-xs transition-colors btn-primary-sheen"
           style={{ backgroundColor: 'var(--cc-accent)' }}
         >
           {isExported ? (

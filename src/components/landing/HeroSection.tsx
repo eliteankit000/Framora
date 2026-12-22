@@ -49,7 +49,7 @@ export function HeroSection({ isAuthenticated }: { isAuthenticated: boolean }) {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-2">
-                      <span className="flex h-7 w-7 items-center justify-center rounded-md border border-line bg-accentsoft/60 text-accent">
+                      <span className="flex h-7 w-7 items-center justify-center rounded-sm border border-line bg-accentsoft/60 text-accent">
                         <ModeIcon size={14} />
                       </span>
                       <span className="font-mono text-[11.5px] font-semibold tracking-[0.08em] text-ink">

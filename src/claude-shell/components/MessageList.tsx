@@ -1,8 +1,13 @@
 import React, { useRef, useEffect, useState } from 'react';
 import { ArrowDown } from 'lucide-react';
-import { Message, FileDiffSummary } from '../types';
+import { Message, FileDiffSummary, type AspectRatio, type ComposerMode, type WorkspaceSelectionContext } from '../types';
 import { UserMessage } from './UserMessage';
 import { AssistantMessage } from './AssistantMessage';
+import { ModeAnnouncementCard } from './ModeAnnouncementCard';
+import type { GenerativeActionHandlers } from '../generative-ui/actions';
+import type { StyleFoundryController } from './foundry/useStyleFoundryController';
+import type { CreateWorkspaceController } from './workspace/useCreateWorkspace';
+import type { EditWorkspaceController } from './workspace/useEditWorkspace';
 
 interface MessageListProps {
   messages: Message[];
@@ -12,6 +17,17 @@ interface MessageListProps {
   onTodoToggle?: (todoId: string) => void;
   onFeedback?: (messageId: string, feedback: 'up' | 'down' | null) => void;
   onActionCompleted?: (title: string, detail: string, responseData?: any) => void;
+  onRequestPrompt?: (prompt: string) => void;
+  aspectRatio?: AspectRatio;
+  durationSec?: number;
+  onChangeAspectRatio?: (ratio: AspectRatio) => Promise<void> | void;
+  selectionContext?: WorkspaceSelectionContext | null;
+  onChangeSelectionContext?: (ctx: WorkspaceSelectionContext | null) => void;
+  createController?: CreateWorkspaceController;
+  editController?: EditWorkspaceController;
+  reController?: StyleFoundryController;
+  onSwitchMode?: (mode: ComposerMode) => void;
+  generativeActionHandlers?: GenerativeActionHandlers;
 }
 
 export const MessageList: React.FC<MessageListProps> = ({
@@ -22,6 +38,17 @@ export const MessageList: React.FC<MessageListProps> = ({
   onTodoToggle,
   onFeedback,
   onActionCompleted,
+  onRequestPrompt,
+  aspectRatio,
+  durationSec,
+  onChangeAspectRatio,
+  selectionContext,
+  onChangeSelectionContext,
+  createController,
+  editController,
+  reController,
+  onSwitchMode,
+  generativeActionHandlers,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -49,6 +76,21 @@ export const MessageList: React.FC<MessageListProps> = ({
     }
   }, [messages, showScrollBottom]);
 
+  let latestReMessageId: string | null = null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (
+      m.role === 'assistant' &&
+      (m.structuredParts?.reverseEngineeringMode || m.structuredParts?.mode === 'reverse_engineering') &&
+      ((Array.isArray(m.structuredParts?.generativeArtifacts) && m.structuredParts.generativeArtifacts.length > 0) ||
+        m.structuredParts?.styleArtifact ||
+        reController?.styleDetail)
+    ) {
+      latestReMessageId = m.id;
+      break;
+    }
+  }
+
   return (
     <div className="relative flex-1 h-full min-h-0 flex flex-col">
       <div
@@ -57,7 +99,7 @@ export const MessageList: React.FC<MessageListProps> = ({
         className="flex-1 overflow-y-auto px-4 md:px-8 py-6 claude-scroll"
       >
         <div className="max-w-[768px] mx-auto w-full">
-          {messages.map((message) => {
+          {messages.map((message, idx) => {
             if (message.role === 'user') {
               return (
                 <UserMessage
@@ -65,6 +107,18 @@ export const MessageList: React.FC<MessageListProps> = ({
                   content={message.content}
                   timestamp={message.timestamp}
                   attachments={message.attachments}
+                />
+              );
+            }
+            if (message.role === 'system' || message.structuredParts?.modeAnnouncement?.type === 'mode_announcement') {
+              const ann = message.structuredParts?.modeAnnouncement;
+              const annMode = (ann?.mode || message.structuredParts?.mode || 'create') as ComposerMode;
+              return (
+                <ModeAnnouncementCard
+                  key={message.id}
+                  mode={annMode}
+                  timestamp={message.timestamp}
+                  announcement={ann}
                 />
               );
             }
@@ -78,10 +132,24 @@ export const MessageList: React.FC<MessageListProps> = ({
                 onTodoToggle={onTodoToggle}
                 onFeedback={onFeedback}
                 onActionCompleted={onActionCompleted}
+                onRequestPrompt={onRequestPrompt}
+                aspectRatio={aspectRatio}
+                durationSec={durationSec}
+                onChangeAspectRatio={onChangeAspectRatio}
+                selectionContext={selectionContext}
+                onChangeSelectionContext={onChangeSelectionContext}
+                createController={createController}
+                editController={editController}
+                reController={reController}
+                onSwitchMode={onSwitchMode}
+                isLatestReMessage={message.id === latestReMessageId}
+                isLatestMessage={idx === messages.length - 1}
+                generativeActionHandlers={generativeActionHandlers}
               />
             );
           })}
-          <div ref={bottomRef} className="h-4" />
+
+          <div ref={bottomRef} className="h-6" />
         </div>
       </div>
 
