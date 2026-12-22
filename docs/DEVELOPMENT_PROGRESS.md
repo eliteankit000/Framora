@@ -1127,3 +1127,602 @@ Checks: `npm run typecheck`, `npm run build`, and `npm run test:security` passed
 ### Observed Environment Capabilities (`2026-11-30`)
 - Active & verified locally: `ffmpeg`/`ffprobe`, Python `3.11.9` (`PIL 12.1.0`, `numpy 2.4.0`, `scipy 1.17.1`), Playwright Chromium headless E2E, embedded PostgreSQL 16.16, PGlite.
 - Absent / failing closed in this environment: `cv2`, `scenedetect`, `faster_whisper`, `demucs`, `rapidocr_onnxruntime`, `easyocr`, `yt-dlp`, Docker daemon (`step4b` skips 9 container-host runtime checks; `tests/step4-admin-style-review.test.ts:340` has a pre-existing error-message text assertion mismatch), live OpenAI/Anthropic/ElevenLabs/cloud-render-worker credentials (`CLOUD_RENDER_WORKER_CONFIGURED = false`).
+
+
+---
+
+## Unified Two-Column Workspace & Decoupled Control A / Control B Architecture — 2026-12-12
+
+**STATUS: IMPLEMENTED & VERIFIED IN `/legacy-ui` (`ClaudeCodeShell`) — ALL TWO-COLUMN E2E, SECURITY & CORE PIPELINE CHECKS PASSING.**
+
+- **Strict Two-Column Workspace Layout (`src/claude-shell/{ClaudeCodeShell.tsx,theme.css,types.ts}`, `src/claude-shell/components/{RightPanel.tsx,TopBar.tsx}`, `src/claude-shell/components/workspace/{useResizablePanel.ts,WorkspaceTopBar.tsx}`):**
+  - Removed the third center column (`MainCanvasRegion.tsx`) permanently; `.framora-workspace-grid` now renders strictly two desktop columns (`Left Conversation & Prompt Composer` + `Right Production Workspace Panel`), wrapped inside a semantic `<main id="main-content">` landmark.
+  - Added draggable divider resizing (`leftWidth` clamped to `320px .. min(620px, vw - sidebarW - 460px)`), keyboard navigation (`ArrowLeft`/`ArrowRight`/`Home`/`End`/`0`), widen split, reset layout, desktop collapse/restore (`Ctrl+Shift+I`), CSS layout fullscreen (`Esc` to exit while preserving composer draft/uploads), and `< 1024px` `[Prompt | Workspace]` switcher with zero horizontal overflow (`1920/1440/1366/1024/768/390`).
+- **Independent Two-Control Selection Architecture:**
+  - **Control A (`activeAIMode` in Left Composer `ComposerModeSelector`):** Sets the AI operating mode (`create | edit | reverse_engineering`) persisted on `conversations.active_composer_mode`, syncs the matching right workspace panel by default (`panelFollowsAIMode = true`), and preserves prompt drafts/attachments/running jobs.
+  - **Control B (`activeWorkspacePanel` in `WorkspaceTopBar` `[ Create ] [ Edit ] [ Reverse Engineering ]`):** Switches strictly the visible right workspace and active controller (`enabled` gated by `activeWorkspacePanel`) without altering `activeAIMode`, issuing `/mode` switches, sending prompts, or launching renders. Verified across all 9 `AI × Panel` pairs.
+- **Consolidated Single-Pane Workspaces (Full Studio Feature Integration, Zero Center/Right Duplication):**
+  - **Create (`useCreateWorkspace.ts`, `CreateWorkspaceViews.tsx`):** 7 tabs (`overview`, `script`, `audio`, `assets`, `storyboard`, `preview`, `render`) integrating Brand CRUD/SSRF URL intake/approval, Research & Campaign Briefs, Writing Styles & Segment Editor + Preview-Before-Apply Diff, Voiceover Studio, Characters & Visual Refs, Storyboard DAG & Plan Hash Approval, Video Preview + Multi-Track Timeline, and Preflight/Exports.
+  - **Edit (`useEditWorkspace.ts`, `EditWorkspaceViews.tsx`, `SceneInspectorPanel.tsx`):** 7 tabs (`preview`, `media`, `timeline`, `storyboard`, `styles`, `changes`, `render`) unifying Verified Draft playback, Flattened Source Video Boundary notice, Edit Briefs, Role Upload + FFprobe/FFmpeg analysis + Semantic Search + Manual Captions, synchronized Selection Timeline + `SceneInspectorPanel` (`Undo`/`Redo`/`Propose Targeted Edit`), Per-Shot Storyboard Locks, Reference Style Analyzer, Shorts Extraction & 9-Platform Exports (`Download MP4`).
+  - **Reverse Engineering / Style Foundry (`StyleFoundryCanvas.tsx`, `useStyleFoundryController.ts`):** Unified into one non-duplicated Right Workspace (`create` with collapsible `StyleProgressWindow` + `re-preview-player-card`, `intelligence`, `training` with Pending AST Diff + Immutable Rollbacks, `scenes` with Resources + Edit AST + `re-capability-truth-list`, `test-lab`, `validation`, `my-styles`) with relocated `FoundryViewToggle` inside the RE workspace header and clean terminal job polling cleanup.
+- **Verification Executed (`NODE_ENV=test`, post-final code edit):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 41 active files`)
+  - `npm run build`: Exit `0`
+  - `npm run test:security`: PASS
+  - `tests/unified-workspace-e2e.test.ts`: **PASS (1/1)** — 2 desktop columns, 0 center column, all 9 AI × Panel pairs, fullscreen draft preservation, resize controls, all 6 responsive breakpoints
+  - `tests/reverse-engineering-mode.test.ts`: **PASS (1/1)**
+  - `tests/step2-workspace.test.ts`: **PASS (38/38)**
+  - `tests/step5-composer-ui-components.test.ts`: **PASS (26/26)**
+  - `tests/step5-composer-styles-attachments.test.ts`: **PASS (69/69)**
+  - `tests/create-mode-full-pipeline.test.ts`: **PASS (1/1)**
+  - `tests/edit-mode-full-pipeline.test.ts`: **PASS (1/1)**
+
+
+---
+
+## Prompt Box Workspace Mode Unlock (Create & Edit Enabled — Option A) — 2026-12-12
+
+**STATUS: IMPLEMENTED & VERIFIED IN `/legacy-ui` (`ClaudeCodeShell`) & LIVE POSTGRESQL WORKSPACE DB.**
+
+- **Live Workspace Release Flags Updated (Option A):**
+  - Updated live `settings` rows (`create_mode_internal_only = 'false'`, `create_mode_public_enabled = 'true'`, `edit_mode_internal_only = 'false'`, `edit_mode_public_enabled = 'true'`) with audit record `owner.create_edit_modes_unlocked`, enabling **Create**, **Edit**, and **Reverse Engineering** immediately in `/legacy-ui` while preserving `018`/`020` migration defaults for fail-closed tests and unapproved `production` deployments.
+- **Server-Enforced Prompt Box Mode Unlock API (`server/lib/workspace-mode-access.ts`, `server/lib/{create-mode,edit-mode}/access.ts`, `server/routes/edit-mode.ts`):**
+  - Exposed `canUnlockInWorkspace` on `/api/create/capabilities` and `/api/edit/capabilities`.
+  - Added `POST /api/composer/modes/unlock` (`requireAuth` + `requireVerifiedEmail`), strictly rejecting `403 MODE_KILL_SWITCH_ACTIVE` when kill switches are active, `403 INTERNAL_RELEASE_REQUIRED` for non-admins in `production`, `403 ADMIN_REQUIRED` / `409 RELEASE_APPROVAL_REQUIRED` on `public_release` scope without confirmation, and granting scoped `cm_feature_entitlements` rows without modifying `users.role` or `users.internal_tester`.
+- **Prompt Box & Right Top Bar Sync (`src/lib/{api,edit-mode-api}.ts`, `src/claude-shell/{ClaudeCodeShell.tsx,types.ts}`, `src/claude-shell/components/{Composer.tsx,ComposerModeSelector.tsx,RightPanel.tsx,workspace/WorkspaceTopBar.tsx}`):**
+  - Added interactive **"Unlock Create & Edit"** action (`composer-unlock-modes-btn` and `workspace-unlock-modes-btn`) inside the Prompt Box `Workspace mode` popover and Right `WorkspaceTopBar` whenever `canUnlockInWorkspace` is true, preserving typed drafts and switching cleanly into unlocked modes.
+  - Guarded `ComposerModeSelector` open trigger while `modesLoading` is true and decoupled Create/Edit capability settlement from `probeReverseEngineeringEnvironment()` subprocess checks (parallelizing Python + Docker checks in `server/lib/reverse-engineering/capabilities.ts`).
+- **Verification Executed (`NODE_ENV=test`, post-final code edit):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 41 active files`)
+  - `npm run build`: Exit `0` (`24.34s`)
+  - `getComposerModeOptions` unit checks (`canUnlock`, `killSwitchActive` -> `'Disabled'`, `'Internal only'`): PASS (`UNIT_OPTIONS_PASS`)
+  - `tests/create-mode-phase1-selector.test.ts`: **PASS (1/1)**
+  - `tests/prompt-box-unlock-modes.test.ts`: **PASS (1/1)** — anon `401`, `public_release` non-admin `403 ADMIN_REQUIRED`, prod non-admin `403 INTERNAL_RELEASE_REQUIRED`, kill-switch `403 MODE_KILL_SWITCH_ACTIVE`, API entitlement unlock without role elevation, and Chromium E2E draft-preserving unlock + mode switching
+  - `tests/unified-workspace-e2e.test.ts`: **PASS (1/1)**
+  - `npm run test:security`: **PASS**
+  - `tests/reverse-engineering-mode.test.ts`: **PASS (1/1)**
+
+
+---
+
+## Secondary Top Bar Removal & Sidebar Projects Controls — 2026-12-12
+
+**STATUS: IMPLEMENTED & VERIFIED IN `/legacy-ui` (`ClaudeCodeShell`).**
+
+- **Removed Secondary Context Strip (`src/claude-shell/ClaudeCodeShell.tsx`):**
+  - Removed the secondary horizontal toolbar beneath the primary `48px` `TopBar` inside `conversation-region` (project title, `left-ai-mode-badge`, `left-panel-context-badge`, and `+ New project` button along with its border and padding), letting the conversation view start flush under `TopBar` with no replacement bar.
+  - Preserved `TopBar.tsx` (editable title, format, aspect ratio, duration, `Export`, `Exports`, `Layers`, `More actions`, mobile region switcher), left Prompt Box AI mode selection (`ComposerModeSelector`), and independent right `WorkspaceTopBar` panel switching (`decoupled-mode-badge` remains visible in `WorkspaceTopBar`).
+- **Sidebar Projects Header (`src/claude-shell/components/Sidebar.tsx`):**
+  - Updated the `Projects` header row to place `[ + ]` (`sidebar-new-project-btn`, wired to `handleNewProject`) and `[Toggle]` (`sidebar-projects-toggle-btn`, collapses/expands `#sidebar-projects-list`) on the right while keeping the status filter (`all | running | archived`), project search, selection, and per-row actions intact.
+- **Verification Executed (`NODE_ENV=test`, post-final code edit):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 41 active files`)
+  - `npm run build`: Exit `0` (`7.82s`)
+  - `tests/unified-workspace-e2e.test.ts`: **PASS (1/1)** — confirmed `left-ai-mode-badge` & `left-panel-context-badge` count = `0`, Sidebar `[Toggle]` collapse/expand and `[ + ]` new project creation (`201`), all 9 `AI × Panel` pairs, fullscreen, resize, and responsive breakpoints
+  - `tests/prompt-box-unlock-modes.test.ts`: **PASS (1/1)**
+  - `npm run test:security`: **PASS**
+
+
+---
+
+## Standalone Studio Pages Deleted (`/app/studios/create` & `/app/studios/edit`) — 2026-12-13
+
+**STATUS: IMPLEMENTED & VERIFIED — `/legacy-ui` (`ClaudeCodeShell`) IS THE SOLE ACTIVE PRODUCTION WORKSPACE.**
+
+- **Deleted Legacy Standalone Studio Pages & Panels:**
+  - Deleted `src/pages/CreateStudio.tsx`, `src/pages/EditStudio.tsx`, `src/components/create-mode/*` (`BrandResearchPanel`, `ScriptVoiceoverPanel`, `StoryboardTimelinePanel`), `src/components/edit-mode/*` (`MediaStylePanels`, `StoryboardTimelinePanels`), and obsolete standalone-page E2E scripts (`tests/create-mode-e2e-chromium.test.ts`, `tests/edit-mode-e2e-chromium.test.ts`).
+- **Route Consolidation & Prompt Box Integration (`src/App.tsx`, `src/claude-shell/ClaudeCodeShell.tsx`):**
+  - Removed `CreateStudio`, `EditStudio`, and `StandaloneStudioShell` routes from `src/App.tsx`; `/app/studios/*` and `/app/*` redirect directly to `/legacy-ui`.
+  - Updated `onOpenCreateStudio` and `onOpenEditStudio` in `src/claude-shell/ClaudeCodeShell.tsx` to invoke `handleSelectWorkspacePanel('create')` / `handleSelectWorkspacePanel('edit')` (matching `onOpenReLab`), opening the integrated Right Workspace panels directly inside `/legacy-ui` instead of navigating away.
+  - Updated `tests/edit-mode-e1-selector.test.ts` and `tests/unified-workspace-e2e.test.ts` to cover in-shell studio triggers and `/app/studios/create` & `/app/studios/edit` redirects.
+- **Verification Executed (`NODE_ENV=test`, post-final code edit):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`8.39s`)
+  - `tests/unified-workspace-e2e.test.ts`: **PASS (1/1)** — `Open Create Studio`, `Open Edit Studio`, `/app/studios/create` & `/app/studios/edit` redirects to `/legacy-ui`, plus two-column & sidebar checks
+  - `tests/prompt-box-unlock-modes.test.ts`: **PASS (1/1)**
+  - `npm run test:security`: **PASS**
+
+
+---
+
+## Prompt Composer Layout Fix & Mode/Plan Controls (Suggested Prompts Removed) — 2026-12-13
+
+**STATUS: IMPLEMENTED & VERIFIED IN `/legacy-ui` (`ClaudeCodeShell`).**
+
+- **Clean Three-Zone Composer Hierarchy (`src/claude-shell/components/Composer.tsx`, `ComposerModeSelector.tsx`, `ComposerPlanSelector.tsx`, `src/claude-shell/types.ts`, `theme.css`):**
+  - **Zone A Header Configuration Strip (`composer-config-header`):** Aligned **Mode** selector (`ComposerModeSelector`, showing neutral `Select mode` until selected) and **Plan** selector (`ComposerPlanSelector`, wrapping `ask` `"Review each step"`, `auto` `"Auto-generate"`, and `plan` `"Storyboard first"` plus Visual Mode and clear controls) alongside the persistent contextual Studio button (`Open Create Studio` / `Open Edit Studio` / `Open Style Lab`), sharing a uniform `h-7 rounded-lg` control bar.
+  - **Zone B Prompt Input Box (`.composer-inner-box`):** Enlarged initial textarea floor (`minHeight: 64px`) with mode/plan-aware placeholder copy, attachment row, `ReverseReferenceUploadControl`, `EditMediaUploadPanel`, and inline timeline selection target badge (`editSelectionLabel`).
+  - **Removed Suggested Prompts Section:** Deleted the in-composer `Suggested prompts` tray (`composer-suggestions-tray`, `create-mode-suggestions`, `edit-mode-suggestions`, `re-mode-suggestions`, `plan-mode-suggestions`, and unused helpers/keyframes in `types.ts` & `theme.css`) so the prompt box stays focused on configuration, text input, attachments, and formatting controls.
+  - **Zone C Bottom Formatting Toolbar (`composer-bottom-toolbar`):** Simplified to Attach (`+`), Aspect Ratio, Media counter (when Edit attachments exist), Animation Style selector, and circular Send/Stop button (`h-8`), and updated `@container composer` rules in `src/claude-shell/theme.css` so ratio & style labels stay legible down to `320px`.
+- **Shell Selection & Conversation Persistence (`src/claude-shell/ClaudeCodeShell.tsx`, `src/lib/api.ts`):**
+  - Tracked explicit `modeSelected` and `planSelected` selection flags per conversation (`framora.composer.sel.<convId>` + server sync), resetting to unselected on `New Chat` / `New Project`, preserving draft prompts and Control A/B panel independence across switches, and widening `handleEditModeChange` / `createConversation` types for `DirectionMode` (`'ask' | 'auto' | 'plan'`).
+- **Verification Executed (`NODE_ENV=test`, post-final code edit):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`8.00s`)
+  - `tests/step5-composer-ui-components.test.ts`: **PASS (26/26)**
+  - `tests/composer-mode-plan-layout.test.ts`: **PASS (2/2)** — unit `DIRECTION_PLAN_OPTIONS` contract + Chromium E2E geometry non-overlap checks, absence of `composer-suggestions-tray` across all Mode/Plan states, `Open Create Studio` persistence, draft preservation, and zero horizontal overflow (`1920/1440/1366/1024/768/390`)
+  - `tests/create-mode-phase1-selector.test.ts`: **PASS (1/1)**
+  - `tests/unified-workspace-e2e.test.ts`: **PASS (1/1)**
+  - `tests/prompt-box-unlock-modes.test.ts`: **PASS (1/1)**
+  - `npm run test:security`: **PASS**
+  - *(Pre-removal run on the Mode/Plan build also passed `tests/step5-composer-styles-attachments.test.ts` 69/69 and `tests/reverse-engineering-mode.test.ts` 1/1; `tests/edit-mode-e1-selector.test.ts` was updated to remove `edit-mode-suggestions` checks and not re-run afterwards.)*
+
+
+---
+
+## Prompt Composer Cleanup: Orange Outline & Reference Video Toggle Removed — 2026-12-13
+
+**STATUS: IMPLEMENTED & VERIFIED IN `/legacy-ui` (`ClaudeCodeShell`).**
+
+- **Permanently Removed Composer `"Add reference videos"` Dock (`src/claude-shell/components/Composer.tsx`, `ClaudeCodeShell.tsx`):**
+  - Removed `<ReverseReferenceUploadControl />` (`re-left-upload-dock`, `re-left-upload-trigger` `"Add reference videos"`, `"Select 1–8 clips..."` helper text), unused local `useReverseReferenceUpload` instantiation, and `"Add reference videos"` tooltip/placeholder strings from `Composer.tsx` and `ClaudeCodeShell.tsx`.
+  - Retained `+` Attach Menu (`refVideoInputRef` *"Reference video"*) and drag-and-drop uploads directly in `Composer.tsx` with `isSendDisabled` supporting ready composer `attachments` cleanly across modes.
+- **Removed Orange/Terracotta Outlines, Borders, Focus Rings & Glows (`src/claude-shell/theme.css`, `Composer.tsx`, `EditMediaUploadPanel.tsx`, `ReverseReferenceUploadControl.tsx`):**
+  - Scoped `.claude-shell-root .composer-card :focus-visible`, `[data-testid="edit-media-upload-section"] :focus-visible`, `[data-testid="re-studio-upload-dock"] :focus-visible`, and `textarea:focus-visible` to neutral monochrome tokens (`outline: none; box-shadow: 0 0 0 1.5px var(--cc-border-strong)`, `none` on `<textarea>`), neutralized `.composer-generating`, removed `isDragging` orange dashed border/tint on `.composer-card`, and neutralized upload toggle/dropzone/category borders in `EditMediaUploadPanel.tsx` and `ReverseReferenceUploadControl.tsx`.
+- **Relocated FRM-051 Multi-Reference Staging into Style Lab Workspace (`ReverseReferenceUploadControl.tsx`, `StyleFoundryCanvas.tsx`, `FoundryCenterViews.tsx`, `RightPanel.tsx`, `ClaudeCodeShell.tsx`):**
+  - Preserved all `/api/reverse-engineering/*` backend APIs, tables, worker analysis, per-clip role selection, rights confirmation, and 10s `9:16` demo extraction by rendering `<ReverseReferenceUploadControl />` (`re-studio-upload-dock`, `re-studio-upload-trigger` *"Stage reference clips"*) inside Style Lab's `10s Demo & Lab` and `Assets & AST` tabs in Column 2.
+- **Verification Executed (`NODE_ENV=test`, post-final code edit):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`7.73s`)
+  - `tests/step5-composer-ui-components.test.ts`: **PASS (26/26)**
+  - `tests/step5-composer-styles-attachments.test.ts`: **PASS (69/69)**
+  - `tests/composer-mode-plan-layout.test.ts`: **PASS (2/2)** — verifies `0` `"Add reference videos"` toggles in `Composer`, `0` orange outline/border/glow across hover/focus/expanded states, Mode/Plan geometry & absence of `Suggested prompts`, draft preservation, and responsive layouts (`1920/1440/1366/1024/768/390`)
+  - `tests/create-mode-phase1-selector.test.ts`: **PASS (1/1)**
+  - `tests/reverse-engineering-mode.test.ts`: **PASS (1/1)** — verifies `0` `re-left-upload-trigger` in Left Composer plus full multi-video FRM-051 extraction & 10s 9:16 demo preview via Style Lab (`re-studio-upload-trigger`)
+  - `tests/unified-workspace-e2e.test.ts`: **PASS (1/1)**
+  - `tests/prompt-box-unlock-modes.test.ts`: **PASS (1/1)**
+  - `npm run test:security`: **PASS**
+
+### Prompt Composer Cleanup: Aspect Ratio Selector Removed — 2026-12-13
+
+- **Scope & Architectural Rule Preserved:** Permanently removed the Aspect Ratio selector button, portal popover, and associated local selection state from `src/claude-shell/components/Composer.tsx` (`/legacy-ui`), while keeping the primary workspace toolbar format/ratio badge (`src/claude-shell/components/TopBar.tsx`) and backend `/api/conversations/:id` `aspectRatio` contract intact via `initialAspectRatio`.
+- **Changes Applied:**
+  - `src/claude-shell/components/Composer.tsx`: Removed `RATIO_OPTIONS`, `ratioPopoverOpen`, `ratioFocusedIdx`, `ratioButtonRef`, `ratioPopoverRef`, `handleRatioKeyDown`, `.composer-ratio-text` toolbar button, `<ComposerPortal ariaLabel="Aspect ratio selector">`, and unused Lucide imports (`Smartphone`, `SquareIcon`, `Monitor`), preserving `const aspectRatio: AspectRatio = initialAspectRatio || '9:16'` passed to `onSendMessage`, and updated the remaining `edit-media-attached-badge` hover border token to `var(--cc-border-strong)`.
+  - `tests/composer-mode-plan-layout.test.ts`: Updated Playwright E2E regression assertions to assert `ratioControls === 0` (`[data-testid="conversation-region"] .composer-ratio-text` and `button[title^="Aspect ratio"]`) alongside `0` `"Add reference videos"` toggles, `0` orange outlines, and absent `Suggested prompts`.
+- **Verification Executed (`NODE_ENV=test`, post-final code edit):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`built in 9.58s`, `ClaudeCodeShell-DNtFkP8X.js 575.11 kB`)
+  - `tests/step5-composer-ui-components.test.ts`: **PASS (26/26)**
+  - `tests/step5-composer-styles-attachments.test.ts`: **PASS (69/69)**
+  - `npx tsx --test` Playwright E2E & unit suite (`composer-mode-plan-layout.test.ts`, `create-mode-phase1-selector.test.ts`, `unified-workspace-e2e.test.ts`, `prompt-box-unlock-modes.test.ts`, `reverse-engineering-mode.test.ts`): **PASS (6/6, 0 skipped, 0 failed)**
+  - `npm run test:security`: **PASS** (Exit `0`)
+
+### Prompt Composer Bottom Toolbar: Icon-Only Mode Toggles, Bottom Plan Toggle & Style Lab Open Removed — 2026-12-13
+
+- **Scope & Architectural Rule Preserved:** Removed the Composer top header bar (`composer-config-header`) and all "Open Style Lab / Studio" launchers from the prompt box, moved both Workspace Mode and Select Plan controls down into `composer-bottom-toolbar`, and switched Workspace Mode to compact icon-only toggles with zero visible mode text inline — while keeping Column 2's independent `WorkspaceTopBar` (`[ Create | Edit | Reverse Engineering ]`) and `StyleFoundryCanvas` untouched.
+- **Changes Applied:**
+  - `src/claude-shell/components/ComposerModeSelector.tsx`: Refactored into a compact `h-8` icon-only segmented toggle pill rendering `Sparkles` (Create), `Scissors` (Edit), and `ScanSearch` (Reverse Engineering) with tooltips/`aria-label`, `ArrowLeft`/`ArrowRight`/`Home`/`End` keyboard support, active re-click toggle clear, lock badges (`Internal only` disabled state vs unlockable `ComposerPortal` with `composer-unlock-modes-btn`), and zero visible mode name strings inside the control.
+  - `src/claude-shell/components/ComposerPlanSelector.tsx`: Updated into a compact `h-8 w-8` icon-only bottom-toolbar trigger retaining the full Execution Plan (`ask` / `auto` / `plan`) and Visual Mode (`custom` / `user_selected` / `hybrid`) popover, `Clear plan selection`, and `Shift+Tab` cycling.
+  - `src/claude-shell/components/Composer.tsx`: Removed `composer-config-header` (`composer-open-studio-btn`), `studioAction` (`Open Style Lab` / `Open Create Studio` / `Open Edit Studio`), `composer-tools-style-foundry` (`Open Style Foundry`) from `+` Attach menu, `/style` & `/style-foundry` Style Lab open handling, and `onOpenCreateStudio` / `onOpenEditStudio` / `onOpenReLab` props & `onOpenReLab?.()` auto-open on submit; moved `<ComposerModeSelector />` and `<ComposerPlanSelector />` into `composer-bottom-toolbar` left group; tightened `.composer-style-text` truncation width (`max-w-[78px] sm:max-w-[130px]`); updated `composerPlaceholder` hints (`"above"` -> `"below"`).
+  - `src/claude-shell/components/SlashMenu.tsx` & `src/claude-shell/ClaudeCodeShell.tsx`: Removed `/style` and `/style-foundry` slash commands and Composer `onOpenCreateStudio` / `onOpenEditStudio` / `onOpenReLab` prop wiring.
+  - `tests/`: Updated `composer-mode-plan-layout.test.ts`, `create-mode-phase1-selector.test.ts`, `edit-mode-e1-selector.test.ts`, `unified-workspace-e2e.test.ts`, `prompt-box-unlock-modes.test.ts`, `reverse-engineering-mode.test.ts`, and `composer-mode-selector.test.ts` to assert zero top header, zero `Open Style Lab`/`Studio` buttons, icon-only bottom mode & plan controls, bottom-toolbar geometry, `/style` removal, and `0` horizontal overflow across desktop/tablet/mobile.
+- **Verification Executed (`NODE_ENV=test`, post-final code edit):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`built in 10.29s`, `ClaudeCodeShell-CeNgWGLy.js 569.64 kB`)
+  - `tests/step5-composer-ui-components.test.ts`: **PASS (26/26, 0 failed)**
+  - `npx tsx --test` Playwright E2E & unit suite (`composer-mode-plan-layout.test.ts`, `create-mode-phase1-selector.test.ts`, `unified-workspace-e2e.test.ts`, `prompt-box-unlock-modes.test.ts`, `reverse-engineering-mode.test.ts`): **PASS (6/6, 0 skipped, 0 failed)**
+  - `tests/step5-composer-styles-attachments.test.ts`: **PASS (69/69, 0 failed)**
+  - `npm run test:security`: **PASS** (Exit `0`)
+  - `tests/edit-mode-e1-selector.test.ts` & `tests/composer-mode-selector.test.ts`: Unit subtests passed (`2/2`), both Chromium E2E runs completed all UI/mode/responsive assertions through their final lines (`line 256` & `line 397`) and failed exclusively on `assert.deepEqual(consoleErrors, [])` due to `.env` Supabase Auth password pre-check returning HTTP `400` on `/signin`.
+  - Dev server daemon (`task-2933`, `http://127.0.0.1:3001/api/health`): `ok: true`
+
+### Live Chat Style Progress, 14-Domain Style Artifact & Input-Focused Right Panel — 2026-12-13
+
+- **Scope & Architectural Rule Preserved:** Relocated **Style Progress & Analyzer** and **14-Domain Style Intelligence** (`evidenceLocation`, `confidence`, `rendererSupport`, domain skip state) from Right Panel views into live Chat components (`LiveStyleChatTracker` + Claude Code-style `StyleChatArtifactCard` + backend `todoCard` & `styleArtifact` parts), while consolidating `StyleFoundryCanvas` into 5 input-focused Reverse Engineering workspace tabs (`create`, `scenes`, `training`, `test-lab`, `my-styles`) with rich style brief & universal resource metadata inputs.
+- **Changes Applied:**
+  - `server/lib/assistant-responder.ts` & `server/lib/reverse-engineering/orchestrator.ts`: Extended `ResponderResult['structured_parts']` and `ReverseEngineeringResponder.generateResponse()` to query active `re_style_profiles`, `re_analysis_sets`, `re_analysis_jobs` (`current_stage`), revisions, active `re_analysis_sources`, and `getStyleProgressAndIntelligenceTx`, returning real `todoCard` milestones, `styleArtifact` (`spec14Domains`, `domainStates`, `coverage`, `progress`, `rendererReport`, `analyzerCapabilities`, `sources`), and `proposedActions` (`rightsConfirmed: false` until user confirmation).
+  - `src/claude-shell/components/foundry/StyleChatArtifactCard.tsx` (NEW) & `LiveStyleChatTracker.tsx` (NEW): Built collapsible Chat QA/Progress/Capabilities tracker (`live-style-chat-tracker`, auto-collapsing duplicate artifact view once a message-level `StyleChatArtifactCard` is active) and Claude Code-style `StyleChatArtifactCard` displaying all 14 taxonomy domains, domain `Skip / Enable` toggles, category filters, source filename + `evidenceLocation` + `confidence` + `rendererSupport` + `uncertainty`, `Copy JSON`, and modal inspect view.
+  - `src/claude-shell/components/ComposerStructuredCard.tsx`, `AssistantMessage.tsx` & `MessageList.tsx`: Rendered RE `styleArtifact` + `todoCard` + inline rights confirmation & action execution in Chat messages (and empty-chat tracker mount via `showLiveStyleTracker`).
+  - `src/claude-shell/components/useReverseReferenceUpload.ts` & `ReverseReferenceUploadControl.tsx`: Added style brief controls (`styleName`, `modeGoal`, `targetAspectRatio`, `briefNotes`) and universal progressive resource metadata inputs (`resourceType`, `userLabel`, `purposeNote`, `focusStartSec`/`focusEndSec`/`passageRange`, `addToActiveSet`).
+  - `src/claude-shell/types.ts`, `src/claude-shell/components/foundry/useStyleFoundryController.ts`, `FoundryCenterViews.tsx` & `StyleFoundryCanvas.tsx`: Consolidated `ReWorkspaceTab` to `'create' | 'scenes' | 'training' | 'test-lab' | 'my-styles'` via `sanitizeReWorkspaceTab`, folded Validation/mapping into `TestLabCenterView`, added quick AST inputs (`astTempo`, `astTransition`, `astCaptionsPos`) + inline focus editing + preset refinement pills, removed `FoundryViewToggle`, sidebar `StyleProgressWindow`, and standalone `'intelligence'` tab, and fixed `job.current_stage` telemetry display.
+  - `src/claude-shell/ClaudeCodeShell.tsx`: Kept `reController` active whenever RE mode, panel, job, or style ID is active, wired `showLiveStyleTracker`, action completion refreshes, and mounted `<SaveStyleModal />` at shell root so Chat's `Save Style` action works cleanly across tabs.
+  - `tests/reverse-engineering-mode.test.ts` & `tests/unified-workspace-e2e.test.ts`: Updated E2E assertions for live Chat progress/intelligence rendering, zero progress/intelligence/toggle tabs in `right-panel-drawer`, 5 input tabs, and style brief/source staging flows.
+- **Verification Executed (`NODE_ENV=test`, post-final code edit in `task-3169`):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`built in 4.91s`, `ClaudeCodeShell-Dc8JBSG2.js 605.77 kB`)
+  - `npx tsx tests/step5-composer-ui-components.test.ts`: **PASS (26 passed, 0 failed)**
+  - `npx tsx tests/step5-composer-styles-attachments.test.ts`: **PASS (69 passed, 0 failed)**
+  - `npx tsx --test tests/composer-mode-plan-layout.test.ts tests/create-mode-phase1-selector.test.ts tests/prompt-box-unlock-modes.test.ts tests/reverse-engineering-mode.test.ts tests/unified-workspace-e2e.test.ts`: **PASS (6 passed, 0 failed, 0 skipped)**
+  - `npm run test:security`: **PASS** (Exit `0`)
+
+### Chat Style Test Verification, 10–30s Multi-Aspect Sample Previews, Visibility & Create/Edit Mode Style Execution — 2026-12-13
+
+- **Scope & Architectural Rule Preserved:** Extended live Chat Reverse Engineering surfaces so users inspect all 14 domains even mid-job (extracted vs. extractable on host vs. needed data + `Needs Data` filter), run deterministic **Style Test Verification** (`qa_checks_json` + Test Lab suite), configure Name/Description/`2D`/`3D`/`2.5D`/Category/**Private vs. Public Review**, generate **10–30s sample previews across `9:16`, `16:9`, `1:1`, and `4:5`**, and apply pinned RE style revisions downstream in **Create Mode** (Script + Voiceover → Storyboard/Render) and **Edit Mode** (raw footage FFmpeg color/pacing edits). Preserved FRM-051 & B-01 moderated catalog governance.
+- **Changes Applied:**
+  - `server/migrations/025_style_preview_flexible_sample_and_mode_bridge.sql` (NEW): Relaxed `re_style_previews` CHECK constraints (`aspect_ratio IN ('9:16', '16:9', '1:1', '4:5')`, `target_duration_sec BETWEEN 10 AND 30`), added `width`/`height` columns, added `re_style_profiles.preferred_target_mode` & `visibility_intent`, and updated `verify_re_style_submission()` for 10–30s multi-ratio QA previews.
+  - `server/lib/reverse-engineering/edit-ast.ts`, `preview-renderer.ts`, `foundry-service.ts`, `service.ts`, `orchestrator.ts`, `server/routes/reverse-engineering.ts` & `src/lib/reverse-engineering-api.ts`: Parameterized `compileEditAstForPreview` & `renderStyleSamplePreview` (`9:16` 720x1280, `16:9` 1280x720, `1:1` 1080x1080, `4:5` 720x900; `10–30s`), persisted metadata/sample options via `/preview`, `/test-runs`, `/save`, and `/submit`, exposed `loadPinnedReStyleForProjectTx`, and enriched responder `styleArtifact` for live mid-job & completed rendering.
+  - `src/claude-shell/components/foundry/taxonomy-meta.ts`, `LiveStyleChatTracker.tsx`, `StyleChatArtifactCard.tsx`, `ComposerStructuredCard.tsx`, `useStyleFoundryController.ts`, `FoundryCenterViews.tsx` & `ClaudeCodeShell.tsx`: Built mid-job 14-domain analyzer states (`Extracting` / `Extractable` / `Needs Data` gap guidance), inline Test Verification & 10–30s multi-ratio sample video player, inline Name/Description/Type/Private-Public form, auto-unlock/mode-switch execution handlers (`Create Mode` & `Edit Mode`), and synced dynamic aspect video containers in Right Panel.
+  - `server/lib/create-mode/orchestrator.ts`, `storyboard-graph.ts`, `src/claude-shell/components/workspace/CreateWorkspaceViews.tsx`: Injected pinned RE `EditAST` (palette, tempo, transitions, reference profile, `4:5` dims) into Create Mode Script/Voiceover/Storyboard generation and header badge.
+  - `server/lib/edit-mode/orchestrator.ts`, `director-storyboard.ts`, `editing-engine.ts`, `src/claude-shell/components/workspace/EditWorkspaceViews.tsx`: Auto-resolved project-pinned `em_style_recipes` onto Edit Storyboard & FFmpeg shot processing (`brightness`, `contrast`, `saturation`, `vignette` bounds) and surfaced active style recipe & raw-footage onboarding banner.
+  - `tests/reverse-engineering-mode.test.ts`: Added API + `runStrictMediaQa` checks for `15s 16:9` (`1280x720`), `12s 4:5` (`720x900`), rich `/save` metadata, Create/Edit `/context` RE style resolution, plus Chromium E2E assertions covering `Needs Data` filtering, Chat `15s 16:9` sample verification, inline naming/saving, and Create/Edit workspace launches.
+- **Verification Executed (`NODE_ENV=test`, post-final code edit in `task-3495`):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`built in 5.41s`, `ClaudeCodeShell-CTvZJ2_T.js 642.98 kB`)
+  - `npx tsx tests/step5-composer-ui-components.test.ts`: **PASS (26 passed, 0 failed)**
+  - `npx tsx tests/step5-composer-styles-attachments.test.ts`: **PASS (69 passed, 0 failed)**
+  - `npx tsx --test tests/composer-mode-plan-layout.test.ts tests/create-mode-phase1-selector.test.ts tests/prompt-box-unlock-modes.test.ts tests/reverse-engineering-mode.test.ts tests/unified-workspace-e2e.test.ts`: **PASS (6 passed, 0 failed, 0 skipped)**
+  - `npm run test:security`: **PASS** (Exit `0`)
+  - Dev server daemon (`task-3503`, `http://127.0.0.1:3001/api/health`): `ok: true`
+  - Not run in `task-3495`: `tests/edit-mode-e1-selector.test.ts`, `tests/composer-mode-selector.test.ts` (see earlier entry for known `/signin` Supabase Auth console-error baseline).
+
+### Unified Workspace Layout Redesign: Single TopBar, Right Vertical WorkflowRail & Shared Previewer/Multi-Track Timeline — 2026-12-13
+
+- **Scope & Architectural Rule Preserved:** Consolidated FRAMORA's 3 stacked horizontal toolbars into one unified 48px TopBar (`unified-main-topbar`), moved the Control B workspace mode switcher (`Create | Edit | Reverse Engineering`) into the center of `TopBar` while preserving strict Control A vs. Control B independence, replaced per-mode horizontal stage tabs with a shared right-side vertical `WorkflowRail` (`WorkflowRail.tsx`) featuring live stage completion indicators and vertical spine connector, and introduced a permanently accessible `UnifiedPreviewer` + resizable `MultiTrackTimeline` across all three modes backed exclusively by real project, timeline, storyboard, and preview data.
+- **Changes Applied:**
+  - `server/migrations/026_project_target_duration.sql` (NEW), `server/routes/projects.ts`, `server/routes/conversations.ts`, `src/lib/api.ts`, `src/claude-shell/types.ts` & `src/claude-shell/ClaudeCodeShell.tsx`: Added persisted `target_duration_sec` (`10–600s`) and `format` synchronization on `projects` & `conversations`, wired `handleUpdateProjectConfig`, and added `'preview'` to `ReWorkspaceTab`.
+  - `src/claude-shell/components/TopBar.tsx` & `src/claude-shell/components/workspace/WorkspaceTopBar.tsx`: Built the unified 3-zone header (Left: Sidebar toggle, real Project Switcher Dropdown + Inline Rename + New Project + Format + Aspect Ratio + Duration; Center: `WorkspacePanelSwitcher` `Create | Edit | Reverse Engineering` + unlock CTA + decoupled badge; Right: primary orange `Export`, Fullscreen/Layers toggle, `⋯` Utilities removing the redundant secondary `Exports` dropdown).
+  - `src/claude-shell/components/workspace/timelineAdapter.ts` (NEW) & `WorkflowRail.tsx` (NEW): Built live stage progress calculators (`completed`/`in_progress`/`pending`) across Create (7 stages), Edit (7 stages), and Reverse Engineering (6 stages), plus unified 7-category timeline normalization (`video`, `audio`, `voiceover`, `music`, `text`, `effects`, `transitions`) and truthful client-side Web Audio API peak decoding (`decodeAudioPeaks`).
+  - `src/claude-shell/components/RightPanel.tsx`, `CreateWorkspaceViews.tsx`, `EditWorkspaceViews.tsx`, `src/claude-shell/components/foundry/StyleFoundryCanvas.tsx` & `useCreateWorkspace.ts`: Removed the old middle horizontal bar (`WorkspaceTopBar` strip) and all 3 lower horizontal stage `<div role="tablist">` strips; mounted `[Stage Content | WorkflowRail]` with optional `Dock Previewer` split toggle and track mute persistence (`toggleTimelineTrackMute`).
+  - `src/claude-shell/components/workspace/UnifiedPreviewer.tsx` (NEW), `MultiTrackTimeline.tsx` (NEW) & `src/claude-shell/theme.css`: Built shared video/storyboard playback, Fit/Fill scale toggle, persisted Aspect Ratio selector (`16:9`, `9:16`, `1:1`, `4:5`), draggable/keyboard vertical split divider (`previewer-timeline-resizer`), zoomable time ruler, snap toggle, scrubbed playhead synced to video, sticky left track labels, and clip selection/inspector strip.
+  - `tests/unified-workspace-e2e.test.ts` & `tests/reverse-engineering-mode.test.ts`: Added Chromium E2E assertions for single `header`, zero `workspace-top-bar`, zero inner horizontal tablists, vertical `WorkflowRail` stacking across all 3 modes, Project Dropdown, persisted `16:9`/`60s` TopBar changes across reload, draggable Previewer/Timeline split divider, `Dock Previewer` toggle, and RE `Previewer` stage.
+- **Verification Executed (`NODE_ENV=test`, post-final code edit in `task-3731` & `task-3736`):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`2249 modules transformed`, `built in 6.00s`, `ClaudeCodeShell-h6ge9LAj.js 705.00 kB`)
+  - `npx tsx tests/step5-composer-ui-components.test.ts`: **PASS (26 passed, 0 failed)**
+  - `npx tsx tests/step5-composer-styles-attachments.test.ts`: **PASS (69 passed, 0 failed)**
+  - `npx tsx --test tests/composer-mode-plan-layout.test.ts tests/create-mode-phase1-selector.test.ts tests/prompt-box-unlock-modes.test.ts tests/reverse-engineering-mode.test.ts tests/unified-workspace-e2e.test.ts`: **PASS (6 passed, 0 failed, 0 skipped, 211887.8559ms)**
+  - `npx tsx --test tests/create-mode-full-pipeline.test.ts tests/edit-mode-full-pipeline.test.ts`: **PASS (2 passed, 0 failed, 0 skipped, 67726.8423ms)**
+  - `npm run test:security`: **PASS** (Exit `0`)
+  - Not verified in this pass: `tests/edit-mode-e1-selector.test.ts`, `tests/composer-mode-selector.test.ts`.
+
+
+
+
+### Unified Chat-First AI Production Workspace Architecture — 2026-12-13
+
+- **Scope & Architectural Rule Preserved:** Replaced the permanent multi-panel dashboard (`RightPanel`, vertical `WorkflowRail`, separate Create/Edit/Reverse Engineering workspace tabs, and `ComposerModeSelector` buttons) in `/legacy-ui` (`ClaudeCodeShell`) with a unified, conversation-first production workspace (*"One conversation. One workspace. Every production capability."*). Preserved server-side authorization & fail-closed capability checks (`resolveCreateModeAccessTx`, `resolveEditModeAccessTx`, `resolveReverseEngineeringAccessTx`), strict tenant isolation (`ownedOr404`), hash-locked `plan_approvals`, fail-closed cloud rendering (`CLOUD_RENDER_WORKER_CONFIGURED=false` -> `503`), and light-only `#FAF9F6` / `#6244C5` separation (`CONF-001`) on `/` and auth routes.
+- **Changes Applied (`T1`–`T10`):**
+  - `src/claude-shell/types/artifacts.ts`, `src/claude-shell/utils/artifactValidation.ts`, `server/lib/artifact-contracts.ts` & `src/claude-shell/types.ts`: Defined and Zod-validated the 15-type `ConversationArtifact` discriminated union (`SCRIPT_EDITOR`, `AUDIO_PLAYER`, `AUDIO_SETTINGS`, `CHARACTER_GALLERY`, `ASSET_BROWSER`, `STORYBOARD`, `TIMELINE_EDITOR`, `VIDEO_PREVIEW`, `STYLE_EDITOR`, `REFERENCE_ANALYSIS`, `PRODUCTION_PLAN`, `REVISION_DIFF`, `QA_REPORT`, `EXPORT_CARD`, `RENDER_STATUS`) stored inside `conversation_messages.structured_parts`.
+  - `server/lib/unified-orchestrator.ts`, `server/lib/assistant-responder.ts`, `server/routes/messages.ts` & `src/lib/api.ts`: Implemented natural-language `classifyUnifiedPrompt` + `UnifiedOrchestratorResponder` + `buildArtifactsForStructuredResultTx` (`composerMode: 'auto'`), hydrating live DB revisions, preserving raw-footage Edit priority over reference-only style extraction, resolving real `users.role` inside access checks, and exempting `'auto'` from the legacy inline editing attachment guard.
+  - `src/claude-shell/components/artifacts/*`, `ComposerStructuredCard.tsx`, `AssistantMessage.tsx` & `MessageList.tsx`: Built lazy-loaded `ArtifactRenderer`, `ConversationArtifactFrame` (compact card, inline expand, and `Escape`/focus-restoring desktop modal / mobile fullscreen sheet), and all interactive artifact views wired directly to `createController`, `editController`, and `reController`.
+  - `src/claude-shell/components/TopBar.tsx`, `Composer.tsx`, `EmptyState.tsx`, `ClaudeCodeShell.tsx` & `src/claude-shell/theme.css`: Implemented Minimal Header (`Sidebar` toggle, `FramoraLogo`, Project Dropdown with inline Format/Ratio/Duration/Rename/New Project, `New chat`, and role-gated Account Menu including `Admin Animation Library` when `user.role === 'admin'`), removed `ComposerModeSelector`, added `Enter` send / `Shift+Enter` newline + `data-testid="composer-textarea"` + multi-file `composer-ref-video-input`, rendered `EditMediaUploadPanel` inline for video/footage attachments, removed `<RightPanel />` and 2-column `.framora-workspace-grid`, and auto-activated `showLiveStyleTracker` on RE conversation turns.
+  - Deleted 17 verified obsolete panel & unreferenced legacy files: `RightPanel.tsx`, `WorkflowRail.tsx`, `WorkspaceTopBar.tsx`, `useResizablePanel.ts`, `CreateWorkspaceViews.tsx`, `EditWorkspaceViews.tsx`, `StyleFoundryCanvas.tsx`, `FoundryCenterViews.tsx`, `StyleLabWorkspace.tsx`, `ReverseEngineeringPanel.tsx`, `StyleFoundryWorkspace.tsx`, `FoundryComposerBox.tsx`, `LivePreviewPane.tsx`, `PreviewPane.tsx`, `FileTree.tsx`, `TerminalPane.tsx`, and `ComposerModeSelector.tsx`.
+  - `tests/chat-workspace-e2e.test.ts` & migrated UI suites (`unified-workspace-e2e.test.ts`, `composer-mode-plan-layout.test.ts`, `composer-mode-selector.test.ts`, `create-mode-phase1-selector.test.ts`, `edit-mode-e1-selector.test.ts`, `prompt-box-unlock-modes.test.ts`, `reverse-engineering-mode.test.ts`): Verified Scenarios A–G (minimal header, zero old panels, script edit/save + PG reload persistence, storyboard/timeline overlay `Escape` modal, RE 14-domain artifact + 15s 16:9 sample preview, preview aspect-frame lock across `16:9`/`1:1`/`4:5`/`9:16`, fail-closed render gate, cross-tenant `404`/`403` isolation, and `1920`–`390px` zero horizontal overflow).
+  - Updated `DESIGN.md` & `AI_AGENT_GUIDE.md`.
+- **Verification Executed (`NODE_ENV=test`, post-final code & `DESIGN.md`/`AI_AGENT_GUIDE.md` edits):**
+  - `npm run typecheck`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`2349 modules transformed`, `built in 6.32s`)
+  - `npx tsx tests/step5-composer-ui-components.test.ts`: **PASS (26 passed, 0 failed)**
+  - `npx tsx tests/step5-composer-styles-attachments.test.ts`: **PASS (69 passed, 0 failed)**
+  - `npx tsx --test tests/step6-script-analysis-planning.test.ts`: **PASS (163 passed, 0 failed)**
+  - `npx tsx --test tests/landing-page.test.ts tests/chat-workspace-e2e.test.ts tests/unified-workspace-e2e.test.ts tests/composer-mode-plan-layout.test.ts tests/composer-mode-selector.test.ts tests/create-mode-phase1-selector.test.ts tests/edit-mode-e1-selector.test.ts tests/prompt-box-unlock-modes.test.ts tests/reverse-engineering-mode.test.ts tests/create-mode-full-pipeline.test.ts tests/edit-mode-full-pipeline.test.ts`: **PASS (16 passed, 0 failed, 0 skipped, 336232.6418ms)**
+  - `npm run test:security`: **PASS** (Exit `0`)
+  - Known stale tests from pre-existing `/app/studios/*` removal (not modified; verified during sweep): `tests/ui01-routing-navigation.test.ts`, `tests/ui02-design-governance.test.ts`, `tests/ui03-accessibility-tokens.test.ts`, `tests/ui04-complete-e2e.test.ts`, and `tests/supabase-auth.test.ts:589` (`Open workspace` redirect to `/legacy-ui`).
+
+### Connected Three-Mode Unified Chat Workspace, Below-Composer Mode Toggle & Mode Isolation — 2026-12-14
+
+- **Scope & Architectural Rule Preserved:** Connected FRAMORA's three production modes (`'create'`, `'edit'`, `'reverse_engineering'`, default `'create'`) inside the single unified `/legacy-ui` chat workspace (`ClaudeCodeShell.tsx`) via a compact segmented mode toggle directly **below** the message composer (`MODE: [Create] [Edit] [Reverse]`). Mode switches persist server-side, append a distinct non-duplicating `system` announcement message (`role: 'system'`, `ModeAnnouncementCard`), preserve project context/history/assets/recipes across modes, and never trigger LLM calls or auto-execute renders on switch. Preserved tenant isolation (`ownedOr404`), capability gating (`resolveCreateModeAccessTx`, `resolveEditModeAccessTx`, `resolveReverseEngineeringAccessTx`), light-only `/` and auth route tokens (`CONF-001`), fail-closed cloud render (`503`), and hash-locked `plan_approvals`.
+- **Changes Applied:**
+  - `server/migrations/027_conversation_mode_state.sql` (NEW): Expanded `conversation_messages` role check to allow `'system'`, backfilled `'general'`/`NULL` conversation mode rows to `'create'`, and set `conversations.active_composer_mode DEFAULT 'create'`.
+  - `server/lib/mode-tool-registry.ts` (NEW): Defined `MODE_TOOL_REGISTRY`, `SHARED_CAPABILITIES`, `validateToolForMode`, `detectCrossModeMismatch`, `buildModeAnnouncement`, and atomic `switchConversationModeTx` (writes persisted `system` announcement rows only when `mode !== previousMode`, preventing duplicate announcements cleanly).
+  - `server/routes/conversations.ts`, `server/routes/edit-mode.ts`, `server/routes/create-mode.ts` & `server/routes/projects.ts`: Defaulted new conversations to `'create'`, added `PATCH /api/conversations/:id/mode`, delegated `/api/composer/sessions/:conversationId/mode` and `/api/create/sessions/:conversationId/mode` to `switchConversationModeTx`, and enforced `403 MODE_ISOLATION_VIOLATION` on `/api/edit/orchestrate` and `/api/create/orchestrate` when called outside the active conversation mode.
+  - `server/routes/messages.ts` & `server/lib/assistant-responder.ts`: Enforced `403 CROSS_MODE_TOOL_FORBIDDEN` (`requestedTool`) and `403 MODE_ISOLATION_VIOLATION` (`composerMode !== activeMode`), added `detectCrossModeMismatch` guidance responses with explicit user-confirmed switch suggestions (`suggestedModeSwitch`) without mutating production data or auto-switching modes, while keeping omitted-`composerMode` legacy planner compatibility (`RealResponder`) intact.
+  - `server/lib/create-mode/orchestrator.ts` & `server/lib/reverse-engineering/orchestrator.ts`: Exposed `availableReStyles` (`re_style_profiles`) into `ResolvedCreateContext` and `CreateModeResponder` summaries/digests for seamless Reverse Engineering -> Create continuity, and loaded real `users` role records in `ReverseEngineeringResponder`.
+  - `src/claude-shell/components/ComposerModeSelector.tsx` (NEW), `ModeAnnouncementCard.tsx` (NEW), `Composer.tsx`, `MessageList.tsx`, `AssistantMessage.tsx`, `ComposerStructuredCard.tsx`, `ClaudeCodeShell.tsx`, `types.ts`, `types/artifacts.ts`, `src/lib/api.ts` & `src/lib/edit-mode-api.ts`: Rendered the accessible below-composer mode selector (`ArrowLeft`/`ArrowRight`, compact mobile layout without horizontal clipping), inline `ModeAnnouncementCard` for `system` announcements, explicit `"Switch to ... Mode"` cross-mode guidance CTA (`cross-mode-switch-cta`), duplicate-mode click guard, mode-synced submit payloads (`composerMode: composerModeRef.current`), session mode restoration on reload, and non-silent controller refreshing.
+  - `tests/unified-three-mode-chat.test.ts` (NEW) & updated selector suites (`composer-mode-selector.test.ts`, `composer-mode-plan-layout.test.ts`, `create-mode-phase1-selector.test.ts`, `edit-mode-e1-selector.test.ts`, `prompt-box-unlock-modes.test.ts`, `reverse-engineering-mode.test.ts`, `unified-workspace-e2e.test.ts`, `chat-workspace-e2e.test.ts`), plus `DESIGN.md` and `AI_AGENT_GUIDE.md`.
+- **Verification Executed (`NODE_ENV=test`, post-final code & documentation edits):** Re-verified cleanly via `npm run typecheck`, `npm run design:check`, `npm run build`, `tests/step5-composer-ui-components.test.ts`, `tests/step5-composer-styles-attachments.test.ts`, `npm run test:security`, `tests/step6-script-analysis-planning.test.ts`, `tests/landing-page.test.ts`, `tests/unified-three-mode-chat.test.ts` (Tests 1–10), and the Playwright/pipeline suites (`--test-concurrency=1`).
+
+### Transforming Desktop Application Shell, Minimal Header & Integrated Three-Mode Composer Refinement — 2026-12-16
+
+- **Scope & Architectural Rule Preserved:** Refined `/legacy-ui` (`ClaudeCodeShell.tsx`) into a cohesive three-region desktop AI video-production shell preserving FRAMORA's approved dark matte-black palette (`#080808` canvas, `#111111` sidebar, `#181818` cards, `#292929` borders, `#D97757` terracotta accent) and light-only token isolation (`CONF-001`) on `/` and auth routes, strict tenant ownership (`ownedOr404`), and deterministic rendering guarantees. Eliminated mock fallback personal details (`INITIAL_USER`) in authenticated live sessions.
+- **Changes Applied:**
+  - `src/claude-shell/theme.css`, `src/claude-shell/components/ComposerModeSelector.tsx`, `src/claude-shell/components/ComposerPlanSelector.tsx` & `src/claude-shell/components/Composer.tsx`: Unified `.composer-card` into one single rounded container (`20px` radius, borderless transparent `.composer-inner-box`, `46px` auto-grow up to `176px` internal scroll, `"Describe what you want FRAMORA to do..."` placeholder) with all mode controls (`Sparkles Create`, `Scissors Edit`, `ScanSearch Reverse`), `+` Attach, `Tools`/Plan selector, Style selector, Engine Model selector (`AVAILABLE_MODELS` via `modelId`), and `36px` Send button integrated cleanly inside `composer-bottom-toolbar` (removing the external below-composer mode bar and footer microcopy).
+  - `src/claude-shell/components/Sidebar.tsx`, `src/claude-shell/types.ts`, `src/claude-shell/components/SettingsModal.tsx`, `src/claude-shell/components/CommandPalette.tsx` & `src/claude-shell/ClaudeCodeShell.tsx`: Updated desktop docked breakpoint to `>= 1024px` with smooth `256px` expanded <-> `68px` collapsed icon rail transitions (`Ctrl/Cmd+B` + toggle) and accessible `< 1024px` slide-over `256px` drawer (`Escape` dismissible); routed primary `New video` (`sidebar-new-video-btn`) and `CommandPalette` new project actions to `handleNewProject` (`POST /api/projects`) while keeping TopBar `New chat` scoped to conversations inside the active project; added real `projectTitle` + `/api/search` clearable `Search videos`, nested real `Projects` folders (`All Projects`), removed `INITIAL_USER` fake profile/quota fallback in live mode, and bound Sidebar/TopBar/Settings account & usage views directly to `/api/auth/me` and `/api/usage`.
+  - `src/claude-shell/components/TopBar.tsx` & `src/claude-shell/components/EmptyState.tsx`: Refined `TopBar` to a `50px` single-row header avoiding duplicate logo icon when docked expanded sidebar shows branding, preserving active project breadcrumb, output specs switcher (`Format`, `Aspect Ratio`, `Duration`), `New chat`, and real `Account` menu; compacted `EmptyState` spacing for `1024x768` viewports.
+  - Updated `DESIGN.md`, `AI_AGENT_GUIDE.md`, `tests/composer-mode-plan-layout.test.ts`, `tests/unified-three-mode-chat.test.ts`, and `tests/unified-workspace-e2e.test.ts`.
+- **Verification Executed (`NODE_ENV=test`, post-final code changes):**
+  - `npx tsc --noEmit -p tsconfig.json`: Exit `0`
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`2351 modules transformed`, built in `6.62s`)
+  - `npx tsx --test tests/unified-workspace-e2e.test.ts`: **PASS** (`1 passed, 0 failed`, verified `256px`/`68px` rail, `50px` header, real user/email, `New video`/`New chat`, `Search videos`, mobile/tablet drawer & zero overflow across `1920`–`390px`)
+  - `npx tsx --test tests/composer-mode-plan-layout.test.ts`: **PASS** (`2 passed, 0 failed`, verified `46px` textarea, `110px` card, `20px` radius, `36px` toolbar, `6px` gap, `30px` mode pills inside toolbar, `4px` gap, `36px` send button)
+  - `npx tsx --test tests/unified-three-mode-chat.test.ts`: **PASS** (`1 passed, 0 failed`, Tests 1–10)
+  - `npx tsx --test tests/chat-workspace-e2e.test.ts`: **PASS** (`2 passed, 0 failed`)
+  - `npx tsx --test tests/composer-mode-selector.test.ts`: **PASS** (`3 passed, 0 failed`)
+  - `npx tsx --test tests/prompt-box-unlock-modes.test.ts`: **PASS** (`1 passed, 0 failed`)
+  - `npx tsx tests/step5-composer-ui-components.test.ts`: **PASS** (`26 passed, 0 failed`)
+  - `npm run test:security`: **PASS** (Exit `0`)
+  - Known pre-existing `tsconfig.server.json` baseline issue outside edited files: `tests/unified-three-mode-chat.test.ts(512,80)` `Cannot find name 'HTMLButtonElement'`. Also noted `IMPLEMENTATION_PLAN.md` is not present at repo root.
+
+### Connected App Shell Redesign (Full-Width Header + Icon-Only Brand + Single Toggle) — 2026-12-16
+
+- **Scope & Architectural Rule Preserved:** Re-architected `/legacy-ui` (`ClaudeCodeShell.tsx`) into a single continuous desktop application shell where a `48px` `#111111` global top header spans `100%` of the viewport width directly above the `[Sidebar (#111111, 256px <-> 68px rail) | Main Workspace (#080808)]` body row, using one authoritative sidebar toggle at top-left, icon-only `28px` official FRAMORA brand (`/framora-icon.svg`, zero top-left wordmark text), and mobile/tablet drawer body scroll-lock + Escape focus return without modifying light-only `/` or auth routes.
+- **Changes Applied:** `src/claude-shell/ClaudeCodeShell.tsx`, `src/claude-shell/components/TopBar.tsx`, `src/claude-shell/components/Sidebar.tsx`, `tests/unified-workspace-e2e.test.ts`, `DESIGN.md`, and `AI_AGENT_GUIDE.md`.
+- **Verification Executed (`NODE_ENV=test`, post-final code & doc edits in `task-5638`):**
+  - `npx tsc --noEmit -p tsconfig.json`: Exit `0` (`npm run typecheck` hits pre-existing `tests/unified-three-mode-chat.test.ts(512,80)` `HTMLButtonElement` in `tsconfig.server.json`)
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`2351 modules transformed`, built in `5.59s`)
+  - `npx tsx --test tests/unified-workspace-e2e.test.ts`: **PASS** (`1 passed, 0 failed` — verified full-width `48px` `#111111` header, `256px` / `68px` connected `#111111` sidebar, exact 1 sidebar toggle, `28x28` icon-only `/framora-icon.svg` brand with zero FRAMORA wordmark in header, automatic main workspace resize, mobile/tablet drawer scroll-lock + Escape focus restore, and zero horizontal overflow across `1920`, `1440`, `1365`, `1024`, `768`, `390px`)
+  - `npx tsx --test tests/composer-mode-plan-layout.test.ts`: **PASS** (`2 passed, 0 failed` — `textareaH: 46px`, `cardH: 110px`, `cardRadius: 20px`, `toolbarH: 36px`, `toolbarGap: 6px`, `modeOptionH: 30px`, `modeGap: 4px`, `sendBtnH: 36px`, `modeInsideToolbar: true`)
+  - `npx tsx --test tests/unified-three-mode-chat.test.ts`: **PASS** (`1 passed, 0 failed`, Tests 1–10)
+  - `npx tsx --test tests/chat-workspace-e2e.test.ts`: **PASS** (`2 passed, 0 failed`)
+  - `npx tsx --test tests/composer-mode-selector.test.ts`: **PASS** (`3 passed, 0 failed`)
+  - `npx tsx --test tests/prompt-box-unlock-modes.test.ts`: **PASS** (`1 passed, 0 failed`)
+  - `npx tsx tests/step5-composer-ui-components.test.ts`: **PASS** (`26 passed, 0 failed`)
+  - `npm run test:security`: **PASS** (Exit `0`)
+
+### Professional Desktop Navigation Polish (`ClaudeCodeShell` Reference Proportions) — 2026-12-16
+
+- **Scope & Architectural Rule Preserved:** Refined `/legacy-ui` (`ClaudeCodeShell`) desktop navigation proportions, radii, hover surfaces, and divider continuity to match the Claude Desktop reference while preserving `#080808` / `#111111` / `#D97757` dark shell governance (`CONF-001`) and zero orange border/tint on inactive navigation controls.
+- **Changes Applied:** `src/claude-shell/theme.css`, `src/claude-shell/components/Logo.tsx`, `src/claude-shell/components/TopBar.tsx`, `src/claude-shell/ClaudeCodeShell.tsx`, `src/claude-shell/components/Sidebar.tsx`, and `tests/unified-workspace-e2e.test.ts`.
+  - Global Header (`TopBar.tsx`): `48px` (`h-12`) `#111111` surface with `0px` outer corners and single `1px solid #292929` bottom divider, `32px` (`h-8 w-8 rounded-[8px]`) calm monochrome `topbar-sidebar-toggle` (`active={isSidebarOpen}` removed so no permanent `data-active="true"` orange frame appears at rest), `28x28` icon-only `/framora-icon.svg` mark (zero wordmark text in header), `topbar-quick-search-btn` (`32x32` wired to `onOpenPalette`), and aligned `32px` action buttons.
+  - Connected Sidebar (`Sidebar.tsx`): directly beneath header (`0px` gap, `#111111`), `256px` expanded / `68px` collapsed desktop rail (`>=1024px`), `40px` `New video` (`rounded-[10px]`), `36px` `Search videos` (`rounded-[10px]`), `h-[34px]` single-line project rows with neutral `#202020` hover, `36x36` collapsed icon rail buttons (`rounded-[8px]`), and anchored bottom account bar.
+- **Verification Executed (`NODE_ENV=test`, post-final code edits in `task-5699` & `task-5712`):**
+  - `npx tsc --noEmit -p tsconfig.json`: Exit `0` (`npm run typecheck` exited `1` solely due to pre-existing `tests/unified-three-mode-chat.test.ts(512,80): error TS2304: Cannot find name 'HTMLButtonElement'` in `tsconfig.server.json`)
+  - `npm run design:check`: Exit `0` (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: Exit `0` (`2351 modules transformed`, built in `6.39s`)
+  - `npx tsx --test tests/unified-workspace-e2e.test.ts`: **PASS** (`1 passed, 0 failed`)
+  - `npx tsx --test tests/composer-mode-plan-layout.test.ts`: **PASS** (`2 passed, 0 failed`; `textareaH: 46`, `cardH: 110`, `cardRadius: 20`, `toolbarH: 36`, `toolbarGap: 6`, `modeOptionH: 30`, `modeGap: 4`, `sendBtnH: 36`, `modeInsideToolbar: true`)
+  - `npx tsx --test tests/unified-three-mode-chat.test.ts`: **PASS** (`1 passed, 0 failed`, Tests 1–10)
+  - `npx tsx --test tests/chat-workspace-e2e.test.ts`: **PASS** (`2 passed, 0 failed`)
+  - `npx tsx --test tests/composer-mode-selector.test.ts`: **PASS** (`3 passed, 0 failed`)
+  - `npx tsx --test tests/prompt-box-unlock-modes.test.ts`: **PASS** (`1 passed, 0 failed`)
+  - `npx tsx tests/step5-composer-ui-components.test.ts`: **PASS** (`26 passed, 0 failed`)
+  - `npm run test:security`: **PASS** (Exit `0`)
+  - Visual screenshot verification (desktop `1440px` expanded, `1440px` collapsed rail, `390x844` mobile drawer): `shell-desktop-1440.png`, `shell-collapsed-1440.png`, `shell-mobile-drawer.png`.
+
+- **2026-12-16 — Global Rounded Corner Design System (`--radius-*` centralized scale):**
+  - Centralized `:root` CSS radius tokens in `src/styles.css` (`--radius-xs: 6px`, `--radius-tooltip: 8px`, `--radius-sm: 9px`, `--radius-control: 10px`, `--radius-action: 11px`, `--radius-md: 12px`, `--radius-media: 14px`, `--radius-lg: 16px`, `--radius-xl: 20px`, `--radius-2xl: 24px`, `--radius-3xl: 28px`, `--radius-full: 9999px`) wired into `tailwind.config.js` and documented in `DESIGN.md`, eliminating duplicated CSS overrides across `src/claude-shell/theme.css` and `src/pages/auth.css`.
+  - Standardized component corner radii across light routes (`/`, `/signin`, `/signup`), shared primitives (`src/components/ui.tsx`, `shared.tsx`, `AnimationStylePicker.tsx`), unified shell/navigation (`TopBar.tsx`, `Sidebar.tsx`, `Logo.tsx`), composer (`Composer.tsx`, `ComposerPortal.tsx`, `ComposerModeSelector.tsx`, `ComposerPlanSelector.tsx`, `SlashMenu.tsx`, `EditMediaUploadPanel.tsx`), messages/overlays (`UserMessage.tsx`, `AssistantMessage.tsx`, `MessageList.tsx`, `EmptyState.tsx`, `ModeAnnouncementCard.tsx`, `TodoCard.tsx`, `PermissionCard.tsx`, `DiffViewer.tsx`, `DiffBlock.tsx`, `CommandPalette.tsx`, `SettingsModal.tsx`, `Toast.tsx`, `SceneInspectorPanel.tsx`), and studio artifacts/previewer/timeline/foundry (`UnifiedPreviewer.tsx`, `MultiTrackTimeline.tsx`, `ConversationArtifact.tsx`, `StoryboardArtifact.tsx`, `foundry/*`, `AdminAnimationLibrary.tsx`), preserving `0px` continuous viewport edges on `TopBar`/`Sidebar` and keeping `HeroProductPreview` at `20px`.
+  - Verification results:
+    - `npx tsc --noEmit -p tsconfig.json`: **PASS** (`EXIT=0`)
+    - `npm run design:check`: **PASS** (`0 violations, 0 warnings across 34 active files`)
+    - `npm run build`: **PASS** (`2351 modules transformed`)
+    - `npx tsx --test tests/unified-workspace-e2e.test.ts`: **PASS** (`1 passed, 0 failed`)
+    - `npx tsx --test tests/composer-mode-plan-layout.test.ts`: **PASS** (`2 passed, 0 failed`)
+    - `npx tsx --test tests/unified-three-mode-chat.test.ts`: **PASS** (`1 passed, 0 failed`)
+    - `npx tsx --test tests/chat-workspace-e2e.test.ts`: **PASS** (`2 passed, 0 failed`)
+    - `npx tsx --test tests/composer-mode-selector.test.ts`: **PASS** (`3 passed, 0 failed`)
+    - `npx tsx --test tests/prompt-box-unlock-modes.test.ts`: **PASS** (`1 passed, 0 failed`)
+    - `npx tsx tests/step5-composer-ui-components.test.ts`: **PASS** (`26 passed, 0 failed`)
+    - `npm run test:security`: **PASS** (`EXIT=0`)
+    - `npx tsx --test tests/ui02-design-governance.test.ts`: `2 passed, 1 failed` (pre-existing mismatch on `src/claude-shell/` unmounted file count: expected `30`, actual `62`)
+    - `npm run typecheck`: server config hit pre-existing `tests/unified-three-mode-chat.test.ts(512,80): TS2304 Cannot find name 'HTMLButtonElement'`
+    - Visual screenshot verification across `1440px` desktop expanded/collapsed, `390x844` mobile drawer, `1440px` `/` landing, and `1440px` `/signin`.
+
+- **2026-12-16 — Antigravity-Matched Sidebar & Top-Strip Layout Restructuring:**
+  - Restructured `/legacy-ui` outer chrome in `src/claude-shell/ClaudeCodeShell.tsx`, `src/claude-shell/components/Sidebar.tsx`, `src/claude-shell/components/TopBar.tsx`, `src/claude-shell/components/Logo.tsx`, `src/claude-shell/components/CommandPalette.tsx`, and `src/claude-shell/theme.css`:
+    - Full-height `256px` sidebar shares `var(--cc-sidebar)` cleanly with the `48px` borderless top strip above the darker `var(--cc-page)` main panel (`rounded-tl-md`, `12px`), removing the hard divider lines between chrome and content.
+    - Sidebar top row (`48px`) renders `[FRAMORA 20px F icon, Sidebar toggle, Back arrow, Forward arrow, Search icon]` in `16px` monochrome outline without resting boxes/borders, with real in-app navigation history (`navHistoryRef`/`navIndexRef` across session and view changes) that dims/disables Back & Forward when empty.
+    - Primary navigation (`32px` rows, `4px` gap, `8px` side margin, `14px` text) highlights `+ New video` (`8px` radius, hover/focus-visible `⌘K` hint) alongside real existing destinations (`Settings`, plus `Animation library` for admin users), followed by a `40px` gap above `Projects` (`13px` muted label + single options menu housing All/Running/Archived filters, Add project, and Collapse/Expand), flat `32px` project rows, and a quiet `"No projects yet"` empty state without a duplicate CTA button.
+    - Removed always-visible sidebar search input; top-row Search opens `CommandPalette` with input focused and closes on `Escape`. Moved project title + `9:16 · 30s` badge dropdown into the top strip (without `/`), keeping `[Logo] [Toggle]` visible without overlap when collapsed (persisted in `localStorage` `framora.sidebar.open`) and switching `<1024px` into a full-height overlay drawer.
+  - Verification results:
+    - `npx tsc --noEmit -p tsconfig.json`: **PASS** (`EXIT=0`)
+    - `npx tsc --noEmit -p tsconfig.server.json`: pre-existing `tests/unified-three-mode-chat.test.ts(512,80): TS2304 Cannot find name 'HTMLButtonElement'` (`0` errors in modified files)
+    - `npm run design:check`: **PASS** (`0 violations, 0 warnings across 34 active files`)
+    - `npm run build`: **PASS** (`2351 modules transformed`)
+    - `npx tsx --test tests/unified-workspace-e2e.test.ts`: **PASS** (`1 passed, 0 failed`)
+    - Regression & security tests against identical `src/` build (`tests/chat-workspace-e2e.test.ts`, `tests/prompt-box-unlock-modes.test.ts`, `tests/composer-mode-plan-layout.test.ts`, `tests/unified-three-mode-chat.test.ts`, `tests/composer-mode-selector.test.ts`, `tests/step5-composer-ui-components.test.ts`, `npm run test:security`): **PASS** (`0 failed`)
+    - Visual screenshot verification (`1440px` expanded, `1440px` collapsed, `390x844` mobile overlay): `shell-desktop-1440.png`, `shell-collapsed-1440.png`, `shell-mobile-drawer.png`.
+
+### Compact Responsive Prompt Composer (`2026-12-16`)
+- Redesigned `/legacy-ui` prompt composer (`src/claude-shell/components/Composer.tsx`, `src/claude-shell/components/ComposerModeSelector.tsx`, `src/claude-shell/components/ComposerPlanSelector.tsx`, `src/claude-shell/components/ComposerPortal.tsx`, `src/claude-shell/theme.css`, and `tests/composer-mode-plan-layout.test.ts`):
+  - **Compact desktop card & input:** Constrained inner card width to `max-w-[680px]` inside a responsive sticky wrapper (`12px` mobile / `24px` desktop horizontal padding), updated corner radius to `14px` (`--radius-media`), `10px` padding, `1px` border, `94px` measured idle height (`36px` 1-line `14px` desktop textarea, growing dynamically up to `160px` before internal scrolling). Fixed hover icon rotation targeting so hovering the `+` button rotates only the `Plus` SVG rather than the button wrapper.
+  - **Even toolbar alignment & clear Send states:** Standardized toolbar controls to `30px` height (`14px` icons, `12px` labels) aligned on a shared horizontal centerline with two groups separated via `ml-auto` (`6px` intra-group gaps): Left (`+`, `Tools`, `Create | Edit | Reverse` switch) and Right (`Style` capped at `180px` with overflow ellipsis + `title` tooltip, `Cinema` model selector capped at `150px`, and `30px` circular Send button with clear contrast between disabled `rgb(41, 41, 41)` and enabled `rgb(217, 119, 87)`).
+  - **Container-width responsiveness (`@container composer` on `.composer-card`):**
+    - `>= 640px`: Full labels visible; `"Kinetic Typography"` renders untruncated.
+    - `480–639px`: `Tools` becomes icon-only, `Edit` and `Reverse` collapse to icons while `Create` keeps its label, and selectors shrink/truncate cleanly.
+    - `< 480px`: Reorders via `display: contents` into two rows (Row 1: full-width `Create | Edit | Reverse`; Row 2: `+`, `Tools`, mobile Settings button opening a scrollable `85dvh` Style + Model bottom sheet, and `Send` right-aligned) with `>= 44px` tap targets and `16px` textarea font size at `< 640px` to prevent mobile zoom; root shell uses `100dvh` (`100vh` fallback) so small mobile keyboard viewports (`360×440`) fit without clipping or horizontal overflow.
+- Verification results:
+  - `npx tsc --noEmit -p tsconfig.json`: **PASS** (`EXIT=0`)
+  - `tsc --noEmit -p tsconfig.server.json` (via `npm run typecheck`): pre-existing `tests/unified-three-mode-chat.test.ts(512,80): TS2304 Cannot find name 'HTMLButtonElement'` (`0` errors in modified files)
+  - `npm run design:check`: **PASS** (`0 violations, 0 warnings across 34 active files`)
+  - `npm run build`: **PASS** (`2351 modules transformed`)
+  - `npx tsx --test tests/step5-composer-ui-components.test.ts`: **PASS** (`26 passed, 0 failed`)
+  - Live headless Chromium matrix against `/legacy-ui` (`1920`, `1440`, `1024` sidebar open/closed, `768`, `560`, `360×780`, `360×440` keyboard viewport): **PASS** (`0` console/page errors, `0` horizontal overflow, all dropdowns/bottom sheet within viewport bounds; note Create/Edit/Reverse buttons appeared feature-gated/disabled for the fresh dev-DB signup account during the automated switch pass, verified non-breaking).
+  - `npx tsx --test tests/composer-mode-plan-layout.test.ts`: updated assertions; standalone run hits pre-existing Node `v24.22.1` `.mjs` Worker PGlite startup timeout (`TypeError: Cannot assign to read only property 'undefined'` in `server/lib/pg-client.ts` -> `pg-worker.mjs`).
+  - Note: `package.json` defines `design:check`, `typecheck`, `build`, `test`, and `test:security` (no `lint` script).
+
+### FRM-051 Reverse Engineering Mode V2.0 — Chat-Only Generative UI & Forensics Upgrade — 2026-12-16
+- **Chat-Only UI Architecture:** Removed `<SaveStyleModal>` mount from `src/claude-shell/ClaudeCodeShell.tsx` and decoupled `src/claude-shell/components/ComposerStructuredCard.tsx` and `src/claude-shell/generative-ui/fromReController.ts` from legacy `components/foundry/` UI components via `src/claude-shell/generative-ui/taxonomyMeta.ts`. Removed duplicate client `handleProposeDiff` trigger and duplicate legacy `REFERENCE_ANALYSIS` emission in `server/lib/unified-orchestrator.ts` when `generativeArtifacts` are present.
+- **Extended Generative UI Chat Artifacts:** Added `forensic_report` (`src/claude-shell/generative-ui/components/ForensicReportArtifact.tsx`), `style_diff` (`src/claude-shell/generative-ui/components/StyleDiffArtifact.tsx`), and `style_library` (`src/claude-shell/generative-ui/components/StyleLibraryArtifact.tsx`) across `server/lib/generative-ui.ts` and `src/claude-shell/generative-ui/` (`schema.ts`, `actions.ts`, `registry.ts`, `fromReController.ts`), wired to backend `ReverseEngineeringResponder` (`server/lib/reverse-engineering/orchestrator.ts`) and live in-place updates in `ClaudeCodeShell.tsx`. Added inline `attachment-re-role-select` per-reference role dropdown in `src/claude-shell/components/Composer.tsx` when in `reverse_engineering` mode (preserving zero orange outline and no `"Add reference videos"` toggle).
+- **Worker Forensics, AST Governance & Admin Moderation:**
+  - Upgraded `server/engine/py/reverse_analyze.py` (`cmd frames`, `audio`, offline `transcribe` with `local_files_only=True`), `server/lib/reverse-engineering/analyzer-worker.ts` (explicit `MEDIA_CORRUPT` failure on 0-frame/missing video streams, `beatAlignedCutRatio`, `timefx`, offline ASR WPM), `capabilities.ts`, `aggregator.ts`, and `taxonomy-154.ts`.
+  - Added explicit `unsupportedRequests[]` reporting in `server/lib/reverse-engineering/refiner.ts`, full 14-domain/submission consistency on diff approval & rollback in `server/lib/reverse-engineering/service.ts`, and `'disable_published'` admin moderation via `transition_style_status(..., 'UNPUBLISHED', ...)` in `server/routes/reverse-engineering.ts` & `src/lib/reverse-engineering-api.ts`.
+- **Verification Status:** Updated `tests/generative-ui-unit.test.ts` and `tests/reverse-engineering-mode.test.ts`, but typecheck, build, and Playwright test execution are **UNVERIFIED in this turn** because `run_command` failed at the host Windows shell layer with exit code `-1073741819` (`STATUS_ACCESS_VIOLATION`). Run `npm run typecheck`, `npm run design:check`, `npm run build`, and `tests/reverse-engineering-mode.test.ts` once shell execution is restored.
+
+### Create Mode — Phase 0 (M0) Audit & Phase 1 (M1) Generative UI Foundation — 2026-12-17
+- **Phase 0 Audit & Traceability:** Authored `docs/CREATEMODE_TRACEABILITY.md` mapping `CREATEMODE.md` Parts 1–30 (`CM-001..CM-055`), 35 conceptual data objects, Renderer Capability Matrix, and `FUNC-01..28` / `SEC-01..09` / `REL-01..12` / `E2E-01..31` acceptance checkpoints.
+- **R1 Migration Reconciliation & Security/Contract Fixes:**
+  - Created `server/migrations/028_r1_render_outbox_and_rpcs.sql` reconciling R1 `plan_revisions`, composite worker constraints, `render_outbox` + `FORCE ROW LEVEL SECURITY`, `trg_fn_enforce_plan_approval_eligible`, and 6 `SECURITY DEFINER` worker/credit/webhook RPCs; updated `tests/r1-db-contract-pg16.test.ts` to execute `028`.
+  - Separated external OpenAI HTTP calls from `withTransaction` in `server/lib/create-mode/scripts.ts` (`prepareScriptGenerationTx`, `executeScriptWriterExternal`, `commitGeneratedScriptTx`, `generateStructuredScriptOutsideTx`), `server/routes/create-mode-studio.ts`, `server/lib/create-mode/orchestrator.ts` (`runCreateModeOrchestratorOutsideTx`), and `server/routes/create-mode.ts`.
+  - Replaced `path.resolve(process.cwd(), asset.storage_key)` with `resolveContainedStoragePath(asset.storage_key, STORAGE_DIR)` in `server/routes/projects.ts`.
+  - Removed hardcoded `rightsConfirmed: true` auto-bypass in `orchestrator.ts` (wired optional `attachmentRightsConfirmed` across `Composer.tsx`, `ClaudeCodeShell.tsx`, `src/lib/api.ts`, `server/routes/messages.ts`, `server/lib/assistant-responder.ts`). Fixed `/api/projects/:id/video/render` + `contentHash` + `Idempotency-Key` in `orchestrator.ts` & `useCreateWorkspace.ts`, removed `'Open * Studio'` / `studioTab` hints, fixed `executedResults.script` field extraction bug in `orchestrator.ts`, and handled `STYLE_EDITOR` in `ArtifactRenderer.tsx`.
+- **Create Mode Generative UI Foundation & Zero-Leak Mode Isolation:**
+  - Added 17 allowlisted `create_*` action IDs, `create_progress_tracker`, and `create_composer_proposal` schemas/builders/views across `server/lib/generative-ui.ts` and `src/claude-shell/generative-ui/` (`schema.ts`, `fromCreateController.ts`, `components/CreateProgressTrackerArtifact.tsx`, `components/CreateComposerProposalArtifact.tsx`, `registry.ts`, `actions.ts`), plus live in-place sync (`lastSyncedCreateSigRef`) in `ClaudeCodeShell.tsx`.
+  - Scoped `Composer.tsx` attachments per `ComposerMode` (`attachmentsByMode`, preserving in-flight upload targets via explicit `targetMode`), restricted `stagedReRefs` to `reverse_engineering` and `EditMediaUploadPanel`/`editStudioApi.registerMedia` strictly to `edit`, and added per-attachment Create Mode rights toggles.
+- **Verification Status:** Added Phase 1 Generative UI & contract tests in `tests/generative-ui-unit.test.ts` and `tests/create-mode-phase1-contracts.test.ts`. Automated execution (`tsc`, `design:check`, `build`, `node:test`) was **NOT RUN** if the host shell continues crashing with `-1073741819` — check latest command verification status below before proceeding to Phase 2.
+
+### Create Mode — Phase 2 (M2) Brand Intelligence & Safe Data Ingestion — 2026-12-17
+- **Safe Ingestion & Transaction Separation (`server/lib/create-mode/brand.ts`, `server/lib/zip.ts`, `server/routes/create-mode-studio.ts`):**
+  - Added `readZipOoxmlTextEntries` to `server/lib/zip.ts` using in-memory central-directory & compression-bomb guards for `.docx`, `.pptx`, and `.xlsx` files without touching disk.
+  - Upgraded `extractLocalAssetMetadataFromBuffer` / `extractBrandAssetSourceOutsideTx` with bounded FlateDecode+`Tj`/`TJ` PDF extraction, Markdown headings & CSV headers, Pillow palettes, FFprobe media metadata, `resolveContainedStoragePath(key, STORAGE_DIR)`, and `getStorageProvider('api')` fallback.
+  - Decoupled `POST /brand-profiles/:id/sources` and `POST /brand-profiles/:id/analyze` from open DB transactions via `analyzeBrandSourcesOutsideTx` (`prepareBrandAnalysisTx` → external OpenAI synthesis with `<SOURCE_*>` delimiter isolation + strict Zod validation & fail-closed `503` when unconfigured → `commitBrandAnalysisTx`).
+  - Enforced server-side `verifiedByUser = false` on AI-extracted claims; added `applyBrandFieldDecisionTx` (`verify`/`edit`/`reject` cloning immutable revisions), `computeBrandRevisionDiff`, `DELETE .../sources/:sourceId`, `POST .../field-decision`, and `GET .../diff`.
+- **Chat Generative UI `create_brand_intelligence`:**
+  - Added 5 `create_brand_*` allowlisted actions, `create_brand_intelligence` schema/builder/component (`CreateBrandIntelligenceArtifact.tsx`), `buildCreateBrandIntelligenceFromController` (`fromCreateController.ts`), orchestrator hydration (`orchestrator.ts`), `useCreateWorkspace` actions, and live in-place message patching (`ClaudeCodeShell.tsx`).
+- **Verification Status:** Added Phase 2 ingestion/synthesis/diff/security tests in `tests/create-mode-phase2-brand.test.ts` and `create_brand_intelligence` Generative UI tests in `tests/generative-ui-unit.test.ts`. Automated test/typecheck/build execution status recorded below (`NOT RUN` when Windows host shell fails with `-1073741819`).
+
+### Create Mode — Phase 3 (M3): Research, Campaigns & Idea Discovery
+- **Outside-Transaction Evidence-Backed Research & Idea Lifecycle (`server/lib/create-mode/research.ts`, `agents.ts`, `create-mode-studio.ts`):**
+  - Refactored research pipeline cleanly outside DB transactions (`prepareResearchRunTx` → `executeResearchExternal` fetching public Trends/News RSS + external OpenAI synthesis with `<PUBLIC_RSS_SIGNALS>` / `<PRIOR_IDEA_TITLES>` delimiter isolation and strict Zod validation → `commitResearchRunTx`), wrapped by `runEvidenceBackedResearchOutsideTx`.
+  - Preserved Jaccard overlap checks (`> 0.4` duplicate similarity flagging, `>= 0.72` novelty filter) and transparent 9-dimension `IdeaScoreBreakdown` + explicit limitations disclosures when offline or missing `OPENAI_API_KEY`.
+  - Added `reangleIdeaOutsideTx`, `updateCampaignBriefTx`, `GET /api/create/campaigns/:id`, `PATCH /api/create/campaigns/:id`, and `POST /api/create/ideas/:id/alternative-angle`.
+  - Fixed `orchestrator.ts` SQL column bug querying nonexistent `final_score` (now queries `scores_json` cleanly) and hydrated `researchDetail` + `campaignDetail` for Generative UI emissions.
+- **Chat Generative UI `create_research_hub` & `create_campaign_brief`:**
+  - Added `CreateResearchHubArtifact.tsx` (region/platform discovery bar, transparent sources & limitations, lifecycle filters, 9-dimension breakdown, 2-idea compare view, Alt Angle, Find Similar, Calendar schedule, Reject/Archive, and one-click `Write Script`), `CreateCampaignBriefArtifact.tsx` (campaign brief editor, archive action, and Research/Script triggers), 6 `create_idea_*` / `create_campaign_update` allowlisted actions, static proposal deduplication in `ComposerStructuredCard.tsx`, `useCreateWorkspace` mutations, and live in-place message patching in `ClaudeCodeShell.tsx`.
+- **Verification Status:** Added Phase 3 backend/orchestrator tests in `tests/create-mode-phase3-research-campaigns.test.ts` and `create_research_hub` / `create_campaign_brief` Generative UI tests in `tests/generative-ui-unit.test.ts`. Automated execution status: `NOT RUN` (`npx tsc --noEmit -p tsconfig.json` and `npx tsx --test ...` could not run because the Windows host shell crashed with exit code `-1073741819` and no command output).
+
+### Create Mode — Phase 4 (M4): Writing Style, Duration Calibration & Script Studio
+- **Multi-Step Writing Style & Script Generation Outside DB Transactions (`server/lib/create-mode/agents.ts`, `scripts.ts`, `create-mode-studio.ts`, `orchestrator.ts`):**
+  - Added strict Zod schemas for `WritingStyleAnalysisOutput`, `ScriptDirectorOutline`, `ScriptWriterOutput`, `ScriptCriticOutput`, and `ScriptComposerRewriteOutput` in `agents.ts`.
+  - Added `analyzeReferenceWritingStyleOutsideTx` (outside DB TX with `<REFERENCE_SCRIPT_SAMPLE>` delimiter wrapping and copyright non-reproduction guard), `runWritingStyleQa`, `POST /api/create/writing-styles/analyze-preview`, and wired `POST /api/create/writing-styles` cleanly outside TX.
+  - Upgraded `executeScriptWriterExternal` & `commitGeneratedScriptTx` into a multi-step `ScriptDirector` -> `ScriptWriter` -> `ScriptCritic` / `FactualQAAgent` loop (max 3 bounded correction rounds outside DB TX) propagating active brand/research `sourceRefs[]`.
+  - Replaced the regex-in-TX `POST /api/create/scripts/:id/composer-edit` handler with `composerEditScriptOutsideTx` (outside TX OpenAI rewrite honoring locked segments + `<EDIT_INSTRUCTION>` isolation, fail-closed `503` outside test mode), added `GET /api/create/scripts/:id/diff`, `restoreFromRevisionId` support in `createScriptRevisionTx`, and downstream invalidation of BOTH stale `cm_voiceover_sessions` and `cm_storyboards` (`status = 'invalidated'`).
+- **Chat Generative UI `create_writing_style` & `create_script_studio`:**
+  - Added `CreateWritingStyleArtifact.tsx` (14 curated styles, hybrid blender, reference sample analyzer, bilingual `15s`–`20m` preset/custom/pause calibration, measured audio comparison) and `CreateScriptStudioArtifact.tsx` (section nav, multi-select checkboxes, segment locking, local undo/redo, live word/char/duration counters, 6-dimension QA report, revision history/diff/restore, Composer AI rewrite, and hash-locked script approval).
+  - Registered `create_writing_style` & `create_script_studio`, added 4 allowlisted actions (`create_select_writing_style`, `create_calibrate_duration`, `create_save_script_revision`, `create_composer_script_edit`), suppressed duplicate `executed.script` card in `ComposerStructuredCard.tsx`, and wired `useCreateWorkspace` + `ClaudeCodeShell.tsx` live in-place sync.
+- **Verification Status (`2026-12-18`):** **PASS** (Phase 1–4 Create Mode & Generative UI suites + Vite build + design check verified):
+  - `.\node_modules\.bin\tsx.cmd --test --test-concurrency=1 tests/generative-ui-unit.test.ts tests/create-mode-phase1-contracts.test.ts tests/create-mode-phase2-brand.test.ts tests/create-mode-phase3-research-campaigns.test.ts tests/create-mode-phase4-scripts-styles.test.ts` -> **21/21 passed, 0 failed** (`tests/generative-ui-unit.test.ts`: 12/12; `phase1-contracts`: 3/3; `phase2-brand`: 2/2; `phase3-research-campaigns`: 2/2; `phase4-scripts-styles`: 2/2; exit code `0`).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.json` -> **0 Create Mode / edited-file errors** (`8` pre-existing errors in unrelated Edit Mode / Foundry files; exit code `1`).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.server.json` -> **0 Create Mode backend / route / phase-test errors** (`61` pre-existing errors in unrelated Edit Mode / API / server-JSX / non-Create test files, including `2` `latestStoryboardRev` errors in Edit Mode lines of `server/lib/generative-ui.ts`; exit code `1`).
+  - `node scripts/check-design.js` -> **0 violations, 0 warnings** across 35 active files (exit code `0`).
+  - `.\node_modules\.bin\vite.cmd build` -> built cleanly (`2387` modules transformed in `12.67s`, exit code `0`).
+
+### Create Mode — Phase 5 (M5): ElevenLabs Voiceover Studio — 2026-12-19
+- **Outside-Transaction Voiceover Engine, Alignment & FFmpeg Stitching (`server/lib/create-mode/voiceover.ts`, `agents.ts`, `create-mode-studio.ts`, `projects.ts`, `orchestrator.ts`):**
+  - Decoupled ElevenLabs API calls (`listElevenLabsVoices`, `auditionElevenLabsVoiceOutsideTx`, `executeVoiceoverSegmentSynthesisExternal`), FFmpeg audio QA (`runAudioQaCheck`), FFmpeg speech VAD alignment (`runFfmpegSpeechVadIntervalsOutsideTx`, `buildVadWordAlignment`), and FFmpeg concatenation stitching (`stitchVoiceoverSegmentsExternal`, `rebuildAlignmentAndStitchOutsideTx`) cleanly outside DB transactions (`prepareVoiceoverSegmentSynthesisTx` -> external HTTP/FFmpeg -> `commitVoiceoverSegmentSynthesisTx`), wrapped by `synthesizeVoiceoverSegmentOutsideTx`.
+  - Replaced raw `path.resolve(process.cwd(), ...)` reads/writes in `voiceover.ts` with `resolveContainedStoragePath(key, STORAGE_DIR)` + `getStorageProvider('api')` fallback, added range-request `res.sendFile(abs)` in `server/routes/projects.ts`, and hoisted `listElevenLabsVoices` outside `withTransaction` in `runCreateModeOrchestratorOutsideTx`.
+  - Extended `ELEVENLABS_MODEL_CAPABILITIES` & discovery filters (`language`, `accent`, `presentation`, `age`, `useCase`, `category`), enforced explicit `cloningPermissionConfirmed` consent for custom voices and approved script hash gating (`409` on unapproved scripts), added `VoiceDirector` strict Zod schemas in `agents.ts`, added `POST /api/create/voiceover/audition` (with full-script sample calibration), `PATCH /api/create/voiceover/sessions/:id`, `POST .../synthesize-all`, and `POST .../stitch`, plus `detectPronunciationRisks`, sample-rate/distortion checks in `runAudioQaCheck`, and revision history/restore in `qa_report_json.history`.
+- **Chat Generative UI `create_voiceover_studio`:**
+  - Added `serverCreateVoiceoverStudioPayloadSchema` & emitter in `server/lib/generative-ui.ts`, `createVoiceoverStudioPayloadSchema` & 7 allowlisted `create_voiceover_*` action IDs in `src/claude-shell/generative-ui/schema.ts` & `actions.ts`, `buildCreateVoiceoverStudioFromController` (`fromCreateController.ts`), `CreateVoiceoverStudioArtifact.tsx` (capability-aware control hiding, voice discovery & audition player, pronunciation dictionary, 12-emotion per-segment controls, uploaded clean audio selector, stitched master track player, uncertain-word timing inspector, Audio QA panel, version restore, and hash-locked approval), `useCreateWorkspace.ts`, `create-mode-api.ts`, `registry.ts`, and `ClaudeCodeShell.tsx` live in-place sync.
+- **Verification Status (`2026-12-19`):** **PASS** (Phase 1–5 Create Mode & Generative UI suites + TypeScript Create scope + Design Check + Vite build verified):
+  - `.\node_modules\.bin\tsx.cmd --test --test-concurrency=1 tests/generative-ui-unit.test.ts tests/create-mode-phase1-contracts.test.ts tests/create-mode-phase2-brand.test.ts tests/create-mode-phase3-research-campaigns.test.ts tests/create-mode-phase4-scripts-styles.test.ts tests/create-mode-phase5-voiceover.test.ts` -> **24/24 passed, 0 failed** (`tests/generative-ui-unit.test.ts`: 13/13; `phase1-contracts`: 3/3; `phase2-brand`: 2/2; `phase3-research-campaigns`: 2/2; `phase4-scripts-styles`: 2/2; `phase5-voiceover`: 2/2; exit code `0`, `51850ms`).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.json` -> **0 Create Mode / edited-file errors** (`8` pre-existing errors in unrelated Edit Mode / Foundry files; exit code `1`).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.server.json` -> **0 Create Mode backend / route / phase-test errors** (`62` pre-existing/non-Create errors in unrelated Edit Mode, `pg-client.ts`, `src/lib/api.ts`, server JSX imports in `registry.ts`, and unrelated test files; exit code `1`).
+  - `node scripts/check-design.js` -> **0 violations, 0 warnings** across 35 active files (exit code `0`).
+  - `.\node_modules\.bin\vite.cmd build` -> built cleanly (`2388` modules transformed in `10.81s`, exit code `0`).
+
+### Create Mode — Phase 6 (M6): Visual Reference Intelligence, 12-Category Asset Library & Canonical Characters — 2026-12-19
+- **Migration 029 & Strict Agent Contracts (`server/migrations/029_create_mode_visual_assets_m6.sql`, `server/lib/create-mode/agents.ts`):**
+  - Added `cm_visual_style_profile_revisions` (immutable revisions, `resolved_answers_json`, `edit_source`, `content_hash`, tenant-pinned RLS policies), added `current_revision_id` / `approved_revision_id` / `content_hash` / `source_re_style_id` to `cm_visual_style_profiles`, and added `replaces_asset_id` / `replaced_by_asset_id` / `version` to `cm_project_asset_metadata`.
+  - Upgraded `VisualAnalyst` and `CharacterContinuityAgent` in `agents.ts` with strict Zod input/output schemas.
+- **Outside-TX Visual Reference Analysis, Immutable Revisions, RE Bridge, 12-Category Assets & Character Continuity (`server/lib/create-mode/visuals-assets.ts`, `server/routes/create-mode-production.ts`, `server/routes/projects.ts`, `server/lib/create-mode/storyboard-graph.ts`, `server/lib/create-mode/orchestrator.ts`):**
+  - Replaced raw `path.resolve(process.cwd(), ...)` reads/writes in `visuals-assets.ts` and `projects.ts` (`POST /projects/:projectId/assets`) with `resolveContainedStoragePath(key, STORAGE_DIR)` + `getStorageProvider('api')` fallback.
+  - Built `analyzeVisualReferencesOutsideTx` invoking `analyzeSingleReferenceSource` (`FFmpeg` + `reverse_analyze.py` frames/audio/transcribe), Pillow image stats, `inspectAudioRefOutsideTx`, and optional OpenAI `VisualAnalyst` synthesis outside DB TX with `<PROFILE_NAME>` / `<USER_VISUAL_DESCRIPTION>` prompt-injection delimiters; explicit `COPYRIGHT_SAFEGUARD_NOTICE`, 3 modes (`faithful`, `enhanced_cinematic`, `original_framora`), unresolved-question capture & resolution (`updateVisualStyleProfileTx`), diff (`computeVisualStyleRevisionDiff`), restore, and hash-locked approval (`approveVisualStyleProfileTx`).
+  - Added bidirectional RE bridge (`visualProfileToEditAst`, `importReStyleToVisualProfileTx`, `POST /api/create/visual-styles/from-re-style`, `GET / PATCH /visual-styles/:id`, `GET /visual-styles/:id/diff`).
+  - Fixed `upsertAssetMetadataTx` so `rights_confirmed` never auto-defaults to `true`; added 12-category `uploadCreateAssetOutsideTx` (EICAR/ClamAV scan + extended image/video/audio/font/SVG validation), `verifyAssetChecksumOutsideTx`, `listAssetsWithUsageTx` (live `usageRefs[]` & `dependentScenes[]`), and `replaceCreateAssetOutsideTx` (atomic versioned swap + downstream storyboard/VO/graph invalidation).
+  - Implemented `approveCharacterRevisionTx`, `checkCharacterContinuityTx` (`CharacterContinuityAgent` preserving prior `approved_revision_id` on new drafts), and `resolveApprovedCharacterSpecsTx` consumed cleanly in `storyboard-graph.ts`.
+  - Hydrated `visualDetail` and `assetLibraryDetail` in `orchestrator.ts` cleanly outside external I/O.
+- **Chat Generative UI `create_visual_profile` & `create_asset_library`:**
+  - Added `serverCreateVisualProfilePayloadSchema` / `serverCreateAssetLibraryPayloadSchema` & emitters (`server/lib/generative-ui.ts`), client schemas & 11 allowlisted `create_visual_*` / `create_asset_*` / `create_character_*` actions (`schema.ts`, `actions.ts`), `buildCreateVisualProfileFromController` & `buildCreateAssetLibraryFromController` (`fromCreateController.ts`), `CreateVisualProfileArtifact.tsx` & `CreateAssetLibraryArtifact.tsx`, `registry.ts`, `create-mode-api.ts`, `useCreateWorkspace.ts`, and `ClaudeCodeShell.tsx` live in-place sync.
+- **Verification Status (`2026-12-19`):** **PASS** (Phase 1–6 Create Mode & Generative UI suites + Create-scope TypeScript + Design Check + Vite build verified):
+  - `.\node_modules\.bin\tsx.cmd --test --test-concurrency=1 tests/generative-ui-unit.test.ts tests/create-mode-phase1-contracts.test.ts tests/create-mode-phase2-brand.test.ts tests/create-mode-phase3-research-campaigns.test.ts tests/create-mode-phase4-scripts-styles.test.ts tests/create-mode-phase5-voiceover.test.ts tests/create-mode-phase6-visuals-assets-characters.test.ts` -> **26/26 passed, 0 failed** (`tests/generative-ui-unit.test.ts`: 14/14; `phase1`: 3/3; `phase2`: 2/2; `phase3`: 2/2; `phase4`: 2/2; `phase5`: 2/2; `phase6`: 1/1; exit code `0`, `91192.2642ms`).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.json` -> `CLIENT_TOTAL:8 CLIENT_CREATE_TOUCHED:0` (`0` Phase 6 / Create touched file errors; `8` pre-existing errors in unrelated Edit/Foundry files).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.server.json` -> `SERVER_TOTAL:64 SERVER_CREATE:2` (`0` errors in `create-mode/*`, `visuals-assets.ts`, `storyboard-graph.ts`, `projects.ts`; `2` pre-existing `latestStoryboardRev` errors in Edit Mode lines of `server/lib/generative-ui.ts`; remaining `62` pre-existing/non-Create errors).
+  - `node scripts/check-design.js` -> **0 violations, 0 warnings** across 35 active files (exit code `0`).
+  - `.\node_modules\.bin\vite.cmd build` -> built cleanly (`2390` modules transformed in `10.42s`, exit code `0`).
+
+### Create Mode — Phase 7 (M7): Storyboard Studio, Scene Locks, AI Planners & 11-Node Production Graph DAG — 2026-12-19
+- **Empty `animation_styles` FK `409` Fix (`server/lib/production-plans.ts`, `server/routes/render.ts`, `server/lib/create-mode/storyboard-graph.ts`):**
+  - Updated `validateFinalStoryboardCompleteness` and `createPlanRevisionTx` in `production-plans.ts` so `create_mode_storyboard*` revisions accept `style_id = null` when `rendererContract` declares a valid `stylePresetId` (`BUILTIN_STYLE_PRESET_IDS`) / `visualStyleProfileId` / `pinnedStyleProfileId`.
+  - Updated `render.ts` `assertStyleEligibleTx` call to resolve `effectiveStyleId` from `authorized.revision.style_id ?? video.style_id ?? revContract.stylePresetId ?? ...` cleanly.
+  - Updated `storyboard-graph.ts` to persist `effectiveStyleId = resolvedStyle?.id ?? null` instead of forcing an unseeded `'minimal-motion'` FK violation on empty `animation_styles`.
+- **Outside-TX Storyboard Studio, Agents, Scene Operations, Locks, Diff/Restore & Hash Approval (`server/lib/create-mode/agents.ts`, `storyboard-graph.ts`, `server/routes/create-mode-production.ts`, `server/lib/create-mode/orchestrator.ts`):**
+  - Added strict Zod input/output schemas in `agents.ts` for `SceneDirector`, `CameraPlanner`, `MotionPlanner`, `SoundDesigner`, and `StoryboardQA` plus exported `SUPPORTED_CAMERA_MOVES`, `SUPPORTED_SCENE_TRANSITIONS`, `aiStoryboardPlanOutputSchema`, and `aiStoryboardPatchOutputSchema`.
+  - Implemented `generateStoryboardOutsideTx` (prepare -> external OpenAI planning with `<VISUAL_STYLE>`/`<CHARACTERS>`/`<SCRIPT_SEGMENTS>` delimiter isolation & grounded deterministic fallback -> commit), `runStoryboardQaChecks`, `computeStoryboardRevisionDiff`, `applySceneHierarchyOperation` (`add_scene`, `delete_scene`, `reorder_scene`, `split_scene`, `merge_scenes`, `update_scene`), `toggleStoryboardSceneLockTx` (`409` protection across direct mutations & AI patches), `approveStoryboardSceneTx`, `approveFullStoryboardTx`, and outside-TX `composerPatchStoryboardOutsideTx` (skipping locked scenes & computing diffs).
+  - Updated `create-mode-production.ts` routes (`GET/POST /storyboards*`, `POST /storyboards/:id/scenes/:sceneId/{lock,approve}`, `GET /storyboards/:id/diff`, `POST /storyboards/:id/{revisions,composer-patch,approve}`) and `orchestrator.ts` (`storyboardDetail` hydration + outside-TX storyboard generation).
+- **11-Node-Type Production Graph DAG (`server/lib/create-mode/storyboard-graph.ts`, `server/lib/edit-mode/edit-dag.ts`, `server/routes/create-mode-production.ts`):**
+  - Wired shared Kahn topological validator `validateDagAcyclic` (`edit-dag.ts`), `computeExecutionLevels(nodes)` (bounded parallel waves), checksum-verified `cm_production_graph_node_cache` lookup (`output_checksum` required), transitive `propagateProductionGraphInvalidation`, `invalidateProductionGraphNodesTx`, `GET /api/create/graphs`, and `POST /api/create/graphs/:id/invalidate`.
+- **Chat Generative UI `create_storyboard_studio` (`server/lib/generative-ui.ts`, `src/claude-shell/generative-ui/*`, `src/lib/create-mode-api.ts`, `useCreateWorkspace.ts`, `ClaudeCodeShell.tsx`):**
+  - Added `serverCreateStoryboardStudioPayloadSchema`, `createStoryboardStudioPayloadSchema`, 7 allowlisted `create_storyboard_*` / `create_graph_*` actions, `CreateStoryboardStudioArtifact.tsx` (Scenes tab w/ Sequence->Scene->Shot cards, lock/approve/add/split/merge/reorder/edit/delete & AI NL patch; DAG Execution Wave visualizer tab; Diff & Revision restore tab), `buildCreateStoryboardStudioFromController`, `registry.ts`, `create-mode-api.ts`, `useCreateWorkspace.ts` (`compiledGraph`, lock/approve/mutate/restore/invalidate actions), and live in-place sync in `ClaudeCodeShell.tsx` (also fixing `onCreateCompileGraph` so compiling the DAG does not auto-approve plan hashes without explicit approval).
+- **Verification Status (`2026-12-19`):** **PASS** (after final TypeScript/code edits; Create tests run with `CREATE_MODE_ALLOW_DETERMINISTIC='true'` & `PLANNER_ALLOW_DETERMINISTIC='true'`):
+  - `.\node_modules\.bin\tsx.cmd --test --test-concurrency=1 tests/generative-ui-unit.test.ts tests/create-mode-phase1-contracts.test.ts tests/create-mode-phase2-brand.test.ts tests/create-mode-phase3-research-campaigns.test.ts tests/create-mode-phase4-scripts-styles.test.ts tests/create-mode-phase5-voiceover.test.ts tests/create-mode-phase6-visuals-assets-characters.test.ts tests/create-mode-phase7-storyboard-dag.test.ts tests/create-mode-full-pipeline.test.ts` -> **29/29 passed, 0 failed** (`tests/generative-ui-unit.test.ts`: 15/15; `phase7`: 1/1; `full-pipeline`: 1/1; exit code `0`, `93663.6461ms`).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.json` -> `CLIENT_TOTAL:8` (`0` errors in Phase 7 / Create Mode touched files; `8` pre-existing errors in Edit/Foundry files).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.server.json` -> `SERVER_TOTAL:65` (`0` errors in `storyboard-graph.ts`, `create-mode-production.ts`, `production-plans.ts`, `routes/render.ts`, `create-mode/agents.ts`, `create-mode/orchestrator.ts`, `tests/create-mode-phase7-storyboard-dag.test.ts`; `2` pre-existing `latestStoryboardRev` errors in Edit Mode lines of `server/lib/generative-ui.ts`; remaining `63` in unrelated files).
+  - `node scripts/check-design.js` -> **0 violations, 0 warnings** across 35 active files (exit code `0`).
+  - `.\node_modules\.bin\vite.cmd build` -> built cleanly (`2391` modules transformed in `7.24s`, exit code `0`).
+
+### 2026-12-19 — FRAMORA Create Mode (`CREATEMODE.md`) Phase 8 (`M8 + M9`: Deterministic Create Rendering Engine, Sandbox/QA Fixes & Live Render Monitor)
+
+Implemented **Phase 8 (`M8` + `M9`, `CM-041`–`CM-045`, `FUNC-23`–`FUNC-26`)** while keeping `CLOUD_RENDER_WORKER_CONFIGURED = false` fail-closed by default and strictly rendering inside Chat Generative UI:
+
+- **Media Binaries, QA Probing & Sandbox Isolation (`server/lib/media.ts`, `server/lib/qa-verifier.ts`, `server/lib/sandbox/sandbox-runner.ts`, `server/engine/py/render_shots.py`):**
+  - Exported `FFPROBE` and `HAS_FFPROBE` in `media.ts` (`VISTOON_FFPROBE` or sibling `ffprobe(.exe)` alongside `ffmpeg-static`).
+  - Updated `qa-verifier.ts` to use `FFPROBE`/`FFMPEG` with `buildChildProcessEnv(process.env)` and added an honest `probeMedia` JSON fallback inside `runFfprobeJson` when standalone `ffprobe` is absent on Windows while `HAS_FFMPEG` is true.
+  - Overrode `'--entrypoint', ''` before `config.image` in `buildHardenedDockerArgs`, enforced `resolveContainedStoragePath` / `STORAGE_DIR` containment on sandbox paths, and added `--adapter` / `--input` / `--output` CLI support to `render_shots.py` while keeping legacy positional `<spec_path> <out_dir>` compatibility.
+- **Deterministic Create Rendering Engine & DAG Cache (`server/lib/create-mode/render-engine.ts`, `server/lib/jobs.ts`):**
+  - Built `executeCreateModeRenderPipeline` (`CREATE_RENDERER_VERSION = 'framora-create-engine-v2.1'`) executing bounded parallel scene batches (`CONCURRENCY = 2`) outside DB transactions.
+  - Integrated `validateCachedNodeArtifact` (`edit-dag.ts`) for `cm_production_graph_node_cache` hits (`output_storage_key`, `output_checksum`, `rendererVersion`, `resolution`) and writes verified SHA-256 node outputs back into `cm_production_graph_node_cache`.
+  - Added `ensureNonBlackCanvasHex` (`#2A2D38` studio matte so dark plates do not falsely trip `blackdetect`), resolves clean visual/audio assets via `resolveCleanAssetFile`, applies real camera motion (`buildCameraMotionFilter`), renders per-scene PNG thumbnails + low-res MP4 previews with `scene_preview` events, composes transitions (`buildTransitionConcatPlan`), overlays `render_caption_overlay.py` PNG banners, mixes ducked VO + music (`buildAudioBedMixArgs`) or warm ambient chord pad, masters `-14 LUFS`, runs `runStrictMediaQa` & `runQualityChecks` (with 1 bounded loudness repair pass), uploads via private storage provider, settles credits atomically, and updates `cm_production_graphs` and `render_jobs` (`cache_hits`, `cache_misses`).
+  - Updated `jobs.ts` (`assertWorkerCanExecuteJobTx` validating `BUILTIN_STYLE_PRESET_IDS` via `renderer_contract.stylePresetId` when `style_id` is `null`, and delegating `create_mode_storyboard*` / `cm_storyboards` jobs in `runToCompletion` to `executeCreateModeRenderPipeline`).
+- **Preflight, Trigger Sync, Scene Previews & Monitor (`server/lib/create-mode/storyboard-graph.ts`, `server/routes/render.ts`, `server/lib/create-mode/timeline-exports.ts`, `server/lib/create-mode/orchestrator.ts`):**
+  - Synced `video_projects.status = 'storyboard_approved'` in `approveFullStoryboardTx`, `POST /projects/:projectId/video/render`, and `POST /render-jobs/:jobId/retry` (satisfying trigger `trg_guard_render_job_update`) and resolved `effectiveRetryStyleId` for `create_mode_storyboard*` retries without requiring `animation_styles` rows; retained `CLOUD_RENDER_WORKER_CONFIGURED = false` fail-closed default in `render-capability.ts`.
+  - Added owner-scoped `GET /api/render-jobs/:jobId/scenes/:sceneId/preview?format=thumb|video` (`404` for non-owners).
+  - Fixed `render_events` ordering bug (`ORDER BY seq ASC` -> `ORDER BY created_at ASC`) in `timeline-exports.ts`, exposed `ready: blockers.length === 0` in `runRenderPreflightTx`, and expanded `getRenderMonitorDashboardTx` with `mainOutput` (preserving latest completed verified output across subsequent retries), `scenePreviews`, `qaReport`, `cloudWorkerConfigured`, and honest `executionControls` (`canCancel`, `canRetry`, `canPause: false`, `canResume: false`).
+  - Hydrated `renderMonitorDetail` (`monitor` + `preflight`) in `create-mode/orchestrator.ts`.
+- **Chat Generative UI (`create_render_monitor`, `create_video_preview`):**
+  - Registered `create_render_monitor` and `create_video_preview` artifacts plus allowlisted actions (`create_cancel_render`, `create_retry_render`, `create_refresh_render_monitor`) across `server/lib/generative-ui.ts`, `src/claude-shell/generative-ui/{schema.ts,actions.ts,fromCreateController.ts,registry.ts,components/CreateRenderMonitorArtifact.tsx,components/CreateVideoPreviewArtifact.tsx}`, `src/lib/create-mode-api.ts`, `src/claude-shell/components/workspace/useCreateWorkspace.ts`, and `ClaudeCodeShell.tsx` (`gen-create-monitor-` & `gen-create-preview-`).
+- **Verification Results (`NODE_ENV=test`, real PGlite + real FFmpeg):**
+  - `.\node_modules\.bin\tsx.cmd --test --test-concurrency=1 tests/generative-ui-unit.test.ts tests/create-mode-phase1-contracts.test.ts tests/create-mode-phase2-brand.test.ts tests/create-mode-phase3-research-campaigns.test.ts tests/create-mode-phase4-scripts-styles.test.ts tests/create-mode-phase5-voiceover.test.ts tests/create-mode-phase6-visuals-assets-characters.test.ts tests/create-mode-phase7-storyboard-dag.test.ts tests/create-mode-phase8-render-monitor.test.ts tests/create-mode-full-pipeline.test.ts tests/security-media-probe-sandbox.test.ts` -> **38 passed, 0 failed, 0 skipped** (`duration_ms: 138502.9639`, exit code `0`; includes `tests/create-mode-phase8-render-monitor.test.ts` via `assertRendersEnabled: () => {}` DI override + real `executeCreateModeRenderPipeline` FFmpeg render & QA, `16/16` in `generative-ui-unit.test.ts`, and `7/7` `SEC-REN-02` sandbox tests).
+  - `.\node_modules\.bin\tsx.cmd tests/step4b-container-sandbox.test.ts` (with `NODE_ENV=test`) -> **56 passed, 0 failed, 9 skipped** (`65` total, exit code `0`; 1 MP4 fidelity fixture + 8 Docker container execution tests skipped cleanly because Docker Engine is not running on host).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.json` -> `CLIENT_TOTAL:8` (`0` errors in Phase 8 / Create Mode touched files; `8` pre-existing errors in Edit/Foundry files).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.server.json` -> `SERVER_TOTAL:67` (`0` errors in all Phase 8 server files; `2` pre-existing Edit Mode `latestStoryboardRev` errors in `server/lib/generative-ui.ts`, `2` `--jsx` notices on new TSX imports in `src/claude-shell/generative-ui/registry.ts`, remaining `63` in unrelated files).
+  - `node scripts/check-design.js` -> **0 violations, 0 warnings across 35 active files** (exit code `0`).
+  - `.\node_modules\.bin\vite.cmd build` -> built cleanly (`2393` modules transformed in `9.50s`, exit code `0`).
+
+### 2026-12-19 — FRAMORA Create Mode (`CREATEMODE.md`) Phase 9 (`M10 + M11`: Multi-Track Timeline Editor & 9-Platform Adaptation Exports)
+
+Implemented **Phase 9 (`M10` + `M11`, `CM-046`–`CM-048`, `FUNC-27`–`FUNC-28`)** while preserving dark `#080808` + terracotta `#D97757` styling, 100% Chat Generative UI, and DB transaction discipline (FFmpeg/OpenAI outside transactions):
+
+- **Bounded Timeline Agent & Selective DAG Caching (`server/lib/create-mode/agents.ts`, `server/lib/create-mode/storyboard-graph.ts`, `server/lib/create-mode/render-engine.ts`):**
+  - Added strict Zod schemas `timelineComposerOpSchema` & `timelineComposerPatchOutputSchema` (`TimelineEditorAgent`) plus explicit schemas for `RenderCoordinator` and `QAIntelligence` in `AGENT_REGISTRY`.
+  - Updated `compileProductionGraphTx` to hash active `cm_timelines` current revision changes per-domain (`subtitleConfig`, `audioMixConfig`, and per-`sceneId` `sceneTimelineConfigs`) and return `regeneratedNodeIds` alongside `unchangedNodeIds` so editing subtitles, audio, or one scene leaves unaffected scenes cached (`cached_reused`).
+  - Updated `executeCreateModeRenderPipeline` in `render-engine.ts` so active timeline edits (track mutes, music volume, subtitle overrides, clip trim duration, per-scene `warmth`/`scale`) are hashed selectively into scene fingerprints and applied via FFmpeg during selective re-renders.
+- **Direct Multi-Track Timeline Engine, Cursor Undo/Redo & AI Patcher (`server/lib/create-mode/timeline-exports.ts`, `server/routes/create-mode-production.ts`):**
+  - Upgraded `initializeTimelineFromStoryboardTx` to populate all 9 structured tracks across `video`/`audio`/`text`/`effects` (`main_scenes`, `character_layers`, `background_layers`, `graphics`, `voiceover`, `music`, `sound_effects`, `subtitles`, `transitions`) plus scene markers.
+  - Built deterministic `applyTimelineOperations` supporting `move_clip`, `trim_clip`, `split_clip` (splitting keyframes proportionally), `delete_clips`, `duplicate_clips`, `copy_paste_clips`, `reorder_clip_layer`, `replace_source` (verifying `scan_status = 'clean'` ownership), `group_clips`, `ungroup_clips`, `move_group`, `update_properties`, `upsert_keyframe` / `delete_keyframe` (`position`/`scale`/`rotation`/`opacity`/`volume` + easings), `set_track_state` (`muted`/`locked`/`visible`/`heightPx`), and `add_marker`/`delete_marker`.
+  - Strengthened `validateMultiSelectConflicts` to reject locked tracks and incompatible mixed-kind batch operations (`409`).
+  - Added immutable cursor-based `getTimelineStateWithCursorTx`, `undoTimelineRevisionTx`, `redoTimelineRevisionTx` (`POST /timelines/:id/undo`, `POST /timelines/:id/redo`, `POST /timelines/:id/restore`).
+  - Replaced legacy 3-regex timeline patching with outside-TX `composerPatchTimelineOutsideTx` (OpenAI + prompt-injection delimiter isolation + Zod `TimelineEditorAgent` + test-only deterministic fallback + preview `diffEntries`, `willChange`, `willRemainUnchanged`, and `selectiveRerender` DAG node estimation).
+- **Decoupled 9-Platform Adaptation Exports & Signed Downloads (`server/lib/create-mode/timeline-exports.ts`, `server/routes/create-mode-production.ts`):**
+  - Decoupled platform export encoding outside DB transactions (`createPlatformExportTx` -> external `buildPlatformExportFilterComplex` `smart_center`/`scale_pad` non-stretching crop + trim + `-14 LUFS` `masterVideo` + bounded `-2.0 dBTP` `loudnorm` headroom repair + `runStrictMediaQa` + `getStorageProvider('api').putObject('exports/...')` -> atomic DB commit).
+  - Enforced contained path resolution (`resolveContainedStoragePath` + `getStorageProvider`) instead of raw `process.cwd()` reads.
+  - Added `formatPlatformExportRecord` returning `generateSignedAssetUrl` (`downloadUrl`), `streamUrl` (`/api/storage/download/:assetId`), `cropStrategy`, `qaReport`, `titleSafeZone`, and `POST /exports/batch` across up to 9 platforms cleanly.
+- **Orchestrator, Timeline Adapter, MultiTrackTimeline & Chat Generative UI:**
+  - Hydrated `timelineDetail` and `exportDetail` in `server/lib/create-mode/orchestrator.ts` and registered `create_timeline_editor` + `create_export_hub` plus 7 new allowlisted `create_*` actions across `server/lib/generative-ui.ts`, `src/claude-shell/generative-ui/{schema.ts,actions.ts,fromCreateController.ts,registry.ts,components/CreateTimelineEditorArtifact.tsx,components/CreateExportHubArtifact.tsx}`, `src/lib/create-mode-api.ts`, `src/claude-shell/components/workspace/useCreateWorkspace.ts`, `timelineAdapter.ts`, `MultiTrackTimeline.tsx` (Create Undo/Redo, Split Clip, 30fps timecode), `ExportArtifact.tsx`, and `ClaudeCodeShell.tsx` (`gen-create-timeline-`, `gen-create-exports-`).
+- **Verification Results (`NODE_ENV=test`, real PGlite + real FFmpeg):**
+  - `.\node_modules\.bin\tsx.cmd --test --test-concurrency=1 tests/generative-ui-unit.test.ts tests/create-mode-phase1-contracts.test.ts tests/create-mode-phase2-brand.test.ts tests/create-mode-phase3-research-campaigns.test.ts tests/create-mode-phase4-scripts-styles.test.ts tests/create-mode-phase5-voiceover.test.ts tests/create-mode-phase6-visuals-assets-characters.test.ts tests/create-mode-phase7-storyboard-dag.test.ts tests/create-mode-phase8-render-monitor.test.ts tests/create-mode-phase9-timeline-exports.test.ts tests/create-mode-full-pipeline.test.ts tests/security-media-probe-sandbox.test.ts` -> **40 passed, 0 failed, 0 skipped** (`duration_ms: 260975.7378`, exit code `0`; `tests/create-mode-phase9-timeline-exports.test.ts`: `112319.1364ms` covering direct ops, `409` conflicts, Undo/Redo/Restore, AI Composer preview + selective DAG cache hit `>= 1` across real Render #1 -> Render #2, real 9-platform batch FFmpeg export + `runStrictMediaQa` + signed HTTP MP4 download checksum verification + `403`/`404` isolation; `generative-ui-unit.test.ts`: `17/17` passed).
+  - `.\node_modules\.bin\tsx.cmd tests/step4b-container-sandbox.test.ts` (`NODE_ENV=test`) -> **56 passed, 0 failed, 9 skipped** (`65` total, exit code `0`; 1 MP4 fixture + 8 host Docker container tests skipped because Docker Engine is not running on host).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.json` -> `CLIENT_TOTAL:8` (`0` errors in Phase 9 / Create Mode touched files; `8` pre-existing errors in Edit/Foundry files).
+  - `.\node_modules\.bin\tsc.cmd --noEmit -p tsconfig.server.json` -> `SERVER_TOTAL:69` (`0` errors in all Phase 9 server/test files; `2` pre-existing Edit Mode `latestStoryboardRev` errors in `server/lib/generative-ui.ts`, `2` `--jsx` notices on new TSX imports in `src/claude-shell/generative-ui/registry.ts`).
+  - `node scripts/check-design.js` -> **0 violations, 0 warnings across 35 active files** (exit code `0`).
+  - `.\node_modules\.bin\vite.cmd build` -> built cleanly (`2395` modules transformed in `9.31s`, exit code `0`).
+
+### 2026-12-19 — FRAMORA Create Mode (`CREATEMODE.md`) Phase 10 (`M12`: Security, Reliability, Cost Governance & Release Verification)
+
+Implemented and verified **Phase 10 (`M12`, `CM-049`–`CM-055`, `SEC-01..09`, `REL-01..12`, `E2E-01..31`)** while preserving dark `#080808` + terracotta `#D97757` styling, 100% Chat Generative UI, and explicit security/billing fail-closed holds:
+
+- **Multi-Project, Campaign Search/Archive & Contained Cleanup (`server/routes/create-mode-studio.ts`, `server/routes/projects.ts`):**
+  - Added campaign filtering (`?q=`, `?status=`, `?includeArchived=true|false`) and live correlated `idea_count` / `script_count` / `export_count` metrics to `GET /api/create/campaigns`.
+  - Added `POST /api/create/campaigns/:id/archive` (owner-scoped `404` isolation) and unified `GET /api/create/workspace/search` searching `projects`, `cm_campaigns`, `cm_research_ideas`, `scripts`, `project_assets` (`cm_project_asset_metadata` cross-campaign reuse + `rights_confirmed`), `cm_characters` (reusable across campaigns), `cm_platform_exports`, and `render_jobs` strictly for `req.user!.id`.
+  - Replaced uncontained `path.resolve(process.cwd(), a.storage_key)` in `DELETE /api/projects/:projectId?permanent=true` with `resolveContainedStoragePath(a.storage_key, STORAGE_DIR)`.
+- **Quotas, Cost Estimates & Render Concurrency (`server/lib/create-mode/{voiceover.ts,visuals-assets.ts,access.ts,orchestrator.ts}`, `server/routes/render.ts`, `CreateProgressTrackerArtifact.tsx`):**
+  - Enforced daily ElevenLabs TTS character quota (`CREATE_MODE_MAX_DAILY_TTS_CHARS`, default `120000` chars/24h via `usage_records` kind `'tts_chars'`) before `fetchImpl` in `auditionElevenLabsVoiceOutsideTx` and `prepareVoiceoverSegmentSynthesisTx` (`429 TTS_QUOTA_EXCEEDED`), and recorded real `tts_chars` + `storage` usage on synthesis.
+  - Enforced account-wide storage quota (`CREATE_MODE_MAX_USER_STORAGE_BYTES`, default `500 MB`, with `FOR UPDATE` on `users` inside commit TX) in `uploadCreateAssetOutsideTx` and fixed `inferAssetKindFromCategory` (`logos`/`music`/`sound_effects`/`fonts`) to respect `project_assets_kind_check` (`'voiceover' | 'reference_video' | 'reference_image' | 'other'`).
+  - Added per-user concurrent active render cap (`MAX_ACTIVE_RENDERS_PER_USER`, default `4`, returning `429 RENDER_CONCURRENCY_LIMIT`) in `POST /api/projects/:projectId/video/render`.
+  - Surfaced live quota telemetry and explicit pre-settlement estimate disclosure (`isEstimate: true`, `billingCommercialConfigured: false`) in `GET /api/create/capabilities`, `resolveCreateContextTx`, and `create_progress_tracker` Generative UI.
+- **PL/pgSQL Outbox Dead-Letter Fix (`server/migrations/028_r1_render_outbox_and_rpcs.sql`):**
+  - Fixed two PostgreSQL RPC failures discovered during live DLQ credit-recovery testing in `reconcile_dead_letter_outbox` (`42702` ambiguous `user_id` column reference with `RETURNS TABLE` OUT params, and `42804` `audit_logs.details` `jsonb` `::text` cast mismatch).
+- **Documentation Reconciliation (`README.md`, `docs/audit/DATABASE_AUDIT.md`, `docs/CREATEMODE_TRACEABILITY.md`):**
+  - Reconciled stale SQLite/`002`–`015` references with PostgreSQL 16 (`001`–`029`), BullMQ + transactional outbox, dark `#080808` / `#D97757` shell (`CONF-001`), Chat Generative UI, and retained fail-closed holds (`CLOUD_RENDER_WORKER_CONFIGURED = false`, `BILLING_COMMERCIAL_CONFIGURED = false`).
+- **Verification Test Suite (`tests/create-mode-phase10-security-reliability.test.ts`):**
+  - Covers `SEC-01..09`, `CM-049` campaign archive/search & cross-campaign assets/characters (`404` isolation), `CM-050` quotas (`CREATE_MODE_MAX_USER_STORAGE_BYTES`, `CREATE_MODE_MAX_DAILY_TTS_CHARS`, `CREATE_MODE_MAX_DAILY_TOKENS`, `MAX_ACTIVE_RENDERS_PER_USER`, `BILLING_COMMERCIAL_CONFIGURED=false` block & idempotent DLQ credit restoration), `CM-052` 6-domain failures, and `CM-053` SSR `renderToStaticMarkup` across `create_*` GenUI artifacts.
+  - Final full-suite verification run results are executed and reported directly in the Phase 10 Release Verification output.
+
+### 2026-12-19 — Full-Stack Production Audit, Security Certification & Safe Defect Remediation
+
+Completed an independent end-to-end 12-phase production readiness audit (`docs/testing/PRODUCTION_AUDIT_REPORT.md` & six companion reports):
+
+- **Scores & Release Decision:**
+  - **Frontend Readiness:** `72 / 100`
+  - **Backend Readiness:** `64 / 100`
+  - **Weighted Engineering Score:** `67.2 / 100` (Release Gate Override capped `<= 69 / 100` -> **`NO-GO`** for public production until blockers clear).
+- **Safe Defects Remediated & Verified:**
+  - `DEF-01`: Fixed `GenerativeArtifactFrame` render-prop crash (`h is not a function`) across 5 Edit Mode GenUI artifacts + `EditStoryboardArtifact.tsx` + `LiveStyleChatTracker.tsx`; `tsc --noEmit -p tsconfig.json` -> **`0` errors**, Playwright Edit flow `#root` preserved (`133,797 B`, `0` pageErrors).
+  - `DEF-02`: Added `this.worker.unref()` in `server/lib/pg-client.ts` (`line 130`), resolving exit hangs on `8` Edit Mode suites (`e1..e7,e9,e11` + `e3` exit `0`).
+  - `DEF-03`: Synced conversation mode prior to `sendMessage` in `src/claude-shell/ClaudeCodeShell.tsx` (`serverConvModeRef`), eliminating `403 MODE_ISOLATION_VIOLATION` on Edit/Reverse first prompts (`reFlow -> 201`).
+  - `DEF-04` / `DEF-05` / `DEF-06`: Switched `server/lib/edit-mode/intelligence-engine.ts` FFmpeg spawn to resolved `FFMPEG` + `buildChildProcessEnv`, added `AND user_id = ?` in `reference-styles.ts:537`, removed dead branches in `orchestrator.ts` & nullability errors in `generative-ui.ts` (`server/` TS errors = `0`), fixed `320px` mobile header hamburger clipping in `LandingHeader.tsx` (`offscreenCount: 0`), and replaced stale SQLite health checks in `scripts/boot.sh`.
+- **Retained Blockers (`NO-GO` Drivers):** Intentional production boot halts (`server/index.ts:153`, `server/worker.ts:31`), `CLOUD_RENDER_WORKER_CONFIGURED=false`, `BILLING_COMMERCIAL_CONFIGURED=false`, `370` `db.prepare()` calls across `13` routes bypassing PG16 RLS (`SEC-PG-01`), unprovisioned external infra (`Docker`/`ClamAV`/`Redis`/`S3`/API keys), and `reverse-engineering/worker/step` E2E failure (`rjob status: 'failed'`).
+

@@ -1303,24 +1303,22 @@ Mounted in [server/index.ts](file:///C:/Users/admin/Documents/framora/server/ind
 | `POST` | `/api/reverse-engineering/sets/:setId/analyze` | Queues durable `re_analysis_jobs` extraction (`full_analysis`) and returns job ID (`202`) |
 | `GET` | `/api/reverse-engineering/jobs/:jobId` | Polls durable job status, stage, progress, and errors (owner-only) |
 | `POST` | `/api/reverse-engineering/jobs/:jobId/cancel` | Requests cooperative cancellation on queued/running job |
-| `GET` | `/api/reverse-engineering/artifacts/:artifactId/stream` | Streams owner-scoped visual diagnostic artifacts (contact sheets, motion strips) |
+| `GET` | `/api/reverse-engineering/artifacts/:artifactId/download` | Streams owner-scoped visual diagnostic artifacts (contact sheets, motion strips) |
 | `GET` | `/api/reverse-engineering/styles` | Lists caller's private `My Styles` profiles |
-| `GET` | `/api/reverse-engineering/styles/:styleId` | Returns style profile, current revision, immutable revision history, latest 10s `9:16` preview metadata, and diff proposals |
-| `POST` | `/api/reverse-engineering/styles/:styleId/preview` | Renders fresh 10.00s `9:16` original-demo preview for current/specified revision via `engine.ts` + `qa-verifier.ts` |
-| `GET` | `/api/reverse-engineering/previews/:previewId/stream` | Supports Range-enabled streaming (`video`, `storyboard`, `poster`) for owner or admin reviewer |
-| `POST` | `/api/reverse-engineering/styles/:styleId/proposals` | Plans typed allowlisted `AstPatchOp[]` diff (`expectedBaseHash` checked) |
-| `POST` | `/api/reverse-engineering/styles/:styleId/proposals/:proposalId/apply` | Validates `expectedBaseHash` (`409` on mismatch), applies allowlisted ops into new immutable revision, renders fresh 10s `9:16` demo preview |
-| `POST` | `/api/reverse-engineering/styles/:styleId/proposals/:proposalId/reject` | Marks pending proposal rejected |
-| `POST` | `/api/reverse-engineering/styles/:styleId/rollback` | Restores a prior revision as a new append-only revision and renders fresh preview |
+| `GET` | `/api/reverse-engineering/styles/:styleId` | Returns style profile, current revision, immutable revision history, latest 10-30s sample preview metadata, and diff proposals |
+| `POST` | `/api/reverse-engineering/styles/:styleId/preview` | Renders fresh 10-30s original-demo preview (`9:16`, `16:9`, `1:1`, `4:5`) for current revision via `engine.ts` + `qa-verifier.ts` |
+| `GET` | `/api/reverse-engineering/previews/:previewId/media/:kind` | Streams preview media (`video`, `storyboard`, `poster`) for owner |
+| `POST` | `/api/reverse-engineering/styles/:styleId/proposals` | Plans typed allowlisted `AstPatchOp[]` diff + `unsupportedRequests[]` (`expectedBaseHash` checked) |
+| `POST` | `/api/reverse-engineering/styles/:styleId/proposals/:proposalId/decide` | Validates `expectedBaseHash` (`409` on mismatch); supports `'approve' | 'reject'` into immutable revision |
+| `POST` | `/api/reverse-engineering/styles/:styleId/rollback` | Restores a prior revision as a new append-only revision with full 14-domain/milestone recomputation |
 | `POST` | `/api/reverse-engineering/styles/:styleId/apply` | Links style into Edit Mode (`em_style_recipes`) or Create Mode (`reference_profiles`) |
-| `POST` | `/api/reverse-engineering/styles/:styleId/submit-public` | Submits verified 10s `9:16` demo style to optional curated review (`rightsAttested: true`) |
+| `POST` | `/api/reverse-engineering/styles/:styleId/submit` | Submits verified 10-30s demo style to optional curated review (`rightsAttested: true`) |
 | `GET` | `/api/reverse-engineering/templates` | Lists caller's Personal Video Templates |
 | `POST` | `/api/reverse-engineering/templates` | Creates Personal Video Template pinned to immutable style revision (`sourceStyleRevisionId` + hash) |
 | `GET` | `/api/reverse-engineering/templates/:templateId` | Returns template detail & immutable revision history |
-| `PATCH` | `/api/reverse-engineering/templates/:templateId` | Appends a new immutable template revision |
 | `GET` | `/api/reverse-engineering/catalog` | Returns published curated styles (signed sample preview/poster URLs; reuses `/api/public/styles` signature scheme) |
 | `GET` | `/api/reverse-engineering/admin/submissions` | Admin MFA-gated review queue for submitted RE styles |
-| `POST` | `/api/reverse-engineering/admin/submissions/:submissionId/review` | Admin MFA-gated review (`request_changes`, `reject`, `approve_publish` via `verify_re_style_submission` -> `transition_style_status`) |
+| `POST` | `/api/reverse-engineering/admin/submissions/:submissionId/review` | Admin MFA-gated review (`request_changes`, `reject`, `approve_publish` via `verify_re_style_submission` -> `transition_style_status`, and `disable_published` -> `UNPUBLISHED`) |
 
 ### Composer Mode & Chat Extensions
 - `PATCH /api/edit-mode/composer/sessions/:conversationId/mode`: Expanded enum to `'create' | 'edit' | 'reverse_engineering'`.

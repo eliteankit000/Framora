@@ -265,7 +265,7 @@ No live repository, Git history, cloud account, production secrets, deployed env
 
 | Component | Responsibility / boundary | Current status |
 |---|---|---|
-| Web client | Chat-first workspace, editing, upload UI and status display; never trusted for authorization or financial truth | Vite/React app exists; functional/accessibility completeness not proven |
+| Web client | Chat-first workspace, editing, upload UI and status display; never trusted for authorization or financial truth | Vite/React app updated (`2026-12-16`): `/legacy-ui` (`ClaudeCodeShell`) connected desktop shell with full-width `48px` `#111111` `TopBar` (one sidebar toggle + `28px` icon-only `/framora-icon.svg` branding + project switcher + `New chat` + `Account`) spanning directly above `[Sidebar (#111111, 256px <-> 68px rail at >=1024px; Escape/scroll-locked 256px drawer <1024px, zero nested header) | Main (#080808)]`, primary `New video` (`POST /api/projects`), `Search videos`, nested real `Projects` hierarchy, real `/api/auth/me` + `/api/usage` account telemetry, single-container `20px` rounded `Composer` with integrated `[Create] [Edit] [Reverse]` toolbar, persisted `ModeAnnouncementCard` banners, `ModeToolRegistry` server isolation, and 15 inline `ConversationArtifact` cards |
 | API/control plane | Identity, policy, domain validation, ownership, orchestration and safe contracts | Express routes exist; production hold remains |
 | Identity/session | Verify identity, sessions, role and MFA policy | Partial; production MFA/recovery/email verification blocked |
 | Project/media domain | Own projects, immutable source assets, versions and authorized media access | SQLite/local storage implementation |

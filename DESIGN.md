@@ -68,7 +68,7 @@
 ### 3.3 Typography, Spacing, Radii, Elevation & Layers
 - **Font Sans:** `Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif`
 - **Font Mono:** `ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace`
-- **Border Radii:** `xs: 4px`, `sm: 6px`, `md: 8px`, `lg: 12px`, `xl: 16px`
+- **Border Radii (`src/styles.css` `:root` → `tailwind.config.js`):** `xs: 6px`, `tooltip: 8px`, `sm: 9px`, `control: 10px`, `action: 11px`, `md: 12px`, `media: 14px`, `lg: 16px`, `xl: 20px`, `2xl: 24px`, `3xl: 28px`, `full: 9999px` (component rules: cards/bubbles/artifacts `16px`, composer/dialogs/modals `20px`, dropdowns/popovers/search/segmented controls/storyboard/timeline `12px`, video/image previews `14px`, sidebar actions `11px`, buttons/inputs `10px`, sidebar rows/icon buttons/active mode buttons `9px`, tooltips `8px`, badges `9999px`)
 - **Shadows:** `xs`, `sm`, `md`, `lg` anchored in neutral `#262624` alpha opacity (`tailwind.config.js`)
 - **Z-index Scale:** `composer: 10`, `popover: 50`, `modal: 60`, `toast: 70` (keep AppShell drawer/headers aligned cleanly inside layout stacking contexts)
 
@@ -145,8 +145,11 @@ FRAMORA uses a minimal, outlined, lightweight SVG icon language (`src/components
 - Interactive icons render as semantic `<button type="button">` (`IconActionButton`) with `aria-label`, optional `tooltip`, `aria-pressed` for toggles, `2px solid #D97757` `:focus-visible` outlines, and `disabled` opacity (`0.45`) without hover motion.
 
 ### Design governance
-- **Main `ClaudeCodeShell` dark workspace (`/legacy-ui`):** Uses `--cc-icon*` tokens on `#080808` / `#111111` / `#181818`.
-- **Landing (`/`), Auth (`/signin`, `/signup`), and Studios (`/app/studios/*`):** Retain the light-only `#FAF9F6` + `#6244C5` violet token system; dark icon tokens must never leak onto light-only routes.
+- **Main `ClaudeCodeShell` dark workspace (`/legacy-ui`):** Uses `--cc-icon*` tokens on `#080808` / `#111111` / `#181818` in a single connected desktop application shell:
+  1. **Full-Width Global Header (`TopBar.tsx`):** `48px` edge-to-edge toolbar sharing `#111111` (`--cc-sidebar`) surface with the sidebar and separated cleanly by a single horizontal hairline (`--cc-border`). Contains **one** authoritative sidebar toggle (`topbar-sidebar-toggle`), **icon-only** FRAMORA brand (`28px` `/framora-icon.svg`, zero top-left wordmark), active project switcher dropdown (Short/Long format, Aspect Ratio, Duration, Switch Project, Rename, New video project), `New chat`, and real `Account` menu.
+  2. **Connected Left Sidebar (`Sidebar.tsx`):** Begins directly beneath the global header (`#111111` surface, `border-right: 1px solid #292929` meeting the header divider cleanly, zero nested sidebar header or duplicate toggle). Docked on `>= 1024px` viewports transitioning between **expanded (`256px`)** and **collapsed icon rail (`68px`)** (`Ctrl/Cmd+B` or the global topbar toggle), and renders as an Escape- and scroll-locked slide-over drawer (`256px`, `< 1024px`) on tablet/mobile. Includes `New video` (`POST /api/projects`), debounced tenant-scoped `Search videos`, nested real `Projects` (`#sidebar-projects-list`), and bottom-anchored real authenticated account bar (`/api/auth/me` + `/api/usage`).
+  3. **Main Chat Workspace & Integrated Three-Mode Composer (`EmptyState.tsx`, `MessageList.tsx`, `Composer.tsx`, `ComposerModeSelector.tsx`):** `#080808` canvas centered directly beneath the global header beside the sidebar, containing the conversation thread with 15 typed interactive `ConversationArtifact` cards, persisted `ModeAnnouncementCard` banners, and one compact single-container `20px` rounded composer (`46px` auto-grow up to `176px` scroll) with `+`, `Tools` (`ComposerPlanSelector`), `[Create | Edit | Reverse]` (`ComposerModeSelector embedded`), Style selector, Engine Model selector, and circular `36px` Send button unified inside `composer-bottom-toolbar`. Permanent multi-panel `RightPanel`, `WorkflowRail`, external mode rows, and `/app/studios/*` pages are removed.
+- **Landing (`/`), Auth (`/signin`, `/signup`), and Auth Recovery:** Retain the light-only `#FAF9F6` + `#6244C5` violet token system; dark icon tokens must never leak onto light-only routes.
 
 ---
 

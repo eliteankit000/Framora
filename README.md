@@ -6,9 +6,9 @@
 
 > **SECURITY HOLD:** Production startup and the legacy demo seeder are blocked. Do not expose the development server. The older operational and security claims below may be outdated; see [security guidance](docs/SECURITY.md) and the [remediation report](docs/audit/SECURITY_REMEDIATION_REPORT.md) for current status.
 
-Script-to-video production studio — full-stack, light-theme-only, cloud-rendering-only.
+Script-to-video and AI conversational production studio — full-stack PostgreSQL 16 + BullMQ/outbox + Chat Generative UI application.
 Everything the product claims is measured: word counts come from code, reference attributes
-from pixel statistics, and render QA from the actual MP4 on disk.
+from pixel statistics, and render QA from the actual MP4 on disk via FFmpeg/FFprobe.
 
 ### Development and preview safety
 
@@ -24,12 +24,12 @@ Public demo authentication and reseeding are retired. The formerly seeded admini
 
 | Layer | Choice | Why |
 |---|---|---|
-| Client | Vite + React 19 + TypeScript + Tailwind | Fast dev loop, ships one bundle, no dark mode anywhere |
-| API | Express + Zod + better-sqlite3 | Single process, real persistence, strict schema validation per route |
-| Auth | scrypt (node KDF) + HttpOnly session cookies + RFC 6238 TOTP | No hand-rolled crypto primitives |
-| Storage | Private filesystem namespace behind authenticated routes | Every read is authorised per request, no public paths |
-| Queue | Durable SQLite-backed worker with state machine + events | Survives restarts, idempotent, exposes real progress |
-| Renderer | Bundled reference engine `vistoon-demo-kit@0.1.0` — Python/Pillow shot frames + FFmpeg encode/mix/master/QA | Code-driven, deterministic, **no AI video models** |
+| Client | Vite + React 19 + TypeScript + Tailwind | Fast dev loop (`#FAF9F6` / `#6244C5` on landing & auth; matte `#080808` / `#D97757` workspace shell per `CONF-001` in `DESIGN.md`) |
+| API | Express + Zod + PostgreSQL 16 (`pg` / `@electric-sql/pglite` dev) | Real persistence (`001`–`029` SQL migrations), `FORCE ROW LEVEL SECURITY`, strict `.strict()` schemas |
+| Auth | scrypt + HttpOnly session cookies + RFC 6238 TOTP MFA | Supabase auth identity bridge + encrypted MFA secrets + `requireVerifiedEmail` |
+| Storage | Private StorageProvider (`local` / S3-compatible) + signed URLs | Contained paths (`resolveContainedStoragePath`), magic-byte + malware scan, 500 MB quota |
+| Queue & Outbox | BullMQ + Redis + PostgreSQL `render_outbox` & RPCs (`028`) | Transactional outbox enqueue, dead-letter reconciliation releasing credits, lease recovery |
+| Video Engine | Create Mode (`render-engine.ts`, `timeline-exports.ts`), Edit Mode, Reverse Engineering V2 | Deterministic FFmpeg/Python composition, 11-node selective DAG cache, `-14 LUFS` master + strict QA |
 
 ## What is genuinely real
 
@@ -44,23 +44,15 @@ Public demo authentication and reseeding are retired. The formerly seeded admini
 
 ## Security controls implemented
 
-- Server-side authorisation on every route; tenant-owned records resolve through an ownership guard that returns **404 (never 403)** for cross-account IDs, so existence never leaks.
-- Strict Zod schemas with `.strict()` on mutations (mass assignment rejected), parameterised SQL everywhere.
-- Upload validation by **file signature** (PNG/JPEG/WebP/WAV/MP3/MP4/WebM/QuickTime), server-generated object names, size/duration caps, per-user quotas and a rights confirmation gate on reference profiles.
-- Session cookies are HttpOnly + SameSite=Lax (+ Secure in production), rotated on password change, revocable individually or all at once.
-- Rate limits per identity with a stricter budget for expensive endpoints (generation, uploads, renders, exports, admin).
-- Structured `audit_logs` for auth, admin and publication events; user-facing errors never include stack traces, paths or SQL.
-- Upload and render-processing kill switches are enforced server-side. Package testing remains unavailable without an isolated runner. Spend caps and render concurrency controls are not implemented.
-- Security headers (`nosniff`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, HSTS in production).
+- **Database & Tenant Isolation:** PostgreSQL 16 with `FORCE ROW LEVEL SECURITY` (`app.tenant_id`, role pinning via `framora_api` / `framora_worker` / `framora_runner`, `404` on foreign resources) across core, billing, Create Mode (`018`, `019`, `029`), Edit Mode (`020`, `021`), and Reverse Engineering (`023`, `024`).
+- **Quotas & Cost Safety:** Per-user 24h AI token cap (`CREATE_MODE_MAX_DAILY_TOKENS`), ElevenLabs 24h TTS character cap (`CREATE_MODE_MAX_DAILY_TTS_CHARS`), 500 MB account storage quota (`CREATE_MODE_MAX_USER_STORAGE_BYTES`), per-user concurrent render limit (`MAX_ACTIVE_RENDERS_PER_USER`), and transactional credit reservation/release + outbox DLQ credit restoration.
+- **Upload & Secrets Hygiene:** Magic-byte validation + ClamAV/malware scan (`scanBufferForMalware`), ZIP central-directory bomb rejection, `resolveContainedStoragePath` containment, prompt-injection delimiter isolation, `scrubSecrets()` log redaction, and `buildChildProcessEnv()` stripped worker environments.
+- **Release Holds Retained:** `CLOUD_RENDER_WORKER_CONFIGURED = false` (`server/lib/render-capability.ts`) and `BILLING_COMMERCIAL_CONFIGURED = false` (`server/lib/credits.ts`, `COM-01..17` blocked) fail closed in production until isolated cloud render workers, commercial pricing, external pen-test, and incident/backup drills are formally signed off.
 
 ## Deliberately *not* claimed
 
-- No "unhackable" claim. The PRD release gates (independent penetration test, restore drill, incident tabletop, privacy review) are **not** satisfied by this build — public launch would still require them.
-- The PRD's pre-built `studio-kit.zip` renderer (PocketSphinx/Remotion/Chromium) was **not** supplied to this workspace. The renderer adapter (`server/lib/engine.ts`) is the single seam where it would be bound; the bundled reference engine stands in so the pipeline is demonstrable end-to-end. Nothing claims Remotion/Chromium/PocketSphinx exists.
-- LLM drafting runs on a deterministic local engine (`provider: "local-deterministic"`). The adapter supports OpenAI/Anthropic server-side via `VISTOON_LLM_PROVIDER` + `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`; keys never reach the browser.
-- Payment provider is not integrated — beta quotas only, no card data touches the app.
-- `server/lib/jobs.ts` uses SQLite as the durable queue. Production would swap it for a managed queue/worker (`server/lib/jobs.ts` is the only file that would change).
-- SQLite stands in for PostgreSQL. RLS is therefore emulated by the application-level ownership guard rather than enforced in the database.
+- **No commercial billing or auto-publishing claims:** `BILLING_COMMERCIAL_CONFIGURED = false` keeps production credit charging blocked (`COM-01..17`), and `cm_platform_exports` / `em_platform_exports` produce verified downloadable media assets rather than OAuth direct social posting.
+- **External AI / Cloud dependencies:** OpenAI (`OPENAI_API_KEY`), ElevenLabs (`ELEVENLABS_API_KEY`), Redis (`REDIS_URL`), and isolated Docker render sandboxes require live credentials and infrastructure; tests use `CREATE_MODE_ALLOW_DETERMINISTIC` / `PLANNER_ALLOW_DETERMINISTIC` and `assertRendersEnabled` DI where noted.
 
 ## Project layout
 
