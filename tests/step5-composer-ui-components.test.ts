@@ -180,7 +180,7 @@ async function runComponentTests() {
 
   const themeCss = fs.readFileSync(path.resolve('src/claude-shell/theme.css'), 'utf-8');
   const portalTsx = fs.readFileSync(path.resolve('src/claude-shell/components/ComposerPortal.tsx'), 'utf-8');
-  const composerTsx = fs.readFileSync(path.resolve('src/claude-shell/components/Composer.tsx'), 'utf-8');
+  const styleModalTsx = fs.readFileSync(path.resolve('src/claude-shell/components/AnimationStyleModal.tsx'), 'utf-8');
 
   // Check 1: :root defines --cc-* tokens globally for portals
   const rootDefinesCard = /:root[^{]*\{[^}]*--cc-card:\s*#181818/s.test(themeCss);
@@ -199,27 +199,30 @@ async function runComponentTests() {
   const desktopNoBlurOnSurface = !/className=[^>]*fixed rounded-xl[^>]*backdrop-blur/s.test(portalTsx);
   check('ComposerPortal surface has NO backdrop blur on the surface itself', desktopNoBlurOnSurface);
 
-  // Check 3: Style Panel specifies solid opaque container and 560px max width
-  check('Style panel portal specifies 560px desktop width and 70vh max height',
-    composerTsx.includes('sm:w-[560px]') && composerTsx.includes('max-h-[70vh]')
+  // Check 3: Style Modal specifies responsive centered desktop size & 90dvh mobile sheet
+  check('AnimationStyleModal specifies min(960px, 92vw), min(680px, 85vh), and 90dvh mobile bottom sheet',
+    themeCss.includes('min(960px, 92vw)') && themeCss.includes('min(680px, 85vh)') && themeCss.includes('90dvh')
   );
 
-  // Check 4: Sticky header, sticky footer, and scrollable body
-  check('Style panel contains sticky header with Wand2 icon, title, and search input',
-    composerTsx.includes('Sticky Header') && composerTsx.includes('Wand2') && composerTsx.includes('styleSearchQuery')
+  // Check 4: Sticky header (with category chips), sticky footer, and scrollable body
+  check('AnimationStyleModal contains sticky header with Wand2 icon, title, search input, and category chips',
+    styleModalTsx.includes('Sticky Header') &&
+      styleModalTsx.includes('Wand2') &&
+      styleModalTsx.includes('styleSearchQuery') &&
+      styleModalTsx.includes('style-picker-categories')
   );
 
-  check('Style panel contains scrollable body with category pills row and 3-column grid',
-    composerTsx.includes('Scrollable Body') && composerTsx.includes('grid-cols-2 sm:grid-cols-3')
+  check('AnimationStyleModal contains scrollable body with responsive style-picker-grid',
+    styleModalTsx.includes('Scrollable Body') && styleModalTsx.includes('style-picker-grid')
   );
 
-  check('Style panel contains sticky footer with Clear and Apply style buttons',
-    composerTsx.includes('Sticky Footer') && composerTsx.includes('Clear') && composerTsx.includes('Apply style')
+  check('AnimationStyleModal contains sticky footer with Clear and Apply style buttons',
+    styleModalTsx.includes('Sticky Footer') && styleModalTsx.includes('Clear') && styleModalTsx.includes('Apply style')
   );
 
   // Check 5: Catalog failure notice is quiet helper size in header with var(--cc-muted)
-  const quietNoticeInHeader = composerTsx.includes("Couldn't load styles right now. Showing the built-in set.") &&
-    composerTsx.includes('text-[11px] text-[var(--cc-muted)]');
+  const quietNoticeInHeader = styleModalTsx.includes("Couldn't load styles right now. Showing the built-in set.") &&
+    styleModalTsx.includes('text-[11px] text-[var(--cc-muted)]');
   check('Quiet catalog failure notice rendered in header with var(--cc-muted) and Helper size', quietNoticeInHeader);
 
   console.log('\n============================================================');

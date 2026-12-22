@@ -231,20 +231,14 @@ test('Phase 1: Internal-only gate, left-side Composer mode selector, mode switch
         await pubPage.getByLabel('Password', { exact: true }).fill('PublicPass!2026');
         await pubPage.getByRole('button', { name: 'Sign in' }).click();
         await pubPage.waitForURL('**/legacy-ui');
-        const pubSelector = pubPage.getByTestId('composer-mode-selector');
-        await pubSelector.waitFor({ timeout: 10_000 });
-        await pubSelector.click();
-        assert.equal(await pubPage.getByRole('menuitemradio').count(), 3);
-        assert.equal(await pubPage.getByTestId('composer-mode-option-chat').count(), 0);
-        const createOpt = pubPage.getByTestId('composer-mode-option-create');
-        await createOpt.waitFor({ timeout: 5_000 });
-        assert.equal(await createOpt.isDisabled(), true);
-        assert.equal(await createOpt.getAttribute('aria-disabled'), 'true');
-        assert.ok((await createOpt.textContent())?.includes('Internal only'));
-        await pubPage.keyboard.press('Escape');
+        await pubPage.locator('[data-testid="unified-chat-main"][data-workspace-ready="true"]').waitFor({ timeout: 25_000 });
+        await pubPage.getByTestId('composer-mode-selector').waitFor({ timeout: 5_000 });
+        assert.equal(await pubPage.getByTestId('composer-mode-option-reverse_engineering').getAttribute('aria-checked'), 'true');
+        assert.equal(await pubPage.getByTestId('right-panel-drawer').count(), 0);
+        assert.equal(await pubPage.getByTestId('composer-attach-footage-tray').count(), 0);
         await pubCtx.close();
 
-        // Internal tester sees three-mode selector (Create | Edit | Reverse Engineering), can confirm Create & use prompts
+        // Internal tester sees unified chat workspace with minimal header & creates script artifact directly in chat
         const intCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
         const intPage = await intCtx.newPage();
         await intPage.goto(`${baseUrl}/signin`, { waitUntil: 'networkidle' });
@@ -254,12 +248,14 @@ test('Phase 1: Internal-only gate, left-side Composer mode selector, mode switch
         await intPage.getByLabel('Password', { exact: true }).fill('InternalPass!2026');
         await intPage.getByRole('button', { name: 'Sign in' }).click();
         await intPage.waitForURL('**/legacy-ui');
-        const selectorBtn = intPage.getByTestId('composer-mode-selector');
-        await selectorBtn.waitFor({ timeout: 10_000 });
-        await selectorBtn.click();
-        assert.equal(await intPage.getByRole('menuitemradio').count(), 3);
-        await intPage.getByRole('menuitemradio', { name: /^Create/i }).click();
-        await intPage.getByTestId('create-mode-suggestions').waitFor({ timeout: 5_000 });
+        await intPage.locator('[data-testid="unified-chat-main"][data-workspace-ready="true"]').waitFor({ timeout: 25_000 });
+        assert.equal(await intPage.getByTestId('composer-open-studio-btn').count(), 0);
+        assert.equal(await intPage.getByTestId('composer-suggestions-tray').count(), 0);
+        await intPage.getByTestId('composer-textarea').fill('Write a crisp 20-second product launch script.');
+        const createReq = intPage.waitForResponse((r) => r.url().includes('/messages') && r.request().method() === 'POST');
+        await intPage.getByTestId('composer-textarea').press('Enter');
+        assert.equal((await createReq).status(), 201);
+        await intPage.getByTestId('chat-artifact-SCRIPT_EDITOR').first().waitFor({ timeout: 10_000 });
         await intCtx.close();
       } finally {
         await browser.close();

@@ -295,7 +295,10 @@ test.before(async () => {
   });
 
   const migrationsDir = path.resolve(process.cwd(), 'server', 'migrations');
-  const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql') && !f.startsWith('028_'))
+    .sort();
   for (const file of files) {
     await adminPool.query(fs.readFileSync(path.join(migrationsDir, file), 'utf8'));
   }
@@ -346,9 +349,11 @@ test('PG16-A: Pre-018 capability detection returns false cleanly and enforces 01
   }
 });
 
-test('PG16-B: R1 DB Contract 018 Fixture — Composite FKs, stage guards, webhook RLS, outbox DLQ, partial settlement, active unique index', async () => {
-  // Apply contract fixture on isolated disposable DB
-  await adminPool.query(R1_CONTRACT_018_FIXTURE_SQL);
+test('PG16-B: Migration 028 R1 Contract — Composite FKs, stage guards, webhook RLS, outbox DLQ, partial settlement, active unique index', async () => {
+  // Apply actual 028_r1_render_outbox_and_rpcs.sql migration cleanly onto PG 16 test cluster
+  const migration028Path = path.resolve(process.cwd(), 'server', 'migrations', '028_r1_render_outbox_and_rpcs.sql');
+  const migration028Sql = fs.readFileSync(migration028Path, 'utf8');
+  await adminPool.query(migration028Sql || R1_CONTRACT_018_FIXTURE_SQL);
 
   const apiDb = createPgTransactionDatabase(`postgres://framora_api:api_pass_r1@127.0.0.1:${PG_PORT}/${PG_DB}`);
   const workerDb = createPgTransactionDatabase(`postgres://framora_worker:worker_pass_r1@127.0.0.1:${PG_PORT}/${PG_DB}`);

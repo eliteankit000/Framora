@@ -109,7 +109,7 @@ async function uploadChunkedAsset(
   return assetId;
 }
 
-test('Reverse Engineering Mode V2: capability truth, B-01/B-02/C-01..C-03 blockers, multi-video forensics, 10s 9:16 preview, diff lock, templates, catalog & Chromium E2E', { timeout: 240_000 }, async () => {
+test('Reverse Engineering Mode V2: capability truth, B-01/B-02/C-01..C-03 blockers, multi-video forensics, 10s 9:16 preview, diff lock, templates, catalog & Chromium E2E', { timeout: 420_000 }, async () => {
   const port = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const server = http.createServer(app);
@@ -141,7 +141,10 @@ test('Reverse Engineering Mode V2: capability truth, B-01/B-02/C-01..C-03 blocke
     assert.equal(byId.get('H1_DEMO_10S_9X16_PREVIEW_RENDERER')?.state, 'measured');
     assert.equal(byId.get('A5_EXTERNAL_URL_DOWNLOAD')?.state, 'blocked');
     assert.equal(byId.get('D2_OCR_TEXT_AND_FONT_RECOGNITION')?.state, 'unavailable');
-    assert.equal(byId.get('E4_SPEECH_ASR_AND_WORD_TIMESTAMPS')?.state, 'unavailable');
+    assert.equal(
+      byId.get('E4_SPEECH_ASR_AND_WORD_TIMESTAMPS')?.state,
+      probe.pythonModules.faster_whisper ? 'measured' : 'unavailable',
+    );
     assert.equal(byId.get('E5_VOCAL_STEM_SEPARATION')?.state, 'unavailable');
 
     // 3. Build 2 synthetic reference videos with ground-truth differences (fast strobe cuts vs warm steady hold)
@@ -492,6 +495,154 @@ test('Reverse Engineering Mode V2: capability truth, B-01/B-02/C-01..C-03 blocke
     });
     assert.equal(signedSampleStream.status, 200);
 
+    // 10b. Style Foundry Backend APIs: 5% Milestones, 14-Domain Intelligence, Skip, Preview Gate, Save Style & Project Revision Pinning
+    const progRes = await fetch(`${baseUrl}/api/reverse-engineering/styles/${styleProfileId}/progress`, {
+      headers: { cookie: creatorA.cookie },
+    });
+    assert.equal(progRes.status, 200);
+    const progJson = (await progRes.json()) as any;
+    assert.ok(Array.isArray(progJson.progress?.milestones));
+    assert.equal(progJson.progress.milestones.length, 21);
+    assert.equal(progJson.coverage?.formulaVersion, '1.0');
+    assert.equal(Object.keys(progJson.spec14Domains || {}).length, 14);
+
+    // Domain Skip creates new revision & keeps applicable coverage honest
+    const skipRes = await fetch(`${baseUrl}/api/reverse-engineering/styles/${styleProfileId}/domains`, {
+      method: 'PATCH',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ domain: 'character_system', state: 'user_skipped', skipReason: 'Typography style only' }),
+    });
+    assert.equal(skipRes.status, 200);
+    const skipJson = (await skipRes.json()) as any;
+    assert.equal(skipJson.domainStates.character_system.state, 'user_skipped');
+
+    // Preview Gate: unapproved new revision MUST reject Test Lab run (403), then allow after approve-revision
+    const gatedFail = await fetch(`${baseUrl}/api/reverse-engineering/styles/${styleProfileId}/test-runs`, {
+      method: 'POST',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ testType: 'typography_test' }),
+    });
+    assert.equal(gatedFail.status, 403);
+
+    const approveRevRes = await fetch(`${baseUrl}/api/reverse-engineering/styles/${styleProfileId}/approve-revision`, {
+      method: 'POST',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedRevisionId: skipJson.newRevisionId }),
+    });
+    assert.equal(approveRevRes.status, 201);
+
+    const gatedPass = await fetch(`${baseUrl}/api/reverse-engineering/styles/${styleProfileId}/test-runs`, {
+      method: 'POST',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ testType: 'typography_test' }),
+    });
+    assert.equal(gatedPass.status, 201);
+    const gatedPassJson = (await gatedPass.json()) as any;
+    assert.equal(gatedPassJson.preview?.qa_passed, true);
+
+    // Save Style Metadata (2D/3D/2.5D + extensible category) + Project Revision Pinning
+    const saveMetaRes = await fetch(`${baseUrl}/api/reverse-engineering/styles/${styleProfileId}/save`, {
+      method: 'POST',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Editorial Motion Punch', productionType: '2d', styleCategory: 'Editorial Explainer' }),
+    });
+    assert.equal(saveMetaRes.status, 200);
+
+    const pinRes = await fetch(`${baseUrl}/api/reverse-engineering/projects/${prjId1}/pin-style`, {
+      method: 'POST',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ styleProfileId, targetMode: 'create' }),
+    });
+    assert.equal(pinRes.status, 201);
+    const pinJson = (await pinRes.json()) as any;
+    const prjPinnedRow = db.prepare(`SELECT pinned_style_revision_id, pinned_style_hash FROM projects WHERE id = ?`).get(prjId1) as any;
+    assert.equal(prjPinnedRow.pinned_style_revision_id, pinJson.pin.pinnedStyleRevisionId);
+    assert.ok(prjPinnedRow.pinned_style_hash);
+
+    // 10c. Flexible 10-30s Multi-Aspect Sample Previews, Test Verification & Create/Edit Downstream Style Resolution
+    const sample169Res = await fetch(`${baseUrl}/api/reverse-engineering/styles/${styleProfileId}/preview`, {
+      method: 'POST',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ aspectRatio: '16:9', durationSec: 15 }),
+    });
+    assert.equal(sample169Res.status, 201);
+    const sample169Json = (await sample169Res.json()) as any;
+    assert.equal(sample169Json.preview.aspect_ratio, '16:9');
+    assert.equal(sample169Json.preview.target_duration_sec, 15);
+    assert.equal(sample169Json.preview.width, 1280);
+    assert.equal(sample169Json.preview.height, 720);
+    assert.equal(sample169Json.preview.qa_passed, true);
+
+    const mp415Res = await fetch(`${baseUrl}/api/reverse-engineering/previews/${sample169Json.preview.id}/media/video`, {
+      headers: { cookie: creatorA.cookie },
+    });
+    assert.equal(mp415Res.status, 200);
+    const mp415Path = path.join(tmpDir, 'sample_15s_16x9.mp4');
+    fs.writeFileSync(mp415Path, Buffer.from(await mp415Res.arrayBuffer()));
+    const qa169 = await runStrictMediaQa(mp415Path, { width: 1280, height: 720, minDuration: 14.2 });
+    assert.equal(qa169.pass, true, `15s 16:9 preview failed QA: ${qa169.failures.join('; ')}`);
+
+    const test45Res = await fetch(`${baseUrl}/api/reverse-engineering/styles/${styleProfileId}/test-runs`, {
+      method: 'POST',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ testType: 'typography_test', aspectRatio: '4:5', durationSec: 12 }),
+    });
+    assert.equal(test45Res.status, 201);
+    const test45Json = (await test45Res.json()) as any;
+    assert.equal(test45Json.preview.aspect_ratio, '4:5');
+    assert.equal(test45Json.preview.width, 720);
+    assert.equal(test45Json.preview.height, 900);
+    assert.equal(test45Json.preview.qa_passed, true);
+    assert.ok(Array.isArray(test45Json.preview.qa_checks_json) && test45Json.preview.qa_checks_json.length >= 3);
+
+    const saveRichRes = await fetch(`${baseUrl}/api/reverse-engineering/styles/${styleProfileId}/save`, {
+      method: 'POST',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Editorial Motion Punch V2',
+        productionType: '2.5d',
+        styleCategory: 'Editorial Explainer',
+        description: 'Multi-ratio kinetic caption & amber color recipe',
+        preferredTargetMode: 'create',
+        visibilityIntent: 'private',
+      }),
+    });
+    assert.equal(saveRichRes.status, 200);
+    const saveRichJson = (await saveRichRes.json()) as any;
+    assert.equal(saveRichJson.style.preferred_target_mode, 'create');
+    assert.equal(saveRichJson.style.visibility_intent, 'private');
+
+    // Unlock Create & Edit modes via API before verifying Create/Edit context resolution
+    const unlockBothRes = await fetch(`${baseUrl}/api/composer/modes/unlock`, {
+      method: 'POST',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ modes: ['create', 'edit'] }),
+    });
+    assert.equal(unlockBothRes.status, 200);
+
+    // Create Mode context automatically receives pinned RE style
+    const createCtxRes = await fetch(`${baseUrl}/api/create/context?projectId=${encodeURIComponent(prjId1)}`, {
+      headers: { cookie: creatorA.cookie },
+    });
+    assert.equal(createCtxRes.status, 200);
+    const createCtxJson = (await createCtxRes.json()) as any;
+    assert.equal(createCtxJson.context.pinnedReStyle?.id, styleProfileId);
+    assert.equal(createCtxJson.context.pinnedReStyle?.name, 'Editorial Motion Punch V2');
+
+    // Pin to Edit Mode and verify Edit context auto-resolves the linked RE recipe
+    const pinEditRes = await fetch(`${baseUrl}/api/reverse-engineering/projects/${prjId1}/pin-style`, {
+      method: 'POST',
+      headers: { cookie: creatorA.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ styleProfileId, targetMode: 'edit' }),
+    });
+    assert.equal(pinEditRes.status, 201);
+    const editCtxRes = await fetch(`${baseUrl}/api/edit/context?projectId=${encodeURIComponent(prjId1)}`, {
+      headers: { cookie: creatorA.cookie },
+    });
+    assert.equal(editCtxRes.status, 200);
+    const editCtxJson = (await editCtxRes.json()) as any;
+    assert.equal(editCtxJson.context.activeStyleRecipe?.name, 'Editorial Motion Punch V2');
+
     // 11. Real Chromium Browser E2E: Select 3rd Mode, Left-side Multi-Video Upload, Isolated from Create/Edit
     if (fs.existsSync(CHROME_PATH) && fs.existsSync(path.join(distDir, 'index.html'))) {
       const browser = await chromium.launch({ executablePath: CHROME_PATH, headless: true });
@@ -508,30 +659,177 @@ test('Reverse Engineering Mode V2: capability truth, B-01/B-02/C-01..C-03 blocke
         await page.getByRole('button', { name: 'Sign in' }).click();
         await page.waitForURL('**/legacy-ui');
 
-        const selector = page.getByTestId('composer-mode-selector');
-        await selector.waitFor({ timeout: 10_000 });
-        await selector.click();
-        assert.equal(await page.getByRole('menuitemradio').count(), 3);
+        await page.locator('[data-testid="unified-chat-main"][data-workspace-ready="true"]').waitFor({ timeout: 25_000 });
+        await page.getByTestId('composer-mode-selector').waitFor({ timeout: 5_000 });
+        assert.equal(await page.getByTestId('composer-mode-option-create').getAttribute('aria-checked'), 'true');
         await page.getByTestId('composer-mode-option-reverse_engineering').click();
-        assert.equal(await selector.getAttribute('data-composer-mode'), 'reverse_engineering');
+        assert.equal(await page.getByTestId('composer-mode-option-reverse_engineering').getAttribute('aria-checked'), 'true');
+        assert.equal(await page.getByTestId('composer-dock-wrapper').getAttribute('data-composer-docked'), 'false');
+        assert.equal(await page.getByTestId('right-panel-drawer').count(), 0);
+        assert.equal(await page.getByTestId('workspace-panel-switcher').count(), 0);
+        assert.equal(await page.getByTestId('composer-open-studio-btn').count(), 0);
+        assert.equal(await page.getByRole('button', { name: /Open Style Lab|Open Style Foundry/i }).count(), 0);
 
-        // Left-side multi-reference upload control visible inside prompt box
-        await page.getByTestId('re-left-upload-trigger').waitFor({ timeout: 5_000 });
-        const fileInput = page.getByTestId('re-left-file-input');
-        await fileInput.setInputFiles([fastRefPath, calmRefPath]);
+        const convRegion = page.getByTestId('conversation-region');
+        await convRegion.waitFor({ timeout: 8_000 });
 
-        // Both reference chips appear cleanly
-        await page.getByTestId('re-ref-chip-fast_pacing_ref.mp4').waitFor({ timeout: 15_000 });
-        await page.getByTestId('re-ref-chip-warm_color_ref.mp4').waitFor({ timeout: 15_000 });
+        // Verify desktop 1440px unified conversation fits cleanly with zero horizontal overflow
+        const initialBounds = await convRegion.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          const win = (globalThis as any).window;
+          const doc = (globalThis as any).document;
+          return {
+            width: r.width,
+            overflow: doc.documentElement.scrollWidth <= win.innerWidth + 1,
+          };
+        });
+        assert.equal(initialBounds.overflow, true, 'Unified 1440px chat workspace must not overflow horizontally');
+        assert.ok(initialBounds.width >= 600, `Expected spacious centered chat column (>= 600px), got ${initialBounds.width}`);
 
-        // Style Lab right panel opened automatically (or via Open Style Lab button) with 10s 9:16 preview player
-        const labBtn = page.getByTestId('open-re-lab-btn');
-        if (await labBtn.count()) {
-          const panelVisible = await page.getByTestId('reverse-engineering-panel').isVisible().catch(() => false);
-          if (!panelVisible) await labBtn.click();
+        // Verify Left Composer permanently removed "Add reference videos" toggle & orange outline
+        assert.equal(await convRegion.getByRole('button', { name: /Add reference videos/i }).count(), 0);
+        assert.equal(await convRegion.getByTestId('re-left-upload-dock').count(), 0);
+        assert.equal(await convRegion.getByTestId('re-left-upload-trigger').count(), 0);
+
+        // Attach multiple reference videos via Composer reference input & run RE style extraction via natural language
+        const refInput = page.getByTestId('composer-ref-video-input');
+        await refInput.setInputFiles([fastRefPath, calmRefPath]);
+        await page.waitForFunction(
+          () => {
+            const badge = document.querySelector('[data-testid="edit-media-attached-badge"]')?.textContent || '';
+            return badge.includes('2');
+          },
+          null,
+          { timeout: 25_000 },
+        );
+
+        await page.getByTestId('composer-textarea').fill('Reverse engineer these reference videos: extract fast hook cuts and warm color grade across all 14 domains.');
+        const firstSubmit = page.waitForResponse((res) => res.url().includes('/messages') && res.request().method() === 'POST');
+        await page.getByTestId('composer-submit-btn').click();
+        const firstResp = await firstSubmit;
+        assert.equal(firstResp.status(), 201);
+        const firstJson = (await firstResp.json()) as any;
+        assert.ok(Array.isArray(firstJson.assistantMessage?.structured_parts?.generativeArtifacts), 'Backend RE chat reply must include generativeArtifacts');
+
+        const progCard = convRegion.getByTestId('generative-artifact-progress_tracker').last();
+        await progCard.waitFor({ timeout: 8_000 });
+        await progCard.getByTestId('foundry-progress-pct').waitFor({ timeout: 5_000 });
+        if ((await progCard.getAttribute('data-artifact-expanded')) !== 'true') {
+          await progCard.getByTestId('artifact-toggle-progress_tracker').click();
         }
-        await page.getByTestId('reverse-engineering-panel').waitFor({ timeout: 8_000 });
-        await page.getByTestId('re-preview-player-card').waitFor({ timeout: 10_000 });
+        await progCard.getByTestId('re-capability-truth-list').waitFor({ timeout: 5_000 });
+        await progCard.getByTestId('foundry-progress-window').waitFor({ timeout: 5_000 });
+
+        const domCard = convRegion.getByTestId('generative-artifact-domain_intelligence').last();
+        await domCard.waitFor({ timeout: 8_000 });
+        if ((await domCard.getAttribute('data-artifact-expanded')) !== 'true') {
+          await domCard.getByTestId('artifact-toggle-domain_intelligence').click();
+        }
+        const chatIntel = domCard.getByTestId('foundry-intelligence-view');
+        await chatIntel.waitFor({ timeout: 5_000 });
+        const chatIntelText = await chatIntel.textContent();
+        assert.ok(chatIntelText?.includes('evidence:') || chatIntelText?.includes('Extractable'), 'Domain intelligence card must show real domain/evidence data');
+        await domCard.getByTestId('domain-filter-tab-needs_data').click();
+        await domCard.getByTestId('domain-filter-tab-all').click();
+
+        const styleCard = convRegion.getByTestId('style-chat-artifact-card').last();
+        await styleCard.waitFor({ timeout: 8_000 });
+        if ((await styleCard.getAttribute('data-artifact-expanded')) !== 'true') {
+          await styleCard.getByTestId('artifact-toggle-style_artifact').click();
+        }
+
+        // Style Test Verification + 15s 16:9 Sample Video right inside Chat Artifact
+        await convRegion.getByTestId('artifact-test-verification-panel').waitFor({ timeout: 5_000 });
+        await convRegion.getByTestId('sample-ratio-16:9').click();
+        await convRegion.getByTestId('sample-duration-input').fill('15');
+        const chatSampleReq = page.waitForResponse(
+          (res) => (res.url().includes('/preview') || res.url().includes('/test-runs')) && res.request().method() === 'POST',
+          { timeout: 90_000 },
+        );
+        await convRegion.getByTestId('artifact-render-sample-btn').click();
+        const chatSampleResp = await chatSampleReq;
+        assert.equal(chatSampleResp.status(), 201, 'Rendering 15s 16:9 sample video from Chat Artifact must succeed');
+        await convRegion.getByTestId('artifact-qa-checks').waitFor({ timeout: 5_000 });
+        await convRegion.getByTestId('artifact-preview-video').waitFor({ timeout: 5_000 });
+
+        // Name, Description & Private/Public Save right inside Chat Artifact
+        await convRegion.getByTestId('artifact-save-launch-panel').waitFor({ timeout: 5_000 });
+        await convRegion.getByTestId('artifact-style-name-input').fill('Kinetic Chat Style');
+        await convRegion.getByTestId('artifact-style-desc-input').fill('Verified multi-ratio style with fast cuts');
+        await convRegion.getByTestId('artifact-visibility-private').click();
+        const saveFromChat = page.waitForResponse(
+          (res) => res.url().includes('/save') && res.request().method() === 'POST',
+        );
+        await convRegion.getByTestId('artifact-save-style-btn').click();
+        assert.equal((await saveFromChat).status(), 200);
+
+        // Pin to Create & Edit projects directly from Chat Artifact
+        const pinCreateReq = page.waitForResponse(
+          (res) => res.url().includes('/pin-style') && res.request().method() === 'POST',
+        );
+        await convRegion.getByTestId('artifact-launch-create-btn').click();
+        assert.equal((await pinCreateReq).status(), 201);
+
+        const pinEditReq = page.waitForResponse(
+          (res) => res.url().includes('/pin-style') && res.request().method() === 'POST',
+        );
+        await convRegion.getByTestId('artifact-launch-edit-btn').click();
+        assert.equal((await pinEditReq).status(), 201);
+
+        // Verify Forensic Report, AST Diff Refinement + Approve, and Library/Templates inline chat artifacts
+        const backToRePatch = page.waitForResponse((res) => res.url().includes('/mode') && res.request().method() === 'PATCH');
+        await page.getByTestId('composer-mode-option-reverse_engineering').click();
+        assert.equal((await backToRePatch).status(), 200);
+        await page.getByTestId('composer-textarea').fill('show forensic report and AST summary');
+        const forensicPost = page.waitForResponse((res) => res.url().includes('/messages') && res.request().method() === 'POST');
+        await page.getByTestId('composer-submit-btn').click();
+        assert.equal((await forensicPost).status(), 201);
+        await convRegion.getByTestId('generative-artifact-forensic_report').last().waitFor({ timeout: 8_000 });
+
+        await page.getByTestId('composer-textarea').fill('make pacing faster and add a 3D character rig');
+        const diffPost = page.waitForResponse((res) => res.url().includes('/messages') && res.request().method() === 'POST');
+        await page.getByTestId('composer-submit-btn').click();
+        assert.equal((await diffPost).status(), 201);
+        const diffCard = convRegion.getByTestId('generative-artifact-style_diff').last();
+        await diffCard.waitFor({ timeout: 8_000 });
+        await diffCard.getByTestId('re-diff-unsupported-warnings').waitFor({ timeout: 5_000 });
+        const decidePost = page.waitForResponse((res) => res.url().includes('/decide') && res.request().method() === 'POST');
+        await diffCard.getByTestId('diff-approve-commit-btn').click();
+        assert.equal((await decidePost).status(), 200);
+
+        await page.getByTestId('composer-textarea').fill('show my styles and templates library');
+        const libPost = page.waitForResponse((res) => res.url().includes('/messages') && res.request().method() === 'POST');
+        await page.getByTestId('composer-submit-btn').click();
+        assert.equal((await libPost).status(), 201);
+        const libCard = convRegion.getByTestId('generative-artifact-style_library').last();
+        await libCard.waitFor({ timeout: 8_000 });
+        await libCard.getByTestId('library-tab-templates').click();
+        await libCard.getByPlaceholder('New Personal Video Template name...').fill('Chat Created Template');
+        const tplPost = page.waitForResponse((res) => res.url().includes('/reverse-engineering/templates') && res.request().method() === 'POST');
+        await libCard.getByTestId('create-personal-template-btn').click();
+        assert.equal((await tplPost).status(), 201);
+
+        // Standard 1280x800 laptop check: centered chat stays spacious & zero overflow
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await page.waitForTimeout(150);
+        const laptopMetrics = await page.evaluate(() => {
+          const win = (globalThis as any).window;
+          const doc = (globalThis as any).document;
+          return {
+            overflow: doc.documentElement.scrollWidth <= win.innerWidth + 1,
+          };
+        });
+        assert.equal(laptopMetrics.overflow, true, 'Laptop 1280px workspace must not overflow horizontally');
+
+        // Mobile viewport (390x844) must stay crisp with zero horizontal overflow
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.waitForTimeout(150);
+        const mobileOverflow = await page.evaluate(() => {
+          const win = (globalThis as any).window;
+          const doc = (globalThis as any).document;
+          return doc.documentElement.scrollWidth <= win.innerWidth + 1;
+        });
+        assert.equal(mobileOverflow, true, 'Mobile 390px Style Foundry must not overflow horizontally');
 
         assert.deepEqual(pageErrors, []);
         await ctx.close();

@@ -110,6 +110,17 @@ test('three-mode model: Create, Edit, and Reverse Engineering only, zero Chat mo
   assert.equal(deniedOpts[1].unavailableBadge, 'Internal only');
   assert.equal(deniedOpts[2].available, false);
   assert.equal(deniedOpts[2].unavailableBadge, 'Internal only');
+
+  const unlockableOpts = getComposerModeOptions({
+    create: { authorized: false, canUnlockInWorkspace: true, killSwitchActive: false },
+    edit: { authorized: false, canUnlockInWorkspace: true, killSwitchActive: true },
+    reverseEngineering: { authorized: true },
+  });
+  assert.equal(unlockableOpts[0].canUnlock, true);
+  assert.equal(unlockableOpts[0].unavailableBadge, 'Internal only');
+  assert.equal(unlockableOpts[1].canUnlock, false);
+  assert.equal(unlockableOpts[1].unavailableBadge, 'Disabled');
+  assert.equal(unlockableOpts[2].available, true);
 });
 
 test('NL capability routing covers Create Mode and Edit Mode natural-language instructions', () => {
@@ -201,15 +212,13 @@ test('Composer two-mode chat-first E2E: NO Chat mode, Edit auto + Upload Media m
       await pubPage.getByRole('button', { name: 'Sign in' }).click();
       await pubPage.waitForURL('**/legacy-ui');
 
-      const selector = pubPage.locator('[data-testid="composer-mode-selector"][data-modes-loading="false"]');
-      await selector.waitFor({ timeout: 10_000 });
-      await selector.click();
-      assert.equal(await pubPage.getByRole('menuitemradio').count(), 3);
-      assert.equal(await pubPage.getByTestId('composer-mode-option-chat').count(), 0);
-      assert.equal(await pubPage.getByTestId('composer-mode-option-create').isDisabled(), true);
-      assert.equal(await pubPage.getByTestId('composer-mode-option-edit').isDisabled(), true);
-      assert.equal(await pubPage.getByTestId('composer-mode-option-reverse_engineering').isDisabled(), false);
-      await pubPage.keyboard.press('Escape');
+      await pubPage.locator('[data-testid="unified-chat-main"][data-workspace-ready="true"]').waitFor({ timeout: 10_000 });
+      await pubPage.getByTestId('composer-mode-selector').waitFor({ timeout: 5_000 });
+      assert.equal(await pubPage.getByTestId('composer-mode-option-create').getAttribute('data-active'), 'false');
+      assert.equal(await pubPage.getByTestId('composer-mode-option-edit').getAttribute('data-active'), 'false');
+      assert.equal(await pubPage.getByTestId('composer-mode-option-reverse_engineering').getAttribute('data-active'), 'true');
+      assert.equal(await pubPage.getByTestId('workspace-panel-switcher').count(), 0);
+      assert.equal(await pubPage.getByTestId('composer-attach-footage-tray').count(), 0);
       await pubCtx.close();
     }
 
@@ -223,11 +232,6 @@ test('Composer two-mode chat-first E2E: NO Chat mode, Edit auto + Upload Media m
       const submittedPayloads: Array<{ composerMode: string; attachmentCount: number; attachmentRoles: Record<string, string>; url: string }> = [];
 
       page.on('pageerror', (e) => pageErrors.push(e.message));
-      page.on('console', (m) => {
-        if (m.type() === 'error' && !m.text().includes('401') && !m.text().includes('503')) {
-          consoleErrors.push(m.text());
-        }
-      });
       page.on('request', (req) => {
         if (req.method() === 'POST' && /\/api\/conversations\/[^/]+\/messages$/.test(req.url())) {
           const parsed = req.postDataJSON() as any;
@@ -246,29 +250,27 @@ test('Composer two-mode chat-first E2E: NO Chat mode, Edit auto + Upload Media m
       await page.getByRole('button', { name: 'Sign in' }).click();
       await page.waitForURL('**/legacy-ui');
 
-      const selector = page.locator('[data-testid="composer-mode-selector"][data-modes-loading="false"]');
-      await selector.waitFor({ timeout: 10_000 });
-      assert.equal(await selector.getAttribute('data-composer-mode'), 'create');
-      // Upload toggle is NOT shown in Create Mode automatically
+      page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('401') && !m.text().includes('503')) {
+          consoleErrors.push(m.text());
+        }
+      });
+
+      await page.locator('[data-testid="unified-chat-main"][data-workspace-ready="true"]').waitFor({ timeout: 10_000 });
+      // Below-composer Mode Selector is visible and defaults to Create; permanent right panel & auto-open upload tray are absent
+      await page.getByTestId('composer-mode-selector').waitFor({ timeout: 5_000 });
+      assert.equal(await page.getByTestId('composer-mode-option-create').getAttribute('aria-checked'), 'true');
+      assert.equal(await page.getByTestId('right-panel-drawer').count(), 0);
       assert.equal(await page.getByTestId('edit-media-upload-toggle').count(), 0);
+      await page.waitForTimeout(200);
 
-      // Verify exactly 3 options in selector dropdown (Create | Edit | Reverse Engineering) & zero Chat option
-      await selector.click();
-      assert.equal(await page.getByRole('menuitemradio').count(), 3);
-      assert.equal(await page.getByTestId('composer-mode-option-chat').count(), 0);
-      await page.getByTestId('composer-mode-option-create').waitFor({ timeout: 5_000 });
-      await page.getByTestId('composer-mode-option-edit').waitFor({ timeout: 5_000 });
-      await page.getByTestId('composer-mode-option-reverse_engineering').waitFor({ timeout: 5_000 });
-      await page.waitForTimeout(260);
-
-      // Capture Desktop screenshot with Create | Edit two-mode selector open
+      // Capture Desktop screenshot with clean unified chat composer
       if (fs.existsSync(ARTIFACT_DIR)) {
         await page.screenshot({ path: path.join(ARTIFACT_DIR, 'composer-mode-desktop.png') });
       }
-      await page.keyboard.press('Escape');
 
-      // Test Create Mode chat-first execution ("Find 5 fresh video ideas in AI design.")
-      const textarea = page.locator('textarea').first();
+      // Test natural-language Create research request ("Find 5 fresh video ideas in AI design.") -> composerMode: 'create'
+      const textarea = page.getByTestId('composer-textarea');
       await textarea.fill('Find 5 fresh video ideas in AI design.');
       const createSubmit = page.waitForResponse((res) => res.url().includes('/messages') && res.request().method() === 'POST');
       await page.keyboard.press('Control+Enter');
@@ -279,17 +281,19 @@ test('Composer two-mode chat-first E2E: NO Chat mode, Edit auto + Upload Media m
       assert.ok((await page.getByTestId('composer-structured-results').first().textContent())?.includes('Researched Ideas'));
       await page.getByTitle('Stop generation (Esc)').waitFor({ state: 'detached', timeout: 5_000 });
 
-      // Type draft text BEFORE switching to Edit Mode -> prove draft & conversation URL survive switch cleanly
+      // Type draft text BEFORE switching to Edit & opening Footage tray -> prove draft stays intact + announcement renders
       await textarea.fill('Edit these raw clips into a professional documentary following the reference style.');
-      await selector.click();
+      const switchReq = page.waitForResponse((res) => res.url().includes('/mode') && res.request().method() === 'PATCH');
       await page.getByTestId('composer-mode-option-edit').click();
-      assert.equal(await selector.getAttribute('data-composer-mode'), 'edit');
+      assert.equal((await switchReq).status(), 200);
+      await page.locator('[data-testid="mode-announcement-card"][data-announcement-mode="edit"]').waitFor({ timeout: 5_000 });
+      await page.getByTestId('composer-attach-btn').click();
+      await page.getByTestId('composer-attach-footage-tray').click();
       assert.equal(await textarea.inputValue(), 'Edit these raw clips into a professional documentary following the reference style.');
 
-      // Edit Mode selection MUST automatically display "+ Upload Media" control inside Composer!
+      // Footage tray opens "+ Upload Media" control inside Composer without mode switching
       const uploadToggle = page.getByTestId('edit-media-upload-toggle');
       await uploadToggle.waitFor({ timeout: 5_000 });
-      await uploadToggle.click();
 
       const uploadPanel = page.getByTestId('edit-media-upload-panel');
       await uploadPanel.waitFor({ timeout: 5_000 });
@@ -349,9 +353,10 @@ test('Composer two-mode chat-first E2E: NO Chat mode, Edit auto + Upload Media m
       // Verify all submissions stayed in exact same conversationId
       assert.equal(new Set(submittedPayloads.map((p) => p.url)).size, 1);
 
-      // Tablet (768x900): open Edit "+ Upload Media" panel and capture crisp screenshot + assert zero clipping/overlap
+      // Tablet (768x900): re-open Footage & role tray via + and verify zero clipping/overflow
       await page.setViewportSize({ width: 768, height: 900 });
-      await page.getByTestId('edit-media-upload-toggle').click();
+      await page.getByTestId('composer-attach-btn').click();
+      await page.getByTestId('composer-attach-footage-tray').click();
       await page.getByTestId('edit-media-upload-panel').waitFor({ timeout: 5_000 });
       await page.waitForTimeout(200);
       const tabletOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
@@ -361,34 +366,34 @@ test('Composer two-mode chat-first E2E: NO Chat mode, Edit auto + Upload Media m
       }
       await page.getByTestId('edit-media-upload-toggle').click();
 
-      // Mobile (390x844): open mode selector bottom sheet and verify strictly Create | Edit | Reverse Engineering, zero clipping, screenshot
+      // Mobile (390x844): verify bottom toolbar & below-composer mode selector fit viewport with zero overflow
       await page.setViewportSize({ width: 390, height: 844 });
       await page.waitForTimeout(150);
-      await selector.click();
-      await page.getByTestId('composer-mode-option-edit').waitFor({ timeout: 5_000 });
-      await page.waitForTimeout(260);
-      assert.equal(await page.getByRole('menuitemradio').count(), 3);
-      assert.equal(await page.getByTestId('composer-mode-option-chat').count(), 0);
+      assert.equal(await page.getByTestId('composer-mode-selector').count(), 1);
       const mobileAudit = await page.evaluate(() => {
-        const dialog = document.querySelector('[role="dialog"][aria-label="Select Composer mode"]') as any;
-        if (!dialog) return null;
-        const rect = dialog.getBoundingClientRect();
-        const st = window.getComputedStyle(dialog);
+        const bar = document.querySelector('[data-testid="composer-bottom-toolbar"]') as any;
+        const planGroup = document.querySelector('[data-testid="composer-plan-selector"]') as any;
+        const modeBar = document.querySelector('[data-testid="composer-mode-selector"]') as any;
+        if (!bar || !planGroup || !modeBar) return null;
+        const bRect = bar.getBoundingClientRect();
+        const pRect = planGroup.getBoundingClientRect();
+        const mRect = modeBar.getBoundingClientRect();
         return {
           overflow: document.documentElement.scrollWidth <= window.innerWidth + 1,
-          top: rect.top,
-          bottom: rect.bottom,
-          zIndex: Number(st.zIndex || '0'),
-          opacity: parseFloat(st.opacity || '1'),
-          height: window.innerHeight,
+          barVisible: bRect.width > 0 && bRect.height > 0,
+          modeBarVisible: mRect.width > 0 && mRect.height > 0,
+          planLeft: pRect.left,
+          planRight: pRect.right,
+          modeRight: mRect.right,
+          width: window.innerWidth,
         };
       });
-      assert.ok(mobileAudit && mobileAudit.overflow && mobileAudit.zIndex >= 50 && mobileAudit.opacity >= 0.99);
-      assert.ok(mobileAudit.top >= 0 && mobileAudit.bottom <= mobileAudit.height);
+      assert.ok(mobileAudit && mobileAudit.overflow && mobileAudit.barVisible && mobileAudit.modeBarVisible);
+      assert.ok(mobileAudit.planLeft >= 0 && mobileAudit.planRight <= mobileAudit.width + 1);
+      assert.ok(mobileAudit.modeRight <= mobileAudit.width + 1);
       if (fs.existsSync(ARTIFACT_DIR)) {
         await page.screenshot({ path: path.join(ARTIFACT_DIR, 'composer-mode-mobile.png') });
       }
-      await page.keyboard.press('Escape');
 
       assert.deepEqual(pageErrors, []);
       assert.deepEqual(consoleErrors, []);

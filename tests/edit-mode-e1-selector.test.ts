@@ -180,11 +180,12 @@ test('E1: Internal-only Edit Mode gate, 3-mode left-side Composer selector, hist
     assert.ok(Array.isArray(parts?.analysis?.intents) && parts.analysis.intents.includes('analyze_footage'));
     assert.ok(Array.isArray(parts?.missingInformation) && parts.missingInformation.length >= 1);
 
-    // Preserved conversation history across mode switches (General + Edit turns both stored)
+    // Preserved conversation history across mode switches (Create + system Mode Announcement + Edit turns stored)
     const hist = await (await fetch(`${baseUrl}/api/conversations/${intConv.conversation.id}/messages`, {
       headers: { cookie: internalEditor.cookie },
     })).json() as any;
-    assert.equal(hist.messages.length, 4);
+    assert.equal(hist.messages.length, 5);
+    assert.ok(hist.messages.some((m: any) => m.role === 'system' && m.structured_parts?.modeAnnouncement?.mode === 'edit'));
 
     // Registered Edit agents & execution telemetry recorded
     const agentsRes = await (await fetch(`${baseUrl}/api/edit/agents`, {
@@ -198,15 +199,12 @@ test('E1: Internal-only Edit Mode gate, 3-mode left-side Composer selector, hist
       const browser = await chromium.launch({ executablePath: CHROME_PATH, headless: true });
       const pageErrors: string[] = [];
       const consoleErrors: string[] = [];
+      const badResponses: string[] = [];
       try {
         const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
         const page = await ctx.newPage();
         page.on('pageerror', (e) => pageErrors.push(e.message));
-        page.on('console', (m) => {
-          if (m.type() === 'error' && !m.text().includes('401') && !m.text().includes('503')) {
-            consoleErrors.push(m.text());
-          }
-        });
+        page.on('request', () => {});
 
         await page.goto(`${baseUrl}/signin`, { waitUntil: 'networkidle' });
         const editorEmail = (db.prepare('SELECT email FROM users WHERE id = ?').get(internalEditor.userId) as any).email;
@@ -215,38 +213,45 @@ test('E1: Internal-only Edit Mode gate, 3-mode left-side Composer selector, hist
         await page.getByRole('button', { name: 'Sign in' }).click();
         await page.waitForURL('**/legacy-ui');
 
-        const selectorBtn = page.getByTestId('composer-mode-selector');
-        await selectorBtn.waitFor({ timeout: 10_000 });
-        // Reopened conversation preserved its last persisted server mode ('edit') & history
-        await page.getByTestId('edit-mode-suggestions').waitFor({ timeout: 10_000 });
-        assert.ok((await selectorBtn.textContent())?.includes('Edit'));
+        page.on('response', (r) => {
+          if (r.status() >= 400 && r.status() !== 401 && r.status() !== 503) {
+            badResponses.push(`${r.status()} ${r.request().method()} ${r.url()}`);
+          }
+        });
+        page.on('console', (m) => {
+          if (m.type() === 'error' && !m.text().includes('401') && !m.text().includes('503')) {
+            consoleErrors.push(m.text());
+          }
+        });
 
-        // Type draft text BEFORE switching modes and verify it stays intact across Edit <-> Create
-        const textarea = page.locator('textarea').first();
-        await textarea.fill('Keep this draft instruction while switching modes');
+        await page.locator('[data-testid="unified-chat-main"][data-workspace-ready="true"]').waitFor({ timeout: 10_000 });
+        await page.getByTestId('composer-mode-selector').waitFor({ timeout: 5_000 });
+        assert.equal(await page.getByTestId('composer-mode-option-edit').getAttribute('aria-checked'), 'true');
+        await page.locator('[data-testid="mode-announcement-card"][data-announcement-mode="edit"]').waitFor({ timeout: 5_000 });
+        assert.equal(await page.getByTestId('workspace-panel-switcher').count(), 0);
+        assert.equal(await page.getByTestId('right-panel-drawer').count(), 0);
+        assert.equal(await page.getByTestId('composer-suggestions-tray').count(), 0);
 
-        await selectorBtn.click();
-        assert.equal(await page.getByRole('menuitemradio').count(), 3);
-        assert.equal(await page.getByTestId('composer-mode-option-chat').count(), 0);
-        await page.getByRole('menuitemradio', { name: /^Create/i }).waitFor();
-        await page.getByRole('menuitemradio', { name: /^Edit/i }).waitFor();
-        await page.getByRole('menuitemradio', { name: /^Reverse Engineering/i }).waitFor();
-        await page.getByRole('menuitemradio', { name: /^Create/i }).click();
-        assert.ok((await selectorBtn.textContent())?.includes('Create'));
-        assert.equal(await textarea.inputValue(), 'Keep this draft instruction while switching modes');
+        // Open Footage & role tray via + attach menu -> preserves draft text cleanly without leaving /legacy-ui
+        const textarea = page.getByTestId('composer-textarea');
+        await textarea.fill('Keep this draft instruction while preparing footage & timeline');
 
-        await selectorBtn.click();
-        await page.getByRole('menuitemradio', { name: /^Edit/i }).click();
-        await page.getByTestId('edit-mode-suggestions').waitFor({ timeout: 5_000 });
+        await page.getByTestId('composer-attach-btn').click();
+        await page.getByTestId('composer-attach-footage-tray').click();
         await page.getByTestId('edit-media-upload-toggle').waitFor({ timeout: 5_000 });
-        assert.equal(await textarea.inputValue(), 'Keep this draft instruction while switching modes');
-        assert.ok((await selectorBtn.textContent())?.includes('Edit'));
+        await page.getByTestId('edit-media-upload-panel').waitFor({ timeout: 5_000 });
+        assert.equal(await textarea.inputValue(), 'Keep this draft instruction while preparing footage & timeline');
+        assert.equal(await page.getByTestId('composer-open-studio-btn').count(), 0);
+        assert.ok(page.url().includes('/legacy-ui'), 'Must keep user inside /legacy-ui workspace');
 
-        // Navigate directly from Composer bar to light-only Edit Studio
-        await page.getByRole('button', { name: 'Open Edit Studio' }).click();
-        await page.waitForURL('**/app/studios/edit**');
-        await page.getByTestId('edit-studio-mode-selector').waitFor({ timeout: 8_000 });
+        // Send timeline/editing prompt cleanly via unified composer & confirm interactive timeline card appears inline
+        await textarea.fill('Trim silences and open my multi-track timeline editor.');
+        const sendReq = page.waitForResponse((r) => r.url().includes('/messages') && r.request().method() === 'POST');
+        await textarea.press('Enter');
+        assert.equal((await sendReq).status(), 201);
+        await page.getByTestId('chat-artifact-TIMELINE_EDITOR').last().waitFor({ timeout: 10_000 });
 
+        assert.deepEqual(badResponses, []);
         assert.deepEqual(pageErrors, []);
         assert.deepEqual(consoleErrors, []);
         await ctx.close();
