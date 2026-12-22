@@ -90,15 +90,11 @@ kill_port_holders
 wait_ports_free
 
 # -- 3. database ------------------------------------------------------------
-# Never delete, recreate or reseed user data on failed integrity checks.
-if [ -f data/vistoon.db ]; then
-  if ! node -e "process.exit(require('better-sqlite3')('data/vistoon.db',{readonly:true}).pragma('integrity_check',{simple:true})==='ok'?0:1)" 2>/dev/null; then
-    say "database integrity check failed; stopped without modifying data"
-    exit 1
-  fi
-  say "database ok"
+# PostgreSQL migrations run through server startup/worker initialization; never drop or reset user data here.
+if [ -n "${DATABASE_URL:-}${DATABASE_URL_API:-}" ]; then
+  say "external PostgreSQL connection configured"
 else
-  say "no database found; starting with an empty database (no demo accounts)"
+  say "starting with development/test PostgreSQL bridge (server/migrations)"
 fi
 
 # -- 4. supervise -----------------------------------------------------------
