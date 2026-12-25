@@ -380,7 +380,12 @@ async function executeStreamingRun(params: {
     },
   });
 
-  let result: { content: string; metadata: Record<string, unknown>; structuredParts: any } | null = null;
+  let result: {
+    content: string;
+    metadata: Record<string, unknown>;
+    structuredParts: any;
+    policyDecisions?: ReturnType<typeof evaluateArtifactPolicyGate>['decisions'];
+  } | null = null;
   try {
     result = await params.executeWork(ctrl.signal);
   } catch (err: any) {
