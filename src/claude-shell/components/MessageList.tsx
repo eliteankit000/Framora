@@ -5,6 +5,7 @@ import { UserMessage } from './UserMessage';
 import { AssistantMessage } from './AssistantMessage';
 import { ModeAnnouncementCard } from './ModeAnnouncementCard';
 import type { CompactionBannerData, StreamConnectionStatus } from '../chat/types';
+import type { ArtifactSelection } from '../chat/selectionClient';
 import type { GenerativeActionHandlers } from '../generative-ui/actions';
 import type { StyleFoundryController } from './foundry/useStyleFoundryController';
 import type { CreateWorkspaceController } from './workspace/useCreateWorkspace';
@@ -31,6 +32,8 @@ interface MessageListProps {
   reController?: StyleFoundryController;
   onSwitchMode?: (mode: ComposerMode) => void;
   generativeActionHandlers?: GenerativeActionHandlers;
+  activeSelections?: ArtifactSelection[];
+  onChangeArtifactSelection?: (artifactId: string, next: ArtifactSelection | null) => void;
   compaction?: CompactionBannerData | null;
   connectionStatus?: StreamConnectionStatus;
 }
@@ -60,6 +63,8 @@ export const MessageList: React.FC<MessageListProps> = ({
   reController,
   onSwitchMode,
   generativeActionHandlers,
+  activeSelections,
+  onChangeArtifactSelection,
   compaction,
   connectionStatus,
 }) => {
@@ -340,6 +345,13 @@ export const MessageList: React.FC<MessageListProps> = ({
                   timestamp={message.timestamp}
                   attachments={message.attachments}
                   selectionRef={message.selectionRef}
+                  selectionRefs={
+                    Array.isArray(message.parts)
+                      ? message.parts
+                          .filter((p) => p?.type === 'selection_ref' && p.data)
+                          .map((p) => p.data as Record<string, unknown>)
+                      : undefined
+                  }
                   canEdit={message.id === lastUserMessageId && Boolean(onEditResend)}
                   onEditResend={
                     onEditResend ? (nextText) => onEditResend(message.id, nextText) : undefined
@@ -380,6 +392,8 @@ export const MessageList: React.FC<MessageListProps> = ({
                   isLatestReMessage={message.id === latestReMessageId}
                   isLatestMessage={globalIdx === visibleMessages.length - 1}
                   generativeActionHandlers={generativeActionHandlers}
+                  activeSelections={activeSelections}
+                  onChangeArtifactSelection={onChangeArtifactSelection}
                 />
               );
 

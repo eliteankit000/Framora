@@ -46,6 +46,7 @@ import { EditMediaUploadPanel, type EditUploadCategoryOption } from './EditMedia
 import type { ReverseReferenceUploadController } from './useReverseReferenceUpload';
 import { editStudioApi, publicStylesApi, storageApi, workspaceApi } from '../../lib/api';
 import type { QueuedMessage } from '../chat/types';
+import type { ArtifactSelection } from '../chat/selectionClient';
 
 export type ComposerWorkspaceMode = ApiComposerWorkspaceMode;
 
@@ -72,6 +73,9 @@ interface ComposerProps {
   reUpload?: ReverseReferenceUploadController;
   editSelectionLabel?: string | null;
   onClearSelectionContext?: () => void;
+  activeSelections?: ArtifactSelection[];
+  onRemoveArtifactSelection?: (selectionId: string, sourceArtifactId: string) => void;
+  onRefreshStaleSelections?: () => void;
   draftPromptRequest?: { id: number; text: string } | null;
   onEditMediaSynced?: () => void;
   mentionFiles?: MentionFileItem[];
@@ -186,6 +190,9 @@ export const Composer: React.FC<ComposerProps> = ({
   reUpload,
   editSelectionLabel = null,
   onClearSelectionContext,
+  activeSelections = [],
+  onRemoveArtifactSelection,
+  onRefreshStaleSelections,
   draftPromptRequest = null,
   onEditMediaSynced,
   mentionFiles,
@@ -1165,12 +1172,14 @@ export const Composer: React.FC<ComposerProps> = ({
     !resolvedEditAccess.authorized &&
     !resolvedReAccess.authorized;
   const legacyInlineEditActive = editingMode && activeUiMode === 'create' && !resolvedCreateAccess.authorized;
+  const hasStaleSelections = activeSelections.some((s) => Boolean(s.stale));
   const isSendDisabled =
     noAuthorizedMode ||
     isStreaming ||
     hasUploading ||
     hasProcessing ||
     editRightsBlocked ||
+    hasStaleSelections ||
     (legacyInlineEditActive
       ? !sourceVideoAttachment || !text.trim()
       : !text.trim() && !hasReadyAttachments && !hasReadyReRefs);
@@ -1181,6 +1190,7 @@ export const Composer: React.FC<ComposerProps> = ({
     if (hasUploading) return 'Waiting for uploads to finish';
     if (hasProcessing) return 'Validating media attachments (Checking...)';
     if (editRightsBlocked) return 'Confirm usage rights for each attached media item before sending';
+    if (hasStaleSelections) return 'Refresh or clear stale selection chips before sending';
     if (legacyInlineEditActive && !sourceVideoAttachment) return 'Attach a video to edit before submitting';
     if (legacyInlineEditActive && !text.trim()) return 'Describe what changes you want to apply';
     if (!text.trim() && !hasReadyAttachments && !hasReadyReRefs) {
@@ -1401,22 +1411,63 @@ export const Composer: React.FC<ComposerProps> = ({
               </div>
             )}
 
-            {/* Target Context Indicator (inside prompt box when user targets a scene/clip) */}
-            {editSelectionLabel && (
-              <div className="flex flex-wrap items-center gap-1.5 pb-2 mb-1.5 claude-hairline-b">
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-[10.5px] border border-[var(--cc-accent)]/50 bg-[var(--cc-accent-subtle)] text-[var(--cc-text)]">
-                  <span>Target: {editSelectionLabel}</span>
-                  {onClearSelectionContext && (
-                    <button
-                      type="button"
-                      aria-label="Clear timeline selection"
-                      onClick={onClearSelectionContext}
-                      className="hover:text-[var(--cc-accent)] ml-0.5 cursor-pointer"
-                    >
-                      <X size={10} />
-                    </button>
-                  )}
-                </span>
+            {/* Target Context & Artifact Selection Chips (inside prompt box) */}
+            {(editSelectionLabel || activeSelections.length > 0) && (
+              <div
+                data-testid="composer-selection-chips"
+                className="flex flex-wrap items-center gap-1.5 pb-2 mb-1.5 claude-hairline-b"
+              >
+                {editSelectionLabel && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-[10.5px] border border-[var(--cc-accent)]/50 bg-[var(--cc-accent-subtle)] text-[var(--cc-text)]">
+                    <span>Target: {editSelectionLabel}</span>
+                    {onClearSelectionContext && (
+                      <button
+                        type="button"
+                        aria-label="Clear timeline selection"
+                        onClick={onClearSelectionContext}
+                        className="hover:text-[var(--cc-accent)] ml-0.5 cursor-pointer"
+                      >
+                        <X size={10} />
+                      </button>
+                    )}
+                  </span>
+                )}
+                {activeSelections.map((sel) => (
+                  <span
+                    key={sel.id || sel.sourceArtifactId}
+                    data-testid="composer-selection-chip"
+                    data-stale={sel.stale ? 'true' : 'false'}
+                    title={sel.stale ? (sel.staleReason || 'Underlying revision changed — refresh or remove') : `${sel.itemIds.length} selected from ${sel.sourceArtifactId}`}
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full font-mono text-[10.5px] border ${
+                      sel.stale
+                        ? 'border-amber-500/55 bg-amber-500/15 text-amber-300'
+                        : 'border-[var(--cc-accent)]/50 bg-[var(--cc-accent-subtle)] text-[var(--cc-text)]'
+                    }`}
+                  >
+                    <span>{sel.stale ? `Stale: ${sel.label}` : sel.label}</span>
+                    {sel.stale && onRefreshStaleSelections && (
+                      <button
+                        type="button"
+                        data-testid="composer-selection-refresh"
+                        aria-label={`Refresh stale selection ${sel.label}`}
+                        onClick={onRefreshStaleSelections}
+                        className="underline hover:text-amber-100 cursor-pointer"
+                      >
+                        Refresh
+                      </button>
+                    )}
+                    {onRemoveArtifactSelection && (
+                      <button
+                        type="button"
+                        aria-label={`Clear selection ${sel.label}`}
+                        onClick={() => onRemoveArtifactSelection(sel.id, sel.sourceArtifactId)}
+                        className="hover:text-rose-400 cursor-pointer"
+                      >
+                        <X size={10} />
+                      </button>
+                    )}
+                  </span>
+                ))}
               </div>
             )}
 

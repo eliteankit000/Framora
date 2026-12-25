@@ -24,6 +24,13 @@ import type {
   StreamConnectionStatus,
 } from './chat/types';
 import {
+  readLocalSelections,
+  toSelectionSendPayload,
+  upsertSelectionLocally,
+  writeLocalSelections,
+  type ArtifactSelection,
+} from './chat/selectionClient';
+import {
   INITIAL_USER,
   AVAILABLE_MODELS,
   MOCK_SESSIONS,
@@ -377,6 +384,9 @@ export const ClaudeCodeShell: React.FC = () => {
   const lastSeqRef = useRef<number>(0);
   const [connectionStatus, setConnectionStatus] = useState<StreamConnectionStatus>('idle');
   const [compaction, setCompaction] = useState<CompactionBannerData | null>(null);
+  const [activeSelections, setActiveSelections] = useState<ArtifactSelection[]>([]);
+  const activeSelectionsRef = useRef<ArtifactSelection[]>([]);
+  activeSelectionsRef.current = activeSelections;
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
   const queuedMessagesRef = useRef<QueuedMessage[]>([]);
   queuedMessagesRef.current = queuedMessages;
@@ -3013,7 +3023,13 @@ export const ClaudeCodeShell: React.FC = () => {
             const list: any[] = Array.isArray(sp.generativeArtifacts) ? [...sp.generativeArtifacts] : [];
             const idx = list.findIndex((item) => item?.id === artId);
             if (ev.type === 'artifact.collapse') {
-              if (idx !== -1) list[idx] = { ...list[idx], collapsed: true, summaryChip: ev.payload?.summary };
+              if (idx !== -1) {
+                list[idx] = {
+                  ...list[idx],
+                  status: 'collapsed',
+                  summaryLabel: ev.payload?.summaryLabel || ev.payload?.summary || list[idx].title,
+                };
+              }
             } else if (art) {
               if (idx === -1) list.push(art);
               else if ((art.revision ?? 0) >= (list[idx]?.revision ?? 0)) list[idx] = art;
@@ -3147,6 +3163,18 @@ export const ClaudeCodeShell: React.FC = () => {
       }
       lastSeqRef.current = Number(msgRes.lastSeq ?? 0);
       setCompaction(msgRes.compaction ?? null);
+      // Hydrate persistent per-conversation selections (server authoritative; localStorage fallback)
+      const localSels = readLocalSelections(convId);
+      setActiveSelections(localSels);
+      void workspaceApi
+        .listSelections(convId)
+        .then((selRes) => {
+          if (reqId !== sessionLoadReqRef.current) return;
+          const serverSels = (selRes.selections || []) as ArtifactSelection[];
+          setActiveSelections(serverSels);
+          writeLocalSelections(convId, serverSels);
+        })
+        .catch(() => {});
       if (msgRes.activeRun?.id) {
         activeRunIdRef.current = msgRes.activeRun.id;
         setActiveRunId(msgRes.activeRun.id);
@@ -3407,6 +3435,17 @@ export const ClaudeCodeShell: React.FC = () => {
     const sub = subscribeChatTabSync((syncMsg) => {
       const currentConvId = activeSession.conversationId;
       if (!currentConvId || syncMsg.conversationId !== currentConvId) return;
+      if (syncMsg.kind === 'selection.changed') {
+        void workspaceApi
+          .listSelections(currentConvId)
+          .then((selRes) => {
+            const serverSels = (selRes.selections || []) as ArtifactSelection[];
+            setActiveSelections(serverSels);
+            writeLocalSelections(currentConvId, serverSels);
+          })
+          .catch(() => {});
+        return;
+      }
       if (syncMsg.kind === 'run.finished' || syncMsg.kind === 'branch.changed' || syncMsg.kind === 'conversation.updated') {
         void workspaceApi
           .listMessages(currentConvId, { limit: 200 })
@@ -4094,6 +4133,7 @@ export const ClaudeCodeShell: React.FC = () => {
           }
         }
 
+        const pendingSelections = activeSelectionsRef.current;
         const res = await workspaceApi.sendMessage(convId, {
           content: text,
           directionMode: editMode as 'ask' | 'auto' | 'plan',
@@ -4101,6 +4141,7 @@ export const ClaudeCodeShell: React.FC = () => {
           attachmentRoles: format?.attachmentRoles,
           attachmentRightsConfirmed: format?.attachmentRightsConfirmed,
           selectionContext: selectionContext ? (selectionContext as Record<string, unknown>) : undefined,
+          selections: pendingSelections.length > 0 ? toSelectionSendPayload(pendingSelections) : undefined,
           animationStyle: format?.animationStyle,
           visualMode: format?.visualMode,
           aspectRatio: format?.aspectRatio,
@@ -4110,6 +4151,12 @@ export const ClaudeCodeShell: React.FC = () => {
           idempotencyKey,
           stream: true,
         });
+
+        if (pendingSelections.length > 0) {
+          setActiveSelections([]);
+          writeLocalSelections(convId, []);
+          tabSyncRef.current?.publish({ kind: 'selection.changed', conversationId: convId });
+        }
 
         const persistedUserMsg = res.userMessage ? mapApiMessage(res.userMessage) : null;
         const assistantPlaceholder = res.assistantMessage ? mapApiMessage(res.assistantMessage) : null;
@@ -4171,6 +4218,25 @@ export const ClaudeCodeShell: React.FC = () => {
         setIsStreaming(false);
         // Remove unpersisted optimistic message and return false so Composer preserves draft text
         setMessages((prev) => prev.filter((m) => m.id !== tempUserId));
+        if (err?.code === 'STALE_SELECTION' || /stale/i.test(String(err?.message || ''))) {
+          const convIdForRefresh = activeSession.conversationId;
+          if (convIdForRefresh) {
+            void workspaceApi
+              .listSelections(convIdForRefresh)
+              .then((selRes) => {
+                const serverSels = (selRes.selections || []) as ArtifactSelection[];
+                setActiveSelections(serverSels);
+                writeLocalSelections(convIdForRefresh, serverSels);
+              })
+              .catch(() => {});
+          }
+          addToast(
+            'Selection is stale',
+            'Refresh or clear highlighted selection chips before sending — your draft was kept.',
+            'error',
+          );
+          return false;
+        }
         addToast('Direction error', err.message || 'Could not send message — draft kept in box.', 'error');
         return false;
       }
@@ -4359,6 +4425,84 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
             type: a.kind || a.category || 'asset',
           }));
 
+  const handleChangeArtifactSelection = useCallback(
+    (artifactId: string, next: ArtifactSelection | null) => {
+      const convId = activeSession.conversationId;
+      const prevEntry = activeSelectionsRef.current.find((s) => s.sourceArtifactId === artifactId);
+      const nextList = upsertSelectionLocally(activeSelectionsRef.current, next, artifactId);
+      setActiveSelections(nextList);
+      if (convId) writeLocalSelections(convId, nextList);
+
+      if (isMockMode || !convId) return;
+      if (!next || (next.itemIds.length === 0 && next.ranges.length === 0)) {
+        if (prevEntry?.id) {
+          void workspaceApi
+            .clearSelection(convId, prevEntry.id)
+            .then(() => tabSyncRef.current?.publish({ kind: 'selection.changed', conversationId: convId }))
+            .catch(() => {});
+        }
+        return;
+      }
+      void workspaceApi
+        .saveSelection(convId, {
+          id: next.id,
+          sourceArtifactId: next.sourceArtifactId,
+          sourceArtifactRevision: next.sourceArtifactRevision,
+          itemType: next.itemType,
+          itemIds: next.itemIds,
+          ranges: next.ranges,
+          projectId: next.projectId ?? activeSession.projectId ?? null,
+          timelineRevisionId: next.timelineRevisionId ?? null,
+          label: next.label,
+        })
+        .then((res) => {
+          if (res?.selection) {
+            const synced = upsertSelectionLocally(activeSelectionsRef.current, res.selection as ArtifactSelection, artifactId);
+            setActiveSelections(synced);
+            writeLocalSelections(convId, synced);
+          }
+          tabSyncRef.current?.publish({ kind: 'selection.changed', conversationId: convId });
+        })
+        .catch(() => {});
+    },
+    [activeSession.conversationId, activeSession.projectId],
+  );
+
+  const handleRemoveArtifactSelection = useCallback(
+    (selectionId: string, sourceArtifactId: string) => {
+      const convId = activeSession.conversationId;
+      const nextList = activeSelectionsRef.current.filter((s) => s.sourceArtifactId !== sourceArtifactId);
+      setActiveSelections(nextList);
+      if (convId) {
+        writeLocalSelections(convId, nextList);
+        if (!isMockMode && selectionId) {
+          void workspaceApi
+            .clearSelection(convId, selectionId)
+            .then(() => tabSyncRef.current?.publish({ kind: 'selection.changed', conversationId: convId }))
+            .catch(() => {});
+        }
+      }
+    },
+    [activeSession.conversationId],
+  );
+
+  const handleRefreshStaleSelections = useCallback(() => {
+    const convId = activeSession.conversationId;
+    if (!convId || isMockMode) return;
+    void Promise.all([
+      workspaceApi.listMessages(convId, { limit: 200 }),
+      workspaceApi.listSelections(convId),
+    ])
+      .then(([msgRes, selRes]) => {
+        if (msgRes.messages) setMessages(msgRes.messages.map(mapApiMessage));
+        const refreshed = (selRes.selections || []) as ArtifactSelection[];
+        setActiveSelections(refreshed);
+        writeLocalSelections(convId, refreshed);
+        addToast('Selections refreshed', 'Verified against latest artifact revisions.', 'info');
+      })
+      .catch(() => {});
+  }, [activeSession.conversationId, addToast]);
+
   const promptHistory = useMemo(
     () => messages.filter((m) => m.role === 'user' && m.content.trim().length > 0).map((m) => m.content),
     [messages],
@@ -4387,6 +4531,9 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
     reUpload,
     editSelectionLabel: selectionContext?.sourceLabel || null,
     onClearSelectionContext: () => setSelectionContext(null),
+    activeSelections,
+    onRemoveArtifactSelection: handleRemoveArtifactSelection,
+    onRefreshStaleSelections: handleRefreshStaleSelections,
     draftPromptRequest,
     onEditMediaSynced: () => {
       if (editModeAuthorized) void editController.refresh();
@@ -4611,6 +4758,8 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
                             onTodoToggle={handleTodoToggle}
                             compaction={compaction}
                             connectionStatus={connectionStatus}
+                            activeSelections={activeSelections}
+                            onChangeArtifactSelection={handleChangeArtifactSelection}
                             aspectRatio={activeSession.aspectRatio || '9:16'}
                             durationSec={activeSession.durationSec ?? 30}
                             onChangeAspectRatio={(ratio) => void handleUpdateProjectConfig({ aspectRatio: ratio })}

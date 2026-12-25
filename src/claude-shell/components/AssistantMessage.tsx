@@ -22,6 +22,7 @@ import { ActivityGroup } from '../chat/ActivityGroup';
 import { PlanChecklist } from '../chat/PlanChecklist';
 import { InlineApprovalCard } from '../chat/InlineApprovalCard';
 import type { ActivityStep, InlineApprovalData, PlanChecklistData } from '../chat/types';
+import type { ArtifactSelection } from '../chat/selectionClient';
 import type { GenerativeActionHandlers } from '../generative-ui/actions';
 import type { StyleFoundryController } from './foundry/useStyleFoundryController';
 import type { CreateWorkspaceController } from './workspace/useCreateWorkspace';
@@ -50,6 +51,8 @@ interface AssistantMessageProps {
   isLatestReMessage?: boolean;
   isLatestMessage?: boolean;
   generativeActionHandlers?: GenerativeActionHandlers;
+  activeSelections?: ArtifactSelection[];
+  onChangeArtifactSelection?: (artifactId: string, next: ArtifactSelection | null) => void;
 }
 
 const AssistantMessageInner: React.FC<AssistantMessageProps> = ({
@@ -73,6 +76,8 @@ const AssistantMessageInner: React.FC<AssistantMessageProps> = ({
   isLatestReMessage = false,
   isLatestMessage = false,
   generativeActionHandlers,
+  activeSelections,
+  onChangeArtifactSelection,
 }) => {
   const [copiedFull, setCopiedFull] = useState(false);
 
@@ -277,6 +282,8 @@ const AssistantMessageInner: React.FC<AssistantMessageProps> = ({
         isLatestReMessage={isLatestReMessage}
         isLatestMessage={isLatestMessage}
         generativeActionHandlers={generativeActionHandlers}
+        activeSelections={activeSelections}
+        onChangeArtifactSelection={onChangeArtifactSelection}
       />
 
       {/* Minimal Message Actions (Copy, Retry, optional Branch switcher — no reactions or extra chrome) */}

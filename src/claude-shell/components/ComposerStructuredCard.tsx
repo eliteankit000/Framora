@@ -6,6 +6,7 @@ import { parseValidatedArtifacts } from '../utils/artifactValidation';
 import { ArtifactRenderer } from './artifacts/ArtifactRenderer';
 import { GenerativeArtifactRenderer } from '../generative-ui/GenerativeArtifactRenderer';
 import type { GenerativeActionHandlers } from '../generative-ui/actions';
+import type { ArtifactSelection } from '../chat/selectionClient';
 import {
   buildDomainIntelligenceArtifact,
   buildStyleArtifactCard,
@@ -48,6 +49,8 @@ export interface ComposerStructuredCardProps {
   isLatestReMessage?: boolean;
   isLatestMessage?: boolean;
   generativeActionHandlers?: GenerativeActionHandlers;
+  activeSelections?: ArtifactSelection[];
+  onChangeArtifactSelection?: (artifactId: string, next: ArtifactSelection | null) => void;
 }
 
 export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
@@ -66,6 +69,8 @@ export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
   isLatestReMessage = false,
   isLatestMessage = false,
   generativeActionHandlers,
+  activeSelections,
+  onChangeArtifactSelection,
 }) => {
   const [runningId, setRunningId] = useState<string | null>(null);
   const [doneMap, setDoneMap] = useState<Record<string, { ok: boolean; text: string }>>({});
@@ -412,6 +417,8 @@ export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
             handlers={generativeActionHandlers}
             reController={reController}
             isLatestReMessage={isLatestReMessage}
+            activeSelections={activeSelections}
+            onChangeArtifactSelection={onChangeArtifactSelection}
           />
         );
       })()}

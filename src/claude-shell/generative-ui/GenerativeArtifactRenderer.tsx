@@ -2,12 +2,15 @@ import React from 'react';
 import { dispatchGenerativeAction, type GenerativeActionHandlers, type GenerativeActionParams } from './actions';
 import { getGenerativeArtifactDefinition, parseGenerativeArtifacts } from './registry';
 import type { StyleFoundryController } from '../components/foundry/useStyleFoundryController';
+import type { ArtifactSelection } from '../chat/selectionClient';
 
 export interface GenerativeArtifactRendererProps {
   rawArtifacts: unknown;
   handlers?: GenerativeActionHandlers;
   reController?: StyleFoundryController;
   isLatestReMessage?: boolean;
+  activeSelections?: ArtifactSelection[];
+  onChangeArtifactSelection?: (artifactId: string, next: ArtifactSelection | null) => void;
 }
 
 export const GenerativeArtifactRenderer: React.FC<GenerativeArtifactRendererProps> = ({
@@ -15,6 +18,8 @@ export const GenerativeArtifactRenderer: React.FC<GenerativeArtifactRendererProp
   handlers,
   reController,
   isLatestReMessage = false,
+  activeSelections,
+  onChangeArtifactSelection,
 }) => {
   const items = parseGenerativeArtifacts(rawArtifacts);
   if (items.length === 0) return null;
@@ -69,6 +74,8 @@ export const GenerativeArtifactRenderer: React.FC<GenerativeArtifactRendererProp
             onOpenModal={() => {}}
             reController={reController}
             isPrimaryArtifact={isLatestReMessage}
+            activeSelections={activeSelections}
+            onChangeArtifactSelection={onChangeArtifactSelection}
           />
         );
       })}

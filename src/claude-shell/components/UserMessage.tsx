@@ -8,9 +8,19 @@ interface UserMessageProps {
   timestamp: string;
   attachments?: Attachment[];
   selectionRef?: Record<string, unknown> | null;
+  selectionRefs?: Array<Record<string, unknown>>;
   canEdit?: boolean;
   onEditResend?: (newText: string) => void;
   branchInfo?: { index: number; total: number; onPrev: () => void; onNext: () => void } | null;
+}
+
+function formatSelectionRefLabel(ref: Record<string, unknown>): string | null {
+  if (typeof ref.label === 'string' && ref.label) return ref.label;
+  if (typeof ref.sourceLabel === 'string' && ref.sourceLabel) return ref.sourceLabel;
+  if (Array.isArray(ref.clipIds) && ref.clipIds.length > 0) return `${ref.clipIds.length} clip(s)`;
+  if (Array.isArray(ref.sceneIds) && ref.sceneIds.length > 0) return `${ref.sceneIds.length} scene(s)`;
+  if (Array.isArray(ref.itemIds) && ref.itemIds.length > 0) return `${ref.itemIds.length} selected`;
+  return null;
 }
 
 const UserMessageInner: React.FC<UserMessageProps> = ({
@@ -19,6 +29,7 @@ const UserMessageInner: React.FC<UserMessageProps> = ({
   timestamp,
   attachments = [],
   selectionRef,
+  selectionRefs,
   canEdit = false,
   onEditResend,
   branchInfo,
@@ -27,14 +38,16 @@ const UserMessageInner: React.FC<UserMessageProps> = ({
   const [draft, setDraft] = useState(content);
   const [copied, setCopied] = useState(false);
 
-  const selLabel =
-    selectionRef && typeof selectionRef.sourceLabel === 'string' && selectionRef.sourceLabel
-      ? selectionRef.sourceLabel
-      : selectionRef && Array.isArray(selectionRef.clipIds) && selectionRef.clipIds.length > 0
-        ? `${selectionRef.clipIds.length} clip(s)`
-        : selectionRef && Array.isArray(selectionRef.sceneIds) && selectionRef.sceneIds.length > 0
-          ? `${selectionRef.sceneIds.length} scene(s)`
-          : null;
+  const refLabels: string[] = [];
+  if (Array.isArray(selectionRefs) && selectionRefs.length > 0) {
+    for (const r of selectionRefs) {
+      const l = formatSelectionRefLabel(r);
+      if (l) refLabels.push(l);
+    }
+  } else if (selectionRef) {
+    const l = formatSelectionRefLabel(selectionRef);
+    if (l) refLabels.push(l);
+  }
 
   const submitEdit = () => {
     const trimmed = draft.trim();
@@ -50,16 +63,17 @@ const UserMessageInner: React.FC<UserMessageProps> = ({
       className="group flex flex-col items-end my-4 select-text"
     >
       {/* Attached file chips + read-only selection references above text */}
-      {(attachments.length > 0 || selLabel) && (
+      {(attachments.length > 0 || refLabels.length > 0) && (
         <div className="flex flex-wrap justify-end gap-1.5 mb-2 max-w-[80%]">
-          {selLabel && (
+          {refLabels.map((lbl, idx) => (
             <span
+              key={`${lbl}-${idx}`}
               data-testid="user-msg-selection-ref"
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-mono border border-[var(--cc-accent)]/45 bg-[var(--cc-accent-subtle)] text-[var(--cc-text)]"
             >
-              Ref: {selLabel}
+              Ref: {lbl}
             </span>
-          )}
+          ))}
           {attachments.map((att) => (
             <div
               key={att.id}

@@ -21,6 +21,7 @@ export interface GenerativeArtifactFrameProps {
   defaultExpanded?: boolean;
   externalModalOpen?: boolean;
   onExternalModalClose?: () => void;
+  onRefreshStale?: () => void;
   testId?: string;
   children:
     | React.ReactNode
@@ -47,11 +48,15 @@ export const GenerativeArtifactFrame: React.FC<GenerativeArtifactFrameProps> = (
   defaultExpanded,
   externalModalOpen = false,
   onExternalModalClose,
+  onRefreshStale,
   testId,
   children,
 }) => {
+  const isCollapsedLifecycle = artifact.status === 'collapsed';
   const initialExpanded =
-    defaultExpanded ?? (artifact.status === 'needs_input' || Boolean(artifact.defaultOpen));
+    isCollapsedLifecycle
+      ? false
+      : (defaultExpanded ?? (artifact.status === 'needs_input' || Boolean(artifact.defaultOpen)));
   const [expanded, setExpanded] = useState<boolean>(initialExpanded);
   const [modalOpen, setModalOpen] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
@@ -64,6 +69,8 @@ export const GenerativeArtifactFrame: React.FC<GenerativeArtifactFrameProps> = (
   useEffect(() => {
     if (artifact.status === 'needs_input') {
       setExpanded(true);
+    } else if (artifact.status === 'collapsed') {
+      setExpanded(false);
     }
   }, [artifact.status, artifact.revision]);
 
@@ -137,6 +144,32 @@ export const GenerativeArtifactFrame: React.FC<GenerativeArtifactFrameProps> = (
   };
 
   const isLoading = artifact.status === 'loading' || artifact.status === 'streaming';
+  const isUpdated = artifact.status === 'updated';
+  const isStale = artifact.status === 'stale';
+  const isError = artifact.status === 'error';
+
+  // Collapsed resolved summary chip (click to re-expand cleanly without stealing focus)
+  if (isCollapsedLifecycle && !expanded) {
+    return (
+      <div
+        data-testid={`artifact-collapsed-chip-${artifact.type}`}
+        data-artifact-id={artifact.id}
+        data-artifact-status="collapsed"
+        className="w-full"
+      >
+        <button
+          type="button"
+          onClick={() => setExpanded(true)}
+          aria-expanded="false"
+          className="min-h-[36px] inline-flex items-center gap-2 px-3 py-1.5 rounded-full border border-[var(--cc-border)] bg-[var(--cc-card)] hover:border-[var(--cc-border-strong)] text-[11.5px] font-mono text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors cursor-pointer"
+        >
+          <Check size={12} className="text-emerald-400 shrink-0" aria-hidden="true" />
+          <span className="truncate">{artifact.summaryLabel || artifact.title}</span>
+          <span className="text-[10px] opacity-70">Expand</span>
+        </button>
+      </div>
+    );
+  }
 
   return (
     <>
@@ -145,9 +178,16 @@ export const GenerativeArtifactFrame: React.FC<GenerativeArtifactFrameProps> = (
         data-artifact-id={artifact.id}
         data-artifact-type={artifact.type}
         data-artifact-revision={artifact.revision}
+        data-artifact-status={artifact.status}
         data-artifact-expanded={expanded ? 'true' : 'false'}
         aria-labelledby={headingId}
-        className="w-full min-w-0 rounded-lg border border-[var(--cc-border-strong)] bg-[var(--cc-card)] overflow-hidden shadow-xs transition-colors"
+        className={`w-full min-w-0 rounded-lg border overflow-hidden shadow-xs transition-colors ${
+          isStale
+            ? 'border-amber-500/50 bg-[var(--cc-card)]'
+            : isError
+              ? 'border-rose-500/50 bg-[var(--cc-card)]'
+              : 'border-[var(--cc-border-strong)] bg-[var(--cc-card)]'
+        }`}
       >
         <div className="px-3 py-2 bg-[var(--cc-sidebar)] flex flex-wrap items-center justify-between gap-2 border-b border-[var(--cc-border)]/80">
           <button
@@ -170,8 +210,23 @@ export const GenerativeArtifactFrame: React.FC<GenerativeArtifactFrameProps> = (
                 {headerBadges}
                 {isLoading && (
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full font-mono text-[9.5px] bg-[var(--cc-accent)]/15 text-[var(--cc-accent)]">
-                    <Loader2 size={9} className="animate-spin" />
+                    <Loader2 size={9} className="animate-spin motion-reduce:animate-none" />
                     <span>Updating</span>
+                  </span>
+                )}
+                {isUpdated && (
+                  <span className="inline-flex items-center px-1.5 py-0.2 rounded-full font-mono text-[9.5px] border border-[var(--cc-accent)]/40 bg-[var(--cc-accent-subtle)] text-[var(--cc-text)]">
+                    Updated v{artifact.revision}
+                  </span>
+                )}
+                {isStale && (
+                  <span className="inline-flex items-center px-1.5 py-0.2 rounded-full font-mono text-[9.5px] border border-amber-500/45 bg-amber-500/10 text-amber-300">
+                    Stale
+                  </span>
+                )}
+                {isError && (
+                  <span className="inline-flex items-center px-1.5 py-0.2 rounded-full font-mono text-[9.5px] border border-rose-500/45 bg-rose-500/10 text-rose-300">
+                    Error
                   </span>
                 )}
               </div>
@@ -225,6 +280,24 @@ export const GenerativeArtifactFrame: React.FC<GenerativeArtifactFrameProps> = (
 
         {expanded && (
           <div className="p-3 bg-[var(--cc-card)] min-w-0">
+            {isStale && (
+              <div
+                role="status"
+                data-testid={`artifact-stale-banner-${artifact.type}`}
+                className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm,9px)] border border-amber-500/45 bg-amber-500/10 px-2.5 py-1.5 text-[11.5px] text-amber-300"
+              >
+                <span>{artifact.staleReason || 'This artifact is outdated. Refresh before sending selections.'}</span>
+                {onRefreshStale && (
+                  <button
+                    type="button"
+                    onClick={onRefreshStale}
+                    className="px-2 py-0.5 rounded-[var(--radius-xs,6px)] border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 font-mono text-[10.5px] cursor-pointer"
+                  >
+                    Refresh
+                  </button>
+                )}
+              </div>
+            )}
             {isLoading && (
               <div
                 data-testid={`artifact-skeleton-${artifact.type}`}

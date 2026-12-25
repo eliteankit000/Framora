@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import type { GenerativeArtifactEnvelope, GenerativeUiAction } from './schema';
 import type { GenerativeActionHandlers, GenerativeActionParams } from './actions';
 import type { StyleFoundryController } from '../components/foundry/useStyleFoundryController';
+import type { ArtifactSelection } from '../chat/selectionClient';
 
 export interface GenerativeArtifactViewProps<TPayload = Record<string, unknown>> {
   artifact: GenerativeArtifactEnvelope<string, TPayload>;
@@ -13,6 +14,8 @@ export interface GenerativeArtifactViewProps<TPayload = Record<string, unknown>>
   onOpenModal: () => void;
   reController?: StyleFoundryController;
   isPrimaryArtifact?: boolean;
+  activeSelections?: ArtifactSelection[];
+  onChangeArtifactSelection?: (artifactId: string, next: ArtifactSelection | null) => void;
 }
 
 export type ArtifactViewProps<TPayload = Record<string, unknown>> = GenerativeArtifactViewProps<TPayload>;

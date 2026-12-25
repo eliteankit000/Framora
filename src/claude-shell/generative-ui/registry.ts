@@ -36,6 +36,7 @@ import {
   createTimelineEditorPayloadSchema,
   createExportHubPayloadSchema,
   createVideoPreviewPayloadSchema,
+  optionPickerPayloadSchema,
   styleArtifactPayloadSchema,
   styleDiffPayloadSchema,
   styleLibraryPayloadSchema,
@@ -77,6 +78,7 @@ import { CreateRenderMonitorArtifactView } from './components/CreateRenderMonito
 import { CreateVideoPreviewArtifactView } from './components/CreateVideoPreviewArtifact';
 import { CreateTimelineEditorArtifactView } from './components/CreateTimelineEditorArtifact';
 import { CreateExportHubArtifactView } from './components/CreateExportHubArtifact';
+import { OptionPickerArtifactView } from './components/OptionPickerArtifact';
 
 const registry = new Map<string, GenerativeArtifactDefinition<any>>();
 
@@ -299,6 +301,12 @@ registerGenerativeArtifact({
   type: 'create_export_hub',
   schema: createExportHubPayloadSchema,
   Component: CreateExportHubArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'option_picker',
+  schema: optionPickerPayloadSchema,
+  Component: OptionPickerArtifactView,
 });
 
 export interface ParseGenerativeOptions {

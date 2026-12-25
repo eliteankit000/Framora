@@ -311,6 +311,17 @@ export const workspaceApi = {
     attachmentRoles?: Record<string, string>;
     attachmentRightsConfirmed?: Record<string, boolean>;
     selectionContext?: Record<string, unknown>;
+    selections?: Array<{
+      id?: string;
+      sourceArtifactId: string;
+      sourceArtifactRevision: number;
+      itemType: string;
+      itemIds: string[];
+      ranges: Array<{ startSec: number; endSec: number; label?: string }>;
+      projectId?: string | null;
+      timelineRevisionId?: string | null;
+      label: string;
+    }>;
     directionMode?: DirectionMode;
     animationStyle?: string;
     visualMode?: string;
@@ -353,6 +364,14 @@ export const workspaceApi = {
       `/api/conversations/${conversationId}/messages/${encodeURIComponent(messageId)}/artifacts`,
       { generativeArtifacts },
     ),
+  listSelections: (conversationId: string) =>
+    api.get<{ selections: any[] }>(`/api/conversations/${encodeURIComponent(conversationId)}/selections`),
+  saveSelection: (conversationId: string, selection: Record<string, unknown>) =>
+    api.post<{ selection: any }>(`/api/conversations/${encodeURIComponent(conversationId)}/selections`, selection),
+  clearSelection: (conversationId: string, selectionId: string) =>
+    api.del<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(conversationId)}/selections/${encodeURIComponent(selectionId)}`),
+  listPolicyGateDecisions: (conversationId: string, limit = 100) =>
+    api.get<{ decisions: any[] }>(`/api/conversations/${encodeURIComponent(conversationId)}/policy-gate-decisions?limit=${limit}`),
   setMessageFeedback: (messageId: string, feedback: 'up' | 'down' | null) =>
     api.patch<{ message: MessageItem }>(`/api/messages/${messageId}/feedback`, { feedback }),
   retryMessage: (messageId: string, data?: { stream?: boolean; idempotencyKey?: string }) =>

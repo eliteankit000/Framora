@@ -2970,16 +2970,57 @@ export const createExportHubPayloadSchema = z
 
 export type CreateExportHubPayload = z.infer<typeof createExportHubPayloadSchema>;
 
+export const optionPickerPayloadSchema = z
+  .object({
+    itemType: z
+      .enum(['option', 'scene', 'shot', 'clip', 'track', 'time_range', 'asset', 'revision', 'finding', 'style', 'idea', 'custom'])
+      .default('option'),
+    multiSelect: z.boolean().optional().default(true),
+    promptHint: z.string().max(240).optional(),
+    options: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1).max(120),
+            label: z.string().trim().min(1).max(160),
+            description: z.string().max(320).optional(),
+            tag: z.string().max(48).optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(50),
+  })
+  .strict();
+
+export type OptionPickerPayload = z.infer<typeof optionPickerPayloadSchema>;
+
+export const ARTIFACT_LIFECYCLE_STATUSES = [
+  'loading',
+  'streaming',
+  'ready',
+  'needs_input',
+  'updated',
+  'collapsed',
+  'stale',
+  'error',
+] as const;
+
+export type ArtifactLifecycleStatus = (typeof ARTIFACT_LIFECYCLE_STATUSES)[number];
+
 export const generativeArtifactEnvelopeSchema = z
   .object({
     schemaVersion: z.literal(GENERATIVE_ARTIFACT_SCHEMA_VERSION),
     id: z.string().trim().min(1).max(160),
     type: z.string().trim().min(1).max(64),
     revision: z.number().int().min(1),
-    status: z.enum(['loading', 'streaming', 'ready', 'needs_input', 'error']).default('ready'),
+    status: z.enum(ARTIFACT_LIFECYCLE_STATUSES).default('ready'),
     title: z.string().trim().min(1).max(160),
     defaultOpen: z.boolean().optional(),
     updatedAt: z.string().max(64).optional(),
+    summaryLabel: z.string().max(160).optional(),
+    subjectKey: z.string().max(120).optional(),
+    staleReason: z.string().max(240).optional(),
     payload: z.record(z.string(), z.unknown()),
   })
   .strict();
@@ -2989,10 +3030,13 @@ export type GenerativeArtifactEnvelope<TType extends string = string, TPayload =
   id: string;
   type: TType;
   revision: number;
-  status: 'loading' | 'streaming' | 'ready' | 'needs_input' | 'error';
+  status: ArtifactLifecycleStatus;
   title: string;
   defaultOpen?: boolean;
   updatedAt?: string;
+  summaryLabel?: string;
+  subjectKey?: string;
+  staleReason?: string;
   payload: TPayload;
 };
 
