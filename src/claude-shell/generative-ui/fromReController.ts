@@ -462,15 +462,7 @@ export function buildDomainIntelligenceArtifact(
         !isSkipped && missing > 0
           ? String(gap?.recommendedInput || meta.needsInputHint).slice(0, 300)
           : null,
-      ctaAction:
-        !isSkipped && missing > 0
-          ? {
-              actionId: 'attach_reference_media',
-              label: 'Attach reference clips',
-              params: { domain: meta.id },
-              variant: 'secondary',
-            }
-          : undefined,
+      ctaAction: undefined,
       properties: propsRaw.slice(0, 40).map((p) => {
         const cls = (['measured', 'observed', 'inferred', 'user_defined', 'missing'].includes(p.classification)
           ? p.classification

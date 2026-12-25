@@ -174,6 +174,12 @@ export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
     : null;
 
   const executed = structuredParts.executedResults || structuredParts.analysis?.executedResults || {};
+  // Policy gate (Phase 3): Direct `executedResults.*` inline cards are suppressed on plain turns
+  // unless the server policy gate marked the turn as an explicit view/selection/approval request.
+  const allowExecutedCards = Boolean(
+    structuredParts.policyApprovedExecutedCards === true ||
+      structuredParts.showExecutedCards === true,
+  );
   const proposedActions: ComposerActionItem[] = Array.isArray(structuredParts.proposedActions)
     ? structuredParts.proposedActions
     : Array.isArray(structuredParts.analysis?.proposedActions)
@@ -248,8 +254,8 @@ export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
         </div>
       )}
 
-      {/* 1. Research Ideas (suppressed when create_research_hub renders inline interactive card) */}
-      {executed.research?.ideas && Array.isArray(executed.research.ideas) && executed.research.ideas.length > 0 && !generativeTypes.has('create_research_hub') && (
+      {/* 1. Research Ideas (policy-gated & suppressed when create_research_hub renders inline) */}
+      {allowExecutedCards && executed.research?.ideas && Array.isArray(executed.research.ideas) && executed.research.ideas.length > 0 && !generativeTypes.has('create_research_hub') && (
         <div className="rounded-lg border border-[var(--cc-border)] bg-[var(--cc-card)] p-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-semibold text-[var(--cc-text)]">
@@ -292,8 +298,8 @@ export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
         </div>
       )}
 
-      {/* 2. Interactive Script Card (suppressed if interactive create_script_studio or SCRIPT_EDITOR renders) */}
-      {executed.script && !artifactTypes.has('SCRIPT_EDITOR') && !generativeTypes.has('create_script_studio') && (
+      {/* 2. Interactive Script Card (policy-gated & suppressed if create_script_studio or SCRIPT_EDITOR renders) */}
+      {allowExecutedCards && executed.script && !artifactTypes.has('SCRIPT_EDITOR') && !generativeTypes.has('create_script_studio') && (
         <div className="rounded-lg border border-[var(--cc-border)] bg-[var(--cc-card)] p-3 space-y-2">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="font-semibold text-[var(--cc-text)]">
@@ -319,7 +325,7 @@ export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
       )}
 
       {/* 3. Analyzed Media / Search Matches / Style Recipe / Storyboard Summaries */}
-      {Array.isArray(executed.analyzedMedia) &&
+      {allowExecutedCards && Array.isArray(executed.analyzedMedia) &&
         executed.analyzedMedia.length > 0 &&
         !generativeTypes.has('media_intake') &&
         !generativeTypes.has('footage_analysis') && (
@@ -339,7 +345,7 @@ export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
         </div>
       )}
 
-      {Array.isArray(executed.searchMatches) &&
+      {allowExecutedCards && Array.isArray(executed.searchMatches) &&
         executed.searchMatches.length > 0 &&
         !generativeTypes.has('media_search') && (
         <div className="rounded-lg border border-[var(--cc-border)] bg-[var(--cc-card)] p-3 space-y-1.5">
@@ -358,7 +364,7 @@ export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
         </div>
       )}
 
-      {executed.storyboard && !artifactTypes.has('STORYBOARD') && !generativeTypes.has('edit_plan') && !generativeTypes.has('edit_storyboard') && (
+      {allowExecutedCards && executed.storyboard && !artifactTypes.has('STORYBOARD') && !generativeTypes.has('edit_plan') && !generativeTypes.has('edit_storyboard') && (
         <div className="rounded-lg border border-[var(--cc-border)] bg-[var(--cc-card)] p-3 space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-semibold text-[var(--cc-text)]">

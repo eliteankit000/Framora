@@ -172,53 +172,12 @@ export const CreateAssetLibraryArtifactView: React.FC<
 
         {activeTab === 'assets' ? (
           <div className="space-y-3">
-            {/* Upload Bar */}
-            <div className="rounded-xl border border-[var(--cc-border)] bg-[var(--cc-card)] p-2.5 flex flex-wrap items-center gap-2">
-              <select
-                value={uploadCategory}
-                onChange={(e) => setUploadCategory(e.target.value)}
-                className="rounded border border-[var(--cc-border)] bg-[var(--cc-surface)] px-2 py-1 text-[11px]"
-              >
-                {payload.categories.map((c) => (
-                  <option key={c} value={c}>{c.replace(/_/g, ' ')}</option>
-                ))}
-              </select>
-              <label className="flex items-center gap-1.5 text-[11px] text-[var(--cc-muted)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={uploadRightsConfirmed}
-                  onChange={(e) => setUploadRightsConfirmed(e.target.checked)}
-                />
-                Rights confirmed
-              </label>
-              <input
-                ref={fileInputRef}
-                type="file"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  e.target.value = '';
-                  if (f) void handleUploadFile(f);
-                }}
-              />
-              <input
-                ref={replaceInputRef}
-                type="file"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  e.target.value = '';
-                  if (f && replacingAssetId) void handleReplaceFile(replacingAssetId, f);
-                }}
-              />
-              <button
-                type="button"
-                disabled={busyKey === 'upload-asset' || !payload.projectId}
-                onClick={() => fileInputRef.current?.click()}
-                className="ml-auto px-2.5 py-1 rounded-md border border-[var(--cc-accent)] bg-[var(--cc-accent)]/20 text-[var(--cc-text)] font-medium text-[11px] hover:bg-[var(--cc-accent)] hover:text-[#080808] disabled:opacity-45 flex items-center gap-1.5"
-              >
-                <Upload size={12} /> Upload Asset
-              </button>
+            {/* Read-only Asset Policy Notice (uploads consolidated into prompt box +) */}
+            <div
+              data-testid="asset-library-readonly-notice"
+              className="rounded-xl border border-[var(--cc-border)] bg-[var(--cc-card)] px-3 py-2 text-[11px] text-[var(--cc-muted)]"
+            >
+              Read-only asset library. Attach or replace media using <span className="font-mono text-[var(--cc-text)]">+</span> in the prompt box.
             </div>
 
             {/* 12-Category Filter Pills & Search */}

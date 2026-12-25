@@ -166,19 +166,12 @@ export const ScriptEditorArtifactView: React.FC<ScriptEditorArtifactProps> = ({
                     </button>
                   )}
                 </div>
-                <textarea
-                  aria-label={`Script section ${idx + 1} (${seg.type})`}
+                <div
                   data-testid={`artifact-script-segment-${idx}`}
-                  value={seg.text}
-                  rows={Math.max(2, Math.min(6, Math.ceil(seg.text.length / 80)))}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setDraftSegments((prev) =>
-                      prev.map((item, i) => (i === idx ? { ...item, text: val } : item)),
-                    );
-                  }}
-                  className="w-full px-2.5 py-1.5 rounded-control border border-[var(--cc-border)] bg-[var(--cc-page)] text-[12.5px] leading-relaxed text-[var(--cc-text)] focus:outline-none focus:border-[var(--cc-accent)]"
-                />
+                  className="w-full px-2.5 py-1.5 rounded-control border border-[var(--cc-border)] bg-[var(--cc-page)] text-[12.5px] leading-relaxed text-[var(--cc-text)] whitespace-pre-wrap"
+                >
+                  {seg.text}
+                </div>
               </div>
             ))}
           </div>
@@ -198,23 +191,9 @@ export const ScriptEditorArtifactView: React.FC<ScriptEditorArtifactProps> = ({
                   </button>
                 ))}
               </div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={rewriteInput}
-                  onChange={(e) => setRewriteInput(e.target.value)}
-                  placeholder="Targeted script change instruction..."
-                  className="flex-1 px-2.5 py-1.5 rounded-control border border-[var(--cc-border)] bg-[var(--cc-input)] text-[11.5px] text-[var(--cc-text)] focus:outline-none focus:border-[var(--cc-accent)]"
-                />
-                <button
-                  type="button"
-                  disabled={!rewriteInput.trim() || busy === 'preview-script-diff'}
-                  onClick={() => void createController.previewScriptDiff(rewriteInput.trim())}
-                  className="px-2.5 py-1.5 rounded-control border border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)] text-[11px] font-medium text-[var(--cc-text)] disabled:opacity-45 cursor-pointer"
-                >
-                  Preview Diff
-                </button>
-              </div>
+              <p className="text-[11px] text-[var(--cc-muted)]">
+                Read-only script view. Ask in the prompt box below to edit or rewrite any section.
+              </p>
               {Array.isArray(diffPreview) && diffPreview.length > 0 && (
                 <div className="p-2.5 rounded-md border border-[var(--cc-accent)]/40 bg-[var(--cc-accent-subtle)] space-y-2">
                   <pre className="text-[10.5px] font-mono overflow-x-auto max-h-36 text-[var(--cc-text)]">

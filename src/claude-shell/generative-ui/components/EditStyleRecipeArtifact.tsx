@@ -88,7 +88,6 @@ export const EditStyleRecipeArtifactView: React.FC<
 
   const handleExtract = async () => {
     if (payload.referenceAssets.length === 0) {
-      await onAction?.('open_edit_media_picker', { projectId: payload.projectId ?? null });
       return;
     }
     const references = payload.referenceAssets.map((a) => ({
@@ -151,14 +150,9 @@ export const EditStyleRecipeArtifactView: React.FC<
             <span className="text-[11px] font-mono uppercase tracking-wider text-[var(--cc-muted)]">
               Reference Inputs ({payload.referenceAssets.length})
             </span>
-            <button
-              type="button"
-              onClick={() => void onAction?.('open_edit_media_picker', { projectId: payload.projectId ?? null })}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-control border border-[var(--cc-border)] bg-[var(--cc-card)] text-[10.5px] text-[var(--cc-text)] hover:border-[var(--cc-accent)]/60 cursor-pointer"
-            >
-              <Upload size={10} />
-              <span>Attach References</span>
-            </button>
+            <span className="text-[10.5px] text-[var(--cc-muted)]">
+              Attach references via <span className="font-mono">+</span> in the prompt box
+            </span>
           </div>
 
           {payload.referenceAssets.length === 0 ? (

@@ -2995,6 +2995,207 @@ export const optionPickerPayloadSchema = z
 
 export type OptionPickerPayload = z.infer<typeof optionPickerPayloadSchema>;
 
+export const sceneSelectorPayloadSchema = z
+  .object({
+    promptHint: z.string().max(240).optional(),
+    scenes: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1).max(120),
+            label: z.string().trim().min(1).max(160),
+            summary: z.string().max(320).optional(),
+            startSec: z.number().finite().min(0).nullable().optional(),
+            endSec: z.number().finite().min(0).nullable().optional(),
+            thumbnailUrl: z.string().max(400).nullable().optional(),
+            shotCount: z.number().int().nonnegative().optional(),
+          })
+          .strict(),
+      )
+      .max(100),
+  })
+  .strict();
+
+export const assetSelectorPayloadSchema = z
+  .object({
+    assets: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1).max(120),
+            name: z.string().trim().min(1).max(200),
+            kind: z.string().trim().min(1).max(60),
+            status: z.enum(['ready', 'processing', 'quarantined', 'scan_passed', 'rejected']),
+            sizeLabel: z.string().max(40).optional(),
+            durationSec: z.number().finite().min(0).nullable().optional(),
+            rightsConfirmed: z.boolean().optional(),
+          })
+          .strict(),
+      )
+      .max(100),
+  })
+  .strict();
+
+export const timelineSelectorPayloadSchema = z
+  .object({
+    timelineRevisionId: z.string().max(120).nullable().optional(),
+    clips: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1).max(120),
+            trackId: z.string().trim().min(1).max(80),
+            label: z.string().trim().min(1).max(160),
+            startSec: z.number().finite().min(0),
+            endSec: z.number().finite().min(0),
+            note: z.string().max(240).optional(),
+          })
+          .strict(),
+      )
+      .max(200),
+  })
+  .strict();
+
+export const revisionPickerPayloadSchema = z
+  .object({
+    revisions: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1).max(120),
+            label: z.string().trim().min(1).max(160),
+            summary: z.string().max(320).optional(),
+            createdAt: z.string().max(64).optional(),
+            contentHash: z.string().max(160).optional(),
+            isCurrent: z.boolean().optional(),
+          })
+          .strict(),
+      )
+      .max(100),
+  })
+  .strict();
+
+export const resultListPayloadSchema = z
+  .object({
+    results: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1).max(120),
+            label: z.string().trim().min(1).max(160),
+            snippet: z.string().max(400).optional(),
+            startSec: z.number().finite().min(0).nullable().optional(),
+            endSec: z.number().finite().min(0).nullable().optional(),
+            scoreLabel: z.string().max(40).optional(),
+          })
+          .strict(),
+      )
+      .max(100),
+  })
+  .strict();
+
+export const qaReportPayloadSchema = z
+  .object({
+    overallPassed: z.boolean(),
+    summary: z.string().max(400),
+    findings: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1).max(120),
+            label: z.string().trim().min(1).max(160),
+            severity: z.enum(['pass', 'info', 'warning', 'fail']),
+            detail: z.string().max(320).optional(),
+            timestampSec: z.number().finite().min(0).nullable().optional(),
+          })
+          .strict(),
+      )
+      .max(100),
+  })
+  .strict();
+
+export const previewPlayerPayloadSchema = z
+  .object({
+    mediaKind: z.enum(['video', 'audio']),
+    mediaUrl: z.string().trim().min(1).max(500),
+    posterUrl: z.string().max(500).nullable().optional(),
+    durationSec: z.number().finite().min(0).nullable().optional(),
+    markers: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1).max(80),
+            label: z.string().trim().min(1).max(120),
+            timeSec: z.number().finite().min(0),
+          })
+          .strict(),
+      )
+      .max(40)
+      .optional(),
+  })
+  .strict();
+
+export const approvalGatePayloadSchema = z
+  .object({
+    approvalId: z.string().trim().min(1).max(120),
+    actionSummary: z.string().trim().min(1).max(400),
+    scope: z.string().trim().min(1).max(200),
+    costEstimateLabel: z.string().max(80).optional(),
+    revisionId: z.string().trim().min(1).max(120),
+    contentHash: z.string().trim().min(1).max(160),
+    expiresAt: z.string().max(64).optional(),
+    status: z.enum(['pending', 'approved', 'rejected', 'expired', 'stale', 'cancelled']),
+    chosenOptionId: z.string().max(80).optional(),
+    options: z
+      .array(
+        z
+          .object({
+            key: z.enum(['1', '2', '3']),
+            id: z.string().trim().min(1).max(80),
+            label: z.string().trim().min(1).max(80),
+            effect: z.string().trim().min(1).max(200),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(3),
+  })
+  .strict();
+
+export const statusSummaryPayloadSchema = z
+  .object({
+    headline: z.string().trim().min(1).max(200),
+    state: z.enum(['running', 'complete', 'warning', 'failed']),
+    items: z
+      .array(
+        z
+          .object({
+            label: z.string().trim().min(1).max(80),
+            value: z.string().trim().min(1).max(160),
+          })
+          .strict(),
+      )
+      .max(30),
+  })
+  .strict();
+
+export const costEstimatePayloadSchema = z
+  .object({
+    totalLabel: z.string().trim().min(1).max(80),
+    disclaimer: z.string().max(240).optional(),
+    lines: z
+      .array(
+        z
+          .object({
+            label: z.string().trim().min(1).max(120),
+            estimateLabel: z.string().trim().min(1).max(80),
+          })
+          .strict(),
+      )
+      .max(30),
+  })
+  .strict();
+
 export const ARTIFACT_LIFECYCLE_STATUSES = [
   'loading',
   'streaming',

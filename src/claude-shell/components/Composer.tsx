@@ -1985,20 +1985,6 @@ export const Composer: React.FC<ComposerProps> = ({
               <Film size={14} strokeWidth={1.75} className="text-purple-400" />
               <span>Reference video</span>
             </button>
-            {resolvedEditAccess.authorized && (
-              <button
-                type="button"
-                data-testid="composer-attach-footage-tray"
-                onClick={() => {
-                  setEditUploadPanelOpen(true);
-                  setAttachMenuOpen(false);
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-[var(--cc-sidebar)] text-[var(--cc-text)] text-left transition-colors"
-              >
-                <Upload size={14} strokeWidth={1.75} style={{ color: 'var(--cc-accent)' }} />
-                <span>Footage &amp; role tray</span>
-              </button>
-            )}
 
             <div className="claude-hairline-t my-1" />
             <div className="px-3 py-1.5 text-[11px] text-[var(--cc-muted)] flex items-center gap-1.5 italic">

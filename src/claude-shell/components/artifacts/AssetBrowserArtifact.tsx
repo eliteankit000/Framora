@@ -1,6 +1,5 @@
-import React, { useRef, useState } from 'react';
-import { Eye, FolderOpen, Loader2, Search, Trash2, Upload, X } from 'lucide-react';
-import { api, workspaceApi } from '../../../lib/api';
+import React, { useState } from 'react';
+import { Eye, FolderOpen, Search, X } from 'lucide-react';
 import type { AssetBrowserArtifact } from '../../types/artifacts';
 import type { CreateWorkspaceController } from '../workspace/useCreateWorkspace';
 import type { EditWorkspaceController } from '../workspace/useEditWorkspace';
@@ -11,13 +10,9 @@ export const AssetBrowserArtifactView: React.FC<{
   createController?: CreateWorkspaceController;
   editController?: EditWorkspaceController;
   onActionCompleted?: (title: string, detail: string) => void;
-}> = ({ artifact, createController, editController, onActionCompleted }) => {
+}> = ({ artifact, createController, editController }) => {
   const isEdit = artifact.data.domain === 'edit';
-  const fileRef = useRef<HTMLInputElement>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [previewAsset, setPreviewAsset] = useState<{ id: string; name: string; mime?: string } | null>(null);
-  const [uploading, setUploading] = useState(false);
 
   const liveAssets = isEdit
     ? (editController?.mediaData?.media || []).map((m: any) => ({
@@ -49,35 +44,6 @@ export const AssetBrowserArtifactView: React.FC<{
     artifact.data.searchMatches ||
     [];
 
-  const handleUpload = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    setUploading(true);
-    try {
-      const f = files[0];
-      if (isEdit && editController) {
-        await editController.uploadAndRegisterMedia(f, f.type.startsWith('image/') ? 'image_graphic' : 'raw_footage');
-      } else {
-        await workspaceApi.uploadAsset(f, { projectId: artifact.projectId, kind: 'broll' });
-        await createController?.refresh();
-      }
-      onActionCompleted?.('Asset uploaded', `${f.name} stored privately.`);
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const handleDelete = async (assetId: string) => {
-    setDeletingId(assetId);
-    try {
-      await api.del(`/api/assets/${encodeURIComponent(assetId)}`);
-      setConfirmDeleteId(null);
-      await (isEdit ? editController?.refresh() : createController?.refresh());
-      onActionCompleted?.('Asset deleted', 'Removed from private project storage.');
-    } finally {
-      setDeletingId(null);
-    }
-  };
-
   return (
     <ConversationArtifactFrame
       artifact={artifact}
@@ -95,42 +61,25 @@ export const AssetBrowserArtifactView: React.FC<{
       {() => (
         <div className="space-y-3 text-[12px]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <input
-              ref={fileRef}
-              type="file"
-              className="hidden"
-              onChange={(e) => {
-                void handleUpload(e.target.files);
-                e.target.value = '';
-              }}
-            />
-            <div className="flex items-center gap-2">
+            <span className="text-[11px] text-[var(--cc-muted)]">
+              Read-only asset view. Attach new files via <span className="font-mono">+</span> in the prompt box.
+            </span>
+            {isEdit && editController && (
               <button
                 type="button"
-                disabled={uploading}
-                onClick={() => fileRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-control border border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)] text-[11px] font-medium text-[var(--cc-text)] hover:border-[var(--cc-accent)] cursor-pointer"
+                disabled={editController.busyAction === 'analyze-media' || assets.length === 0}
+                onClick={() => void editController.analyzeProjectMedia()}
+                className="cc-btn-accent inline-flex items-center gap-1.5 px-2.5 py-1 rounded-control text-[11px] disabled:opacity-45 cursor-pointer"
               >
-                {uploading ? <Loader2 size={11} className="animate-spin" /> : <Upload size={11} />}
-                <span>Upload Private Asset</span>
+                <Search size={11} />
+                <span>Inspect Footage Telemetry</span>
               </button>
-              {isEdit && editController && (
-                <button
-                  type="button"
-                  disabled={editController.busyAction === 'analyze-media' || assets.length === 0}
-                  onClick={() => void editController.analyzeProjectMedia()}
-                  className="cc-btn-accent inline-flex items-center gap-1.5 px-2.5 py-1 rounded-control text-[11px] disabled:opacity-45 cursor-pointer"
-                >
-                  <Search size={11} />
-                  <span>Inspect Footage Telemetry</span>
-                </button>
-              )}
-            </div>
+            )}
           </div>
 
           {assets.length === 0 ? (
             <div className="p-3 rounded-md border border-dashed border-[var(--cc-border)] text-[11.5px] text-[var(--cc-muted)]">
-              No project assets yet. Upload video clips, audio, or images above or via Chat `+`.
+              No project assets yet. Attach video clips, audio, or images using <span className="font-mono">+</span> in the prompt box.
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -153,38 +102,11 @@ export const AssetBrowserArtifactView: React.FC<{
                       type="button"
                       onClick={() => setPreviewAsset({ id: a.id, name: a.name, mime: a.mime })}
                       title="Inspect private preview"
+                      aria-label={`Preview ${a.name}`}
                       className="p-1.5 rounded-sm border border-[var(--cc-border)] bg-[var(--cc-card)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] cursor-pointer"
                     >
                       <Eye size={12} />
                     </button>
-                    {confirmDeleteId === a.id ? (
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          disabled={deletingId === a.id}
-                          onClick={() => void handleDelete(a.id)}
-                          className="px-2 py-0.5 rounded-control bg-rose-600 text-white text-[10px] font-medium cursor-pointer"
-                        >
-                          Confirm
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="px-1.5 py-0.5 rounded-control border border-[var(--cc-border)] text-[10px] text-[var(--cc-muted)] cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(a.id)}
-                        title="Delete asset"
-                        className="p-1.5 rounded-sm border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-rose-400 cursor-pointer"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    )}
                   </div>
                 </div>
               ))}

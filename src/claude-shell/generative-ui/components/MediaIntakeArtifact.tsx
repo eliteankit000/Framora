@@ -279,39 +279,39 @@ export const MediaIntakeArtifactView: React.FC<GenerativeArtifactViewProps<Media
           </div>
         )}
 
-        {/* Primary Action Bar */}
-        {payload.actions && payload.actions.length > 0 && (
+        {/* Primary Action Bar (upload triggers excluded — uploads live exclusively in prompt box +) */}
+        {payload.actions && payload.actions.some((a) => a.actionId !== 'open_edit_media_picker' && a.actionId !== 'attach_reference_media') && (
           <div className="flex flex-wrap items-center gap-2 pt-1">
-            {payload.actions.map((act) => {
-              const isAnalyze = act.actionId === 'start_footage_analysis';
-              const isPrimary = act.variant === 'primary';
-              return (
-                <button
-                  key={`${act.actionId}-${act.label}`}
-                  type="button"
-                  data-testid={`intake-action-${act.actionId}`}
-                  disabled={Boolean(act.disabled) || busyId === act.actionId}
-                  onClick={() =>
-                    void runBusy(act.actionId, () => onAction?.(act.actionId, act.params))
-                  }
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] rounded-control text-[12px] font-medium border transition-colors cursor-pointer disabled:opacity-45 ${
-                    isPrimary
-                      ? 'text-white border-transparent'
-                      : 'border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)] text-[var(--cc-text)] hover:bg-[var(--cc-card-hover)]'
-                  }`}
-                  style={isPrimary ? { backgroundColor: 'var(--cc-accent)' } : undefined}
-                >
-                  {busyId === act.actionId ? (
-                    <Loader2 size={13} className="animate-spin" />
-                  ) : isAnalyze ? (
-                    <ScanSearch size={13} />
-                  ) : (
-                    <Upload size={13} />
-                  )}
-                  <span>{act.label}</span>
-                </button>
-              );
-            })}
+            {payload.actions
+              .filter((act) => act.actionId !== 'open_edit_media_picker' && act.actionId !== 'attach_reference_media')
+              .map((act) => {
+                const isAnalyze = act.actionId === 'start_footage_analysis';
+                const isPrimary = act.variant === 'primary';
+                return (
+                  <button
+                    key={`${act.actionId}-${act.label}`}
+                    type="button"
+                    data-testid={`intake-action-${act.actionId}`}
+                    disabled={Boolean(act.disabled) || busyId === act.actionId}
+                    onClick={() =>
+                      void runBusy(act.actionId, () => onAction?.(act.actionId, act.params))
+                    }
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] rounded-control text-[12px] font-medium border transition-colors cursor-pointer disabled:opacity-45 ${
+                      isPrimary
+                        ? 'text-white border-transparent'
+                        : 'border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)] text-[var(--cc-text)] hover:bg-[var(--cc-card-hover)]'
+                    }`}
+                    style={isPrimary ? { backgroundColor: 'var(--cc-accent)' } : undefined}
+                  >
+                    {busyId === act.actionId ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : isAnalyze ? (
+                      <ScanSearch size={13} />
+                    ) : null}
+                    <span>{act.label}</span>
+                  </button>
+                );
+              })}
             {payload.analyzedCount > 0 && payload.readyToAnalyzeCount === 0 && (
               <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400">
                 <CheckCircle2 size={12} />

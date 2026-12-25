@@ -37,6 +37,16 @@ import {
   createExportHubPayloadSchema,
   createVideoPreviewPayloadSchema,
   optionPickerPayloadSchema,
+  sceneSelectorPayloadSchema,
+  assetSelectorPayloadSchema,
+  timelineSelectorPayloadSchema,
+  revisionPickerPayloadSchema,
+  resultListPayloadSchema,
+  qaReportPayloadSchema,
+  previewPlayerPayloadSchema,
+  approvalGatePayloadSchema,
+  statusSummaryPayloadSchema,
+  costEstimatePayloadSchema,
   styleArtifactPayloadSchema,
   styleDiffPayloadSchema,
   styleLibraryPayloadSchema,
@@ -79,6 +89,18 @@ import { CreateVideoPreviewArtifactView } from './components/CreateVideoPreviewA
 import { CreateTimelineEditorArtifactView } from './components/CreateTimelineEditorArtifact';
 import { CreateExportHubArtifactView } from './components/CreateExportHubArtifact';
 import { OptionPickerArtifactView } from './components/OptionPickerArtifact';
+import {
+  ApprovalGateArtifactView,
+  AssetSelectorArtifactView,
+  CostEstimateArtifactView,
+  PreviewPlayerArtifactView,
+  QaReportArtifactView,
+  ResultListArtifactView,
+  RevisionPickerArtifactView,
+  SceneSelectorArtifactView,
+  StatusSummaryArtifactView,
+  TimelineSelectorArtifactView,
+} from './components/catalog/SelectionOnlyCatalog';
 
 const registry = new Map<string, GenerativeArtifactDefinition<any>>();
 
@@ -307,6 +329,66 @@ registerGenerativeArtifact({
   type: 'option_picker',
   schema: optionPickerPayloadSchema,
   Component: OptionPickerArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'scene_selector',
+  schema: sceneSelectorPayloadSchema,
+  Component: SceneSelectorArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'asset_selector',
+  schema: assetSelectorPayloadSchema,
+  Component: AssetSelectorArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'timeline_selector',
+  schema: timelineSelectorPayloadSchema,
+  Component: TimelineSelectorArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'revision_picker',
+  schema: revisionPickerPayloadSchema,
+  Component: RevisionPickerArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'result_list',
+  schema: resultListPayloadSchema,
+  Component: ResultListArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'qa_report',
+  schema: qaReportPayloadSchema,
+  Component: QaReportArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'preview_player',
+  schema: previewPlayerPayloadSchema,
+  Component: PreviewPlayerArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'approval_gate',
+  schema: approvalGatePayloadSchema,
+  Component: ApprovalGateArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'status_summary',
+  schema: statusSummaryPayloadSchema,
+  Component: StatusSummaryArtifactView,
+});
+
+registerGenerativeArtifact({
+  type: 'cost_estimate',
+  schema: costEstimatePayloadSchema,
+  Component: CostEstimateArtifactView,
 });
 
 export interface ParseGenerativeOptions {

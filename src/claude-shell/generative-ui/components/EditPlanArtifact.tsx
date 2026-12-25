@@ -183,20 +183,9 @@ export const EditPlanArtifactView: React.FC<ArtifactViewProps<EditPlanPayload>> 
               <AlertTriangle size={13} />
               <span>Missing Footage & Gap Diagnosis ({payload.missingFootage.length})</span>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                void onAction?.('target_broll_gap', {
-                  projectId: payload.projectId,
-                  gapDescription: payload.missingFootage[0],
-                  recommendedRole: payload.missingFootage[0].toLowerCase().includes('b-roll') ? 'b_roll' : 'raw_footage',
-                })
-              }
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-control text-[10.5px] border border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 cursor-pointer"
-            >
-              <Upload size={11} />
-              <span>Upload Missing Clip</span>
-            </button>
+            <span className="text-[10.5px] font-mono text-amber-200/90">
+              Attach missing clips via + in the prompt box
+            </span>
           </div>
           <ul className="space-y-0.5 text-[11px] text-[var(--cc-muted)] list-disc pl-4">
             {payload.missingFootage.map((gap, i) => (
@@ -449,19 +438,9 @@ export const EditPlanArtifactView: React.FC<ArtifactViewProps<EditPlanPayload>> 
             <div className="rounded-md border border-[var(--cc-border)] bg-[var(--cc-sidebar)]/40 p-3 flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11.5px] text-[var(--cc-muted)]">
                 {payload.brollAssets.length === 0
-                  ? 'No B-roll or image graphics are uploaded yet. Upload B-roll clips so FRAMORA can match cutaways by visual tags and transcript cues.'
+                  ? 'No B-roll or image graphics yet. Attach B-roll clips using + in the prompt box.'
                   : 'No B-roll cutaways scheduled yet. Regenerate the Edit Plan to assign semantic B-roll matches.'}
               </span>
-              {payload.brollAssets.length === 0 && (
-                <button
-                  type="button"
-                  onClick={() => void onAction?.('open_edit_media_picker', { projectId: payload.projectId })}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-control text-[11px] border border-[var(--cc-accent)] bg-[var(--cc-accent)]/15 text-[var(--cc-text)] cursor-pointer"
-                >
-                  <Upload size={11} />
-                  <span>Upload B-Roll</span>
-                </button>
-              )}
             </div>
           ) : (
             payload.brollMatches.map((bm) => (

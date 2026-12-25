@@ -142,14 +142,7 @@ export function buildMediaIntakeArtifactFromEditController(params: {
     warnings.push(`${duplicates.length} duplicate checksum asset(s) flagged against existing project footage.`);
   }
 
-  const actions: MediaIntakePayload['actions'] = [
-    {
-      actionId: 'open_edit_media_picker',
-      label: items.length === 0 ? 'Upload Footage & Media' : 'Add More Media',
-      params: { projectId: params.projectId },
-      variant: items.length === 0 ? 'primary' : 'secondary',
-    },
-  ];
+  const actions: MediaIntakePayload['actions'] = [];
   if (items.length > 0) {
     actions.push({
       actionId: 'start_footage_analysis',
@@ -628,14 +621,7 @@ export function buildEditStyleRecipeArtifactFromController(params: {
         currentRevisionId: s.current_revision_id ? String(s.current_revision_id) : null,
         updatedAt: s.updated_at ? String(s.updated_at).slice(0, 64) : undefined,
       })),
-      actions: [
-        {
-          actionId: 'open_edit_media_picker',
-          label: referenceAssets.length === 0 ? 'Upload Reference Video / Image' : 'Add More References',
-          params: { projectId: params.projectId },
-          variant: referenceAssets.length === 0 ? 'primary' : 'secondary',
-        },
-      ],
+      actions: [],
     },
   };
 }
