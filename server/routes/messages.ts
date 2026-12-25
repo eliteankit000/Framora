@@ -51,6 +51,20 @@ import {
   writeSseHeartbeat,
 } from '../lib/chat/safe-stream.ts';
 import { getLatestCompaction, maybeCompactConversation } from '../lib/chat/compaction.ts';
+import {
+  evaluateArtifactPolicyGate,
+  listPolicyGateDecisions,
+  recordPolicyGateDecisions,
+} from '../lib/chat/policy-gate.ts';
+import {
+  clearConversationSelection,
+  listConversationSelections,
+  markSelectionsSentAndCollapse,
+  selectionInputSchema,
+  upsertConversationSelection,
+  validateSelectionsForSend,
+  type SelectionInput,
+} from '../lib/chat/selection-service.ts';
 import { scrubSecrets } from '../lib/security/log-scrubber.ts';
 
 export const messagesRouter = Router();
@@ -242,10 +256,42 @@ async function runAssistantTurn(params: {
       generativeArtifacts: sanitizeServerGenerativeArtifacts((enrichedStructuredParts as any).generativeArtifacts),
     };
   }
+
+  // Server-enforced progressive-disclosure policy gate (Phase 2):
+  // Gates BOTH legacy `structuredParts.artifacts` AND `structuredParts.generativeArtifacts`.
+  let pendingPolicyDecisions: ReturnType<typeof evaluateArtifactPolicyGate>['decisions'] = [];
+  if (
+    enrichedStructuredParts &&
+    !enrichedStructuredParts.blockedCrossModeOperation &&
+    (Array.isArray((enrichedStructuredParts as any).generativeArtifacts) ||
+      Array.isArray((enrichedStructuredParts as any).artifacts))
+  ) {
+    const gate = evaluateArtifactPolicyGate({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      promptText: params.content,
+      assistantContent: responderResult.content,
+      generativeArtifacts: Array.isArray((enrichedStructuredParts as any).generativeArtifacts)
+        ? (enrichedStructuredParts as any).generativeArtifacts
+        : [],
+      legacyArtifacts: Array.isArray((enrichedStructuredParts as any).artifacts)
+        ? (enrichedStructuredParts as any).artifacts
+        : [],
+      persistAudit: false, // persisted once assistantMsgId + runId are attached below
+    });
+    pendingPolicyDecisions = gate.decisions;
+    enrichedStructuredParts = {
+      ...enrichedStructuredParts,
+      artifacts: gate.allowedLegacyArtifacts,
+      generativeArtifacts: gate.allowedGenerativeArtifacts,
+    };
+  }
+
   return {
     content: responderResult.content,
     metadata: responderResult.metadata || {},
     structuredParts: enrichedStructuredParts,
+    policyDecisions: pendingPolicyDecisions,
   };
 }
 
@@ -300,6 +346,7 @@ async function executeStreamingRun(params: {
     content: string;
     metadata: Record<string, unknown>;
     structuredParts: any;
+    policyDecisions?: ReturnType<typeof evaluateArtifactPolicyGate>['decisions'];
   }>;
   paceMs?: number;
 }) {
@@ -571,7 +618,18 @@ async function executeStreamingRun(params: {
     return;
   }
 
-  // Emit existing artifact events so reload/reconnect stays consistent (policy gate enforced in Phase 2)
+  // Persist policy-gate audit decisions bound to this exact message/run
+  if (Array.isArray(result.policyDecisions) && result.policyDecisions.length > 0) {
+    recordPolicyGateDecisions({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      messageId: params.assistantMsgId,
+      runId: params.runId,
+      decisions: result.policyDecisions,
+    });
+  }
+
+  // Emit artifact events for policy-approved artifacts (in-place updates emit artifact.update)
   const genArts = Array.isArray(result.structuredParts?.generativeArtifacts)
     ? result.structuredParts.generativeArtifacts
     : [];
@@ -582,7 +640,7 @@ async function executeStreamingRun(params: {
         userId: params.userId,
         runId: params.runId,
         messageId: params.assistantMsgId,
-        type: 'artifact.create',
+        type: art.status === 'updated' ? 'artifact.update' : 'artifact.create',
         payload: { artifact: art },
       });
     }
@@ -686,6 +744,49 @@ messagesRouter.post('/conversations/:conversationId/runs/:runId/cancel', require
   });
 });
 
+// List persistent typed selections (server recomputes live staleness)
+messagesRouter.get('/conversations/:conversationId/selections', (req, res) => {
+  const conv = conversationOwned(String(req.params.conversationId), req.user!.id);
+  if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
+  return res.json({
+    selections: listConversationSelections(conv.id, req.user!.id),
+  });
+});
+
+// Upsert a persistent typed selection for one artifact in this conversation
+messagesRouter.post('/conversations/:conversationId/selections', requireVerifiedEmail, (req, res) => {
+  const conv = conversationOwned(String(req.params.conversationId), req.user!.id);
+  if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
+
+  const parsed = selectionInputSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid selection payload', details: parsed.error.issues[0]?.message });
+  }
+
+  const out = upsertConversationSelection(conv.id, req.user!.id, parsed.data);
+  if (!out.ok) {
+    return res.status(out.status).json({ error: out.error, code: out.code });
+  }
+  return res.status(200).json({ selection: out.selection });
+});
+
+// Clear a single selection chip without affecting other artifacts
+messagesRouter.delete('/conversations/:conversationId/selections/:selectionId', requireVerifiedEmail, (req, res) => {
+  const conv = conversationOwned(String(req.params.conversationId), req.user!.id);
+  if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
+  const ok = clearConversationSelection(conv.id, req.user!.id, String(req.params.selectionId));
+  if (!ok) return res.status(404).json({ error: 'Selection not found' });
+  return res.json({ ok: true });
+});
+
+// Read immutable progressive-disclosure policy-gate audit log for this conversation
+messagesRouter.get('/conversations/:conversationId/policy-gate-decisions', (req, res) => {
+  const conv = conversationOwned(String(req.params.conversationId), req.user!.id);
+  if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
+  const limit = parseInt(req.query.limit as string, 10) || 100;
+  return res.json({ decisions: listPolicyGateDecisions(conv.id, req.user!.id, limit) });
+});
+
 // List messages for a conversation with cursor pagination + resume metadata
 messagesRouter.get('/conversations/:conversationId/messages', (req, res) => {
   const conv = conversationOwned(req.params.conversationId, req.user!.id);
@@ -730,6 +831,7 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
     attachmentRoles: z.record(z.string(), z.string()).optional().default({}),
     attachmentRightsConfirmed: z.record(z.string(), z.boolean()).optional().default({}),
     selectionContext: z.record(z.string(), z.unknown()).optional(),
+    selections: z.array(selectionInputSchema).max(20).optional().default([]),
     directionMode: z.enum(['ask', 'auto', 'plan']).optional(),
     animationStyle: z.string().optional(),
     visualMode: z.string().optional(),
@@ -753,6 +855,7 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
     attachmentRoles,
     attachmentRightsConfirmed,
     selectionContext,
+    selections,
     directionMode,
     animationStyle,
     visualMode,
@@ -896,12 +999,43 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
     effectiveStyle = 'auto'; // Gracefully fall back to Auto if style was unpublished
   }
 
+  // Validate structured selections strictly BEFORE inserting any message or running tools
+  let validatedSelections: SelectionInput[] = [];
+  if (selections.length > 0) {
+    const selCheck = validateSelectionsForSend(conv.id, req.user!.id, selections);
+    if (!selCheck.ok) {
+      return res.status(selCheck.status).json({
+        error: selCheck.error,
+        code: selCheck.code,
+        ...(selCheck.staleSelectionIds ? { staleSelectionIds: selCheck.staleSelectionIds } : {}),
+      });
+    }
+    validatedSelections = selCheck.validated;
+  }
+
   const timestamp = now();
   const userMsgId = uid('msg');
   const assistantMsgId = uid('msg');
   const resolvedBranchId = branchId || uid('br');
   const userParts: MessagePart[] = [
-    ...(selectionContext
+    ...validatedSelections.map((sel) => ({
+      version: 1 as const,
+      id: uid('selref'),
+      type: 'selection_ref' as const,
+      data: {
+        selectionId: sel.id ?? null,
+        sourceArtifactId: sel.sourceArtifactId,
+        sourceArtifactRevision: sel.sourceArtifactRevision,
+        itemType: sel.itemType,
+        itemIds: sel.itemIds,
+        ranges: sel.ranges,
+        projectId: sel.projectId ?? null,
+        timelineRevisionId: sel.timelineRevisionId ?? null,
+        sourceLabel: sel.label,
+        label: sel.label,
+      },
+    })),
+    ...(selectionContext && validatedSelections.length === 0
       ? [{ version: 1 as const, id: uid('selref'), type: 'selection_ref' as const, data: selectionContext }]
       : []),
     { version: 1 as const, id: 'text_main', type: 'text' as const, data: { text: content } },
@@ -912,6 +1046,7 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
     attachments,
     attachmentRoles,
     selectionContext: selectionContext || null,
+    selections: validatedSelections,
     composerMode: composerMode || null,
     directionMode: directionMode || conv.direction_mode,
     animationStyle: effectiveStyle,
@@ -943,6 +1078,16 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
   if (isDefaultConversationTitle(conv.title)) {
     const autoTitle = buildSafeChatTitle(content);
     db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(autoTitle, conv.id);
+  }
+
+  // Mark submitted selections as read-only sent references and collapse source artifacts
+  if (validatedSelections.length > 0) {
+    markSelectionsSentAndCollapse({
+      conversationId: conv.id,
+      userId: req.user!.id,
+      userMsgId,
+      validated: validatedSelections,
+    });
   }
 
   // Link attachments to this conversation if provided
