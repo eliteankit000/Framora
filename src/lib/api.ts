@@ -194,6 +194,11 @@ export interface MessageItem {
   content: string;
   metadata?: Record<string, any>;
   structured_parts?: StructuredParts | null;
+  parts?: Array<{ version: 1; id: string; type: string; data: Record<string, unknown> }> | null;
+  parent_message_id?: string | null;
+  branch_id?: string | null;
+  run_id?: string | null;
+  finalized_at?: string | null;
   feedback?: 'up' | 'down' | null;
   status?: string;
   created_at: string;
@@ -284,7 +289,21 @@ export const workspaceApi = {
     if (params?.cursor) sp.set('cursor', params.cursor);
     if (params?.limit) sp.set('limit', String(params.limit));
     const qs = sp.toString();
-    return api.get<{ messages: MessageItem[]; nextCursor: string | null }>(`/api/conversations/${conversationId}/messages${qs ? `?${qs}` : ''}`);
+    return api.get<{
+      messages: MessageItem[];
+      nextCursor: string | null;
+      lastSeq?: number;
+      activeRun?: { id: string; status: string; assistant_message_id?: string | null; last_seq?: number } | null;
+      compaction?: {
+        id: string;
+        upToSeq: number;
+        upToMessageId: string | null;
+        messageCount: number;
+        summaryText: string;
+        pinnedState: Record<string, unknown>;
+        createdAt: string;
+      } | null;
+    }>(`/api/conversations/${conversationId}/messages${qs ? `?${qs}` : ''}`);
   },
   sendMessage: (conversationId: string, data: {
     content: string;
@@ -300,8 +319,35 @@ export const workspaceApi = {
     sourceVideo?: string;
     composerMode?: 'create' | 'edit' | 'reverse_engineering' | 'auto';
     requestedTool?: string;
+    idempotencyKey?: string;
+    parentMessageId?: string;
+    branchId?: string;
+    stream?: boolean;
+    streamPaceMs?: number;
   }) =>
-    api.post<{ userMessage: MessageItem; assistantMessage: MessageItem }>(`/api/conversations/${conversationId}/messages`, data),
+    api.post<{
+      userMessage: MessageItem;
+      assistantMessage: MessageItem;
+      runId?: string;
+      branchId?: string;
+      startSeq?: number;
+      lastSeq?: number;
+      replayed?: boolean;
+    }>(`/api/conversations/${conversationId}/messages`, data),
+  cancelRun: (conversationId: string, runId: string) =>
+    api.post<{ ok: boolean; runId: string; status: string; alreadyFinished?: boolean }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/runs/${encodeURIComponent(runId)}/cancel`,
+      {},
+    ),
+  editResendMessage: (messageId: string, data: { content: string; stream?: boolean; idempotencyKey?: string }) =>
+    api.post<{
+      userMessage: MessageItem;
+      assistantMessage: MessageItem;
+      originalMessageId: string;
+      runId?: string;
+      branchId?: string;
+      startSeq?: number;
+    }>(`/api/messages/${encodeURIComponent(messageId)}/edit-resend`, data),
   updateMessageArtifacts: (conversationId: string, messageId: string, generativeArtifacts: unknown[]) =>
     api.patch<{ message: MessageItem }>(
       `/api/conversations/${conversationId}/messages/${encodeURIComponent(messageId)}/artifacts`,
@@ -309,8 +355,14 @@ export const workspaceApi = {
     ),
   setMessageFeedback: (messageId: string, feedback: 'up' | 'down' | null) =>
     api.patch<{ message: MessageItem }>(`/api/messages/${messageId}/feedback`, { feedback }),
-  retryMessage: (messageId: string) =>
-    api.post<{ assistantMessage: MessageItem }>(`/api/messages/${messageId}/retry`),
+  retryMessage: (messageId: string, data?: { stream?: boolean; idempotencyKey?: string }) =>
+    api.post<{
+      assistantMessage: MessageItem;
+      previousMessageId?: string;
+      branchId?: string;
+      runId?: string;
+      startSeq?: number;
+    }>(`/api/messages/${messageId}/retry`, data ?? {}),
 
   // Search
   search: (query: string) =>

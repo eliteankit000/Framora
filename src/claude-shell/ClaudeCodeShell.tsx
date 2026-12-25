@@ -12,8 +12,17 @@ import {
   ComposerModeAccessState,
   EditAssetRole,
   WorkspaceSelectionContext,
+  MessagePart,
   fromApiComposerMode,
 } from './types';
+import { createConversationStream } from './chat/streamClient';
+import { subscribeChatTabSync } from './chat/multiTabSync';
+import type {
+  ChatStreamEvent,
+  CompactionBannerData,
+  QueuedMessage,
+  StreamConnectionStatus,
+} from './chat/types';
 import {
   INITIAL_USER,
   AVAILABLE_MODELS,
@@ -201,6 +210,18 @@ function mapConversationToSession(p: ProjectItem, c: ConversationItem): Session 
 function mapApiMessage(m: MessageItem): Message {
   const structured = (m.structured_parts || {}) as any;
   const meta = (m.metadata || {}) as any;
+  const parts = Array.isArray(m.parts) ? (m.parts as MessagePart[]) : null;
+  const selPart = parts?.find((p) => p?.type === 'selection_ref');
+  const errPart = parts ? [...parts].reverse().find((p) => p?.type === 'error') : undefined;
+  const rawStatus = m.status as Message['status'] | undefined;
+  const normalizedStatus: Message['status'] =
+    rawStatus === 'streaming' ||
+    rawStatus === 'cancelled' ||
+    rawStatus === 'error' ||
+    rawStatus === 'complete' ||
+    rawStatus === 'sent'
+      ? rawStatus
+      : 'sent';
   return {
     id: m.id,
     role: m.role,
@@ -217,6 +238,18 @@ function mapApiMessage(m: MessageItem): Message {
     todoCard: structured.todoCard || meta.todoCard,
     structuredParts: m.structured_parts,
     feedback: m.feedback,
+    parts,
+    parentMessageId: m.parent_message_id ?? null,
+    branchId: m.branch_id ?? null,
+    runId: m.run_id ?? null,
+    finalizedAt: m.finalized_at ?? null,
+    status: normalizedStatus,
+    isStreaming: normalizedStatus === 'streaming',
+    partial: Boolean(meta.partial || (normalizedStatus === 'cancelled' && m.content)),
+    selectionRef: (selPart?.data as Record<string, unknown> | undefined) ?? meta.selectionContext ?? null,
+    error: errPart?.data?.message ? String(errPart.data.message) : undefined,
+    errorCode: errPart?.data?.code ? String(errPart.data.code) : undefined,
+    retryable: errPart?.data?.retryable !== undefined ? Boolean(errPart.data.retryable) : undefined,
   };
 }
 
@@ -338,6 +371,19 @@ export const ClaudeCodeShell: React.FC = () => {
   const [activeSessionId, setActiveSessionId] = useState<string>(isMockMode ? MOCK_SESSIONS[0].id : '');
   const [messages, setMessages] = useState<Message[]>(isMockMode ? MOCK_MESSAGES : []);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  activeRunIdRef.current = activeRunId;
+  const lastSeqRef = useRef<number>(0);
+  const [connectionStatus, setConnectionStatus] = useState<StreamConnectionStatus>('idle');
+  const [compaction, setCompaction] = useState<CompactionBannerData | null>(null);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
+  const queuedMessagesRef = useRef<QueuedMessage[]>([]);
+  queuedMessagesRef.current = queuedMessages;
+  const pendingDeltasRef = useRef<Map<string, string>>(new Map());
+  const deltaRafRef = useRef<number | null>(null);
+  const tabSyncRef = useRef<ReturnType<typeof subscribeChatTabSync> | null>(null);
+  const streamingConvIdRef = useRef<string>('');
 
   // Real in-app Back/Forward navigation history across sessions & workspace views
   const navHistoryRef = useRef<WorkspaceNavEntry[]>(
@@ -2809,15 +2855,306 @@ export const ClaudeCodeShell: React.FC = () => {
     handleUnlockWorkspaceModes,
   ]);
 
+  const flushPendingDeltas = useCallback(() => {
+    if (deltaRafRef.current !== null) {
+      window.cancelAnimationFrame(deltaRafRef.current);
+      deltaRafRef.current = null;
+    }
+    const entries = [...pendingDeltasRef.current.entries()];
+    if (entries.length === 0) return;
+    pendingDeltasRef.current.clear();
+    setMessages((prev) =>
+      prev.map((m) => {
+        const pair = entries.find(([id]) => id === m.id);
+        if (!pair) return m;
+        return { ...m, content: `${m.content}${pair[1]}` };
+      }),
+    );
+  }, []);
+
+  const scheduleDeltaFlush = useCallback(() => {
+    if (deltaRafRef.current !== null) return;
+    deltaRafRef.current = window.requestAnimationFrame(() => {
+      deltaRafRef.current = null;
+      flushPendingDeltas();
+    });
+  }, [flushPendingDeltas]);
+
+  const applyStreamEvent = useCallback(
+    (ev: ChatStreamEvent) => {
+      if (ev.seq > lastSeqRef.current) lastSeqRef.current = ev.seq;
+      const msgId = ev.messageId;
+      if (!msgId) return;
+
+      if (ev.type === 'message.start') {
+        if (ev.runId) {
+          activeRunIdRef.current = ev.runId;
+          setActiveRunId(ev.runId);
+          setIsStreaming(true);
+        }
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === msgId)) {
+            return prev.map((m) =>
+              m.id === msgId
+                ? {
+                    ...m,
+                    status: 'streaming',
+                    isStreaming: true,
+                    runId: ev.runId ?? m.runId,
+                    parentMessageId: ev.payload?.parentMessageId ?? m.parentMessageId,
+                    branchId: ev.payload?.branchId ?? m.branchId,
+                  }
+                : m,
+            );
+          }
+          return [
+            ...prev,
+            {
+              id: msgId,
+              role: 'assistant',
+              content: '',
+              timestamp: new Date(ev.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              status: 'streaming',
+              isStreaming: true,
+              parts: [],
+              runId: ev.runId ?? null,
+              parentMessageId: ev.payload?.parentMessageId ?? null,
+              branchId: ev.payload?.branchId ?? null,
+            },
+          ];
+        });
+        return;
+      }
+
+      if (ev.type === 'text.delta') {
+        const delta = typeof ev.payload?.delta === 'string' ? ev.payload.delta : '';
+        if (!delta) return;
+        const cur = pendingDeltasRef.current.get(msgId) ?? '';
+        pendingDeltasRef.current.set(msgId, `${cur}${delta}`);
+        scheduleDeltaFlush();
+        return;
+      }
+
+      if (ev.type === 'activity.start' || ev.type === 'activity.update' || ev.type === 'activity.end') {
+        const actId = String(ev.payload?.activityId || ev.eventId);
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== msgId) return m;
+            const nextParts: MessagePart[] = Array.isArray(m.parts) ? [...m.parts] : [];
+            const idx = nextParts.findIndex((p) => p?.type === 'activity' && String(p.data?.activityId || p.id) === actId);
+            const nextStatus =
+              ev.type === 'activity.end'
+                ? (ev.payload?.status || 'done')
+                : (ev.payload?.status || 'running');
+            if (idx === -1) {
+              nextParts.push({
+                version: 1,
+                id: actId,
+                type: 'activity',
+                data: {
+                  activityId: actId,
+                  label: ev.payload?.label || 'Working',
+                  groupId: ev.payload?.groupId,
+                  detail: ev.payload?.detail,
+                  progressCurrent: ev.payload?.progressCurrent,
+                  progressTotal: ev.payload?.progressTotal,
+                  status: nextStatus,
+                  elapsedMs: ev.payload?.elapsedMs,
+                  summary: ev.payload?.summary,
+                  warnings: ev.payload?.warnings,
+                },
+              });
+            } else {
+              nextParts[idx] = {
+                ...nextParts[idx],
+                data: {
+                  ...nextParts[idx].data,
+                  ...ev.payload,
+                  activityId: actId,
+                  status: nextStatus,
+                },
+              };
+            }
+            return { ...m, parts: nextParts };
+          }),
+        );
+        return;
+      }
+
+      if (ev.type === 'plan.update') {
+        const planId = String(ev.payload?.planId || 'plan_main');
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== msgId) return m;
+            const nextParts: MessagePart[] = Array.isArray(m.parts) ? [...m.parts] : [];
+            const idx = nextParts.findIndex((p) => p?.type === 'plan' && String(p.data?.planId || p.id) === planId);
+            const part: MessagePart = {
+              version: 1,
+              id: planId,
+              type: 'plan',
+              data: { ...ev.payload, planId },
+            };
+            if (idx === -1) nextParts.push(part);
+            else nextParts[idx] = part;
+            return { ...m, parts: nextParts };
+          }),
+        );
+        return;
+      }
+
+      if (ev.type === 'artifact.create' || ev.type === 'artifact.update' || ev.type === 'artifact.collapse') {
+        const art = ev.payload?.artifact;
+        const artId = art?.id || ev.payload?.artifactId;
+        if (!artId) return;
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== msgId) return m;
+            const sp = (m.structuredParts || {}) as any;
+            const list: any[] = Array.isArray(sp.generativeArtifacts) ? [...sp.generativeArtifacts] : [];
+            const idx = list.findIndex((item) => item?.id === artId);
+            if (ev.type === 'artifact.collapse') {
+              if (idx !== -1) list[idx] = { ...list[idx], collapsed: true, summaryChip: ev.payload?.summary };
+            } else if (art) {
+              if (idx === -1) list.push(art);
+              else if ((art.revision ?? 0) >= (list[idx]?.revision ?? 0)) list[idx] = art;
+            }
+            return { ...m, structuredParts: { ...sp, generativeArtifacts: list } };
+          }),
+        );
+        return;
+      }
+
+      if (ev.type === 'approval.request' || ev.type === 'approval.resolve') {
+        const approvalId = String(ev.payload?.approvalId || ev.eventId);
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== msgId) return m;
+            const nextParts: MessagePart[] = Array.isArray(m.parts) ? [...m.parts] : [];
+            const idx = nextParts.findIndex((p) => p?.type === 'approval_request' && String(p.data?.approvalId) === approvalId);
+            if (ev.type === 'approval.request') {
+              const part: MessagePart = { version: 1, id: approvalId, type: 'approval_request', data: { ...ev.payload, approvalId } };
+              if (idx === -1) nextParts.push(part);
+              else nextParts[idx] = part;
+            } else if (idx !== -1) {
+              nextParts[idx] = {
+                ...nextParts[idx],
+                data: {
+                  ...nextParts[idx].data,
+                  status: ev.payload?.status || 'approved',
+                  chosenOptionId: ev.payload?.chosenOptionId,
+                },
+              };
+            }
+            return { ...m, parts: nextParts };
+          }),
+        );
+        return;
+      }
+
+      if (ev.type === 'error') {
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== msgId) return m;
+            const nextParts: MessagePart[] = Array.isArray(m.parts) ? [...m.parts] : [];
+            nextParts.push({
+              version: 1,
+              id: ev.eventId,
+              type: 'error',
+              data: { ...ev.payload },
+            });
+            return {
+              ...m,
+              parts: nextParts,
+              error: String(ev.payload?.message || 'Unable to generate response.'),
+              errorCode: ev.payload?.code ? String(ev.payload.code) : undefined,
+              retryable: ev.payload?.retryable !== undefined ? Boolean(ev.payload.retryable) : true,
+            };
+          }),
+        );
+        return;
+      }
+
+      if (ev.type === 'message.end') {
+        flushPendingDeltas();
+        const finalStatus =
+          ev.payload?.status === 'cancelled'
+            ? 'cancelled'
+            : ev.payload?.status === 'error'
+              ? 'error'
+              : 'complete';
+        const isPartial = Boolean(ev.payload?.partial);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId
+              ? {
+                  ...m,
+                  status: finalStatus,
+                  isStreaming: false,
+                  partial: isPartial,
+                  finalizedAt: ev.ts,
+                }
+              : m,
+          ),
+        );
+        if (!ev.runId || ev.runId === activeRunIdRef.current) {
+          activeRunIdRef.current = null;
+          setActiveRunId(null);
+          setIsStreaming(false);
+          if (ev.conversationId) {
+            tabSyncRef.current?.publish({
+              kind: 'run.finished',
+              conversationId: ev.conversationId,
+              runId: ev.runId || '',
+            });
+          }
+          // Refresh compaction metadata if server compacted this turn
+          if (ev.payload?.compactedUpToSeq && ev.conversationId && !isMockMode) {
+            void workspaceApi
+              .listMessages(ev.conversationId, { limit: 1 })
+              .then((r) => {
+                if (r.compaction) setCompaction(r.compaction);
+              })
+              .catch(() => {});
+          }
+          // Drain next queued message sequentially after active run completes/stops
+          if (queuedMessagesRef.current.length > 0) {
+            const [nextQueued, ...rest] = queuedMessagesRef.current;
+            queuedMessagesRef.current = rest;
+            setQueuedMessages(rest);
+            window.setTimeout(() => {
+              void handleSendRef.current?.(
+                nextQueued.text,
+                nextQueued.payload?.attachments ?? [],
+                nextQueued.payload?.format,
+              );
+            }, 0);
+          }
+        }
+      }
+    },
+    [flushPendingDeltas, scheduleDeltaFlush],
+  );
+
   const loadSession = useCallback(async (session: Session) => {
     const convId = session.conversationId || session.id;
     const reqId = ++sessionLoadReqRef.current;
     setLoadingSessionId(convId);
     try {
-      const msgRes = await workspaceApi.listMessages(convId);
+      const msgRes = await workspaceApi.listMessages(convId, { limit: 200 });
       if (reqId !== sessionLoadReqRef.current) return;
       if (msgRes.messages) {
         setMessages(msgRes.messages.map(mapApiMessage));
+      }
+      lastSeqRef.current = Number(msgRes.lastSeq ?? 0);
+      setCompaction(msgRes.compaction ?? null);
+      if (msgRes.activeRun?.id) {
+        activeRunIdRef.current = msgRes.activeRun.id;
+        setActiveRunId(msgRes.activeRun.id);
+        setIsStreaming(true);
+      } else {
+        activeRunIdRef.current = null;
+        setActiveRunId(null);
+        setIsStreaming(false);
       }
       const convRes = await workspaceApi.getConversation(convId).catch(() => null);
       if (reqId !== sessionLoadReqRef.current) return;
@@ -3036,6 +3373,60 @@ export const ClaudeCodeShell: React.FC = () => {
     pushNavEntry({ sessionId: activeSessionId, centerView: 'library' });
   }, [activeSessionId, pushNavEntry]);
 
+  // Subscribe to ordered SSE event stream for the active live conversation
+  useEffect(() => {
+    if (isMockMode || centerView !== 'workspace') return;
+    const convId = activeSession.conversationId;
+    if (!convId || loadingSessionId === convId) return;
+
+    streamingConvIdRef.current = convId;
+    const stream = createConversationStream({
+      conversationId: convId,
+      initialAfterSeq: lastSeqRef.current,
+      onEvent: applyStreamEvent,
+      onStatusChange: (status) => {
+        if (streamingConvIdRef.current === convId) {
+          setConnectionStatus(status);
+        }
+      },
+    });
+    stream.start();
+    return () => {
+      stream.close();
+      flushPendingDeltas();
+      if (streamingConvIdRef.current === convId) {
+        streamingConvIdRef.current = '';
+        setConnectionStatus('idle');
+      }
+    };
+  }, [activeSession.conversationId, centerView, loadingSessionId, applyStreamEvent, flushPendingDeltas]);
+
+  // Multi-tab consistency via BroadcastChannel (+ localStorage storage fallback)
+  useEffect(() => {
+    if (isMockMode) return;
+    const sub = subscribeChatTabSync((syncMsg) => {
+      const currentConvId = activeSession.conversationId;
+      if (!currentConvId || syncMsg.conversationId !== currentConvId) return;
+      if (syncMsg.kind === 'run.finished' || syncMsg.kind === 'branch.changed' || syncMsg.kind === 'conversation.updated') {
+        void workspaceApi
+          .listMessages(currentConvId, { limit: 200 })
+          .then((res) => {
+            if (res.messages) setMessages(res.messages.map(mapApiMessage));
+            if (typeof res.lastSeq === 'number') {
+              lastSeqRef.current = Math.max(lastSeqRef.current, res.lastSeq);
+            }
+            if (res.compaction !== undefined) setCompaction(res.compaction ?? null);
+          })
+          .catch(() => {});
+      }
+    });
+    tabSyncRef.current = sub;
+    return () => {
+      sub.close();
+      tabSyncRef.current = null;
+    };
+  }, [activeSession.conversationId]);
+
   // Keyboard shortcuts: Cmd/Ctrl+K (New chat), Cmd/Ctrl+B (Sidebar), Esc
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -3049,8 +3440,8 @@ export const ClaudeCodeShell: React.FC = () => {
         e.preventDefault();
         handleToggleSidebar();
       }
-      // Esc closes open modals or stops generation
-      if (e.key === 'Escape') {
+      // Esc closes open modals or stops generation (avoid double-handling when Composer already handled Esc)
+      if (e.key === 'Escape' && !e.defaultPrevented) {
         if (isStreaming) {
           handleStopStreaming();
         } else if (previewVideo) {
@@ -3383,18 +3774,83 @@ export const ClaudeCodeShell: React.FC = () => {
     );
   };
 
-  // Stop Streaming
+  // Stop Streaming (safe server cancel for live runs; instant abort for mock mode)
   const handleStopStreaming = () => {
     if (streamingIntervalRef.current) {
       clearInterval(streamingIntervalRef.current);
       streamingIntervalRef.current = null;
     }
+    if (isMockMode) {
+      setIsStreaming(false);
+      setMessages((prev) =>
+        prev.map((m, idx) =>
+          idx === prev.length - 1 && m.role === 'assistant'
+            ? {
+                ...m,
+                isStreaming: false,
+                status: 'cancelled',
+                partial: Boolean(m.content),
+              }
+            : m,
+        ),
+      );
+      addToast('Response stopped', 'Partial output kept.', 'info');
+      if (queuedMessagesRef.current.length > 0) {
+        const [nextQueued, ...rest] = queuedMessagesRef.current;
+        queuedMessagesRef.current = rest;
+        setQueuedMessages(rest);
+        window.setTimeout(() => {
+          void handleSendRef.current?.(
+            nextQueued.text,
+            nextQueued.payload?.attachments ?? [],
+            nextQueued.payload?.format,
+          );
+        }, 0);
+      }
+      return;
+    }
+
+    const convId = activeSession.conversationId;
+    const runId = activeRunIdRef.current;
+    if (convId && runId) {
+      void workspaceApi
+        .cancelRun(convId, runId)
+        .then((res) => {
+          if (res.alreadyFinished) {
+            activeRunIdRef.current = null;
+            setActiveRunId(null);
+            setIsStreaming(false);
+          }
+        })
+        .catch(() => {
+          activeRunIdRef.current = null;
+          setActiveRunId(null);
+          setIsStreaming(false);
+        });
+      addToast('Stopping response…', 'Partial output will be kept.', 'info');
+      return;
+    }
     setIsStreaming(false);
-    setMessages((prev) =>
-      prev.map((m, idx) => (idx === prev.length - 1 ? { ...m, isStreaming: false } : m))
-    );
-    addToast('Scene directing stopped', undefined, 'info');
   };
+
+  const handleQueueMessage = useCallback(
+    (text: string, attachments: Attachment[], format?: any) => {
+      const id =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setQueuedMessages((prev) => [
+        ...prev,
+        { id, text, attachmentsCount: attachments.length, createdAt: Date.now(), payload: { attachments, format } },
+      ]);
+      addToast('Message queued', 'Will send right after the current run finishes.', 'info');
+    },
+    [addToast],
+  );
+
+  const handleRemoveQueued = useCallback((id: string) => {
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== id));
+  }, []);
 
   // Toggle Editing Mode (Legacy helper)
   const handleToggleEditingMode = (enabled: boolean) => {
@@ -3436,9 +3892,11 @@ export const ClaudeCodeShell: React.FC = () => {
     }
   };
 
-  const handleRetry = async () => {
-    const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
-    if (!lastAssistant) return;
+  const handleRetry = async (messageId?: string) => {
+    const target =
+      (messageId ? messages.find((m) => m.id === messageId) : undefined) ??
+      [...messages].reverse().find((m) => m.role === 'assistant');
+    if (!target) return;
 
     if (isMockMode) {
       const lastUser = [...messages].reverse().find((m) => m.role === 'user');
@@ -3448,14 +3906,71 @@ export const ClaudeCodeShell: React.FC = () => {
 
     setIsStreaming(true);
     try {
-      const res = await workspaceApi.retryMessage(lastAssistant.id);
-      setIsStreaming(false);
-      const updated = mapApiMessage(res.assistantMessage);
-      setMessages((prev) => prev.map((m) => (m.id === lastAssistant.id ? updated : m)));
-      addToast('Scene regenerated', 'New direction applied');
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `retry-${Date.now()}`;
+      const res = await workspaceApi.retryMessage(target.id, { stream: true, idempotencyKey });
+      if (res.runId) {
+        activeRunIdRef.current = res.runId;
+        setActiveRunId(res.runId);
+      }
+      const nextAssistant = mapApiMessage(res.assistantMessage);
+      // Non-destructive branch: append alongside existing reply so user can switch branches
+      setMessages((prev) => (prev.some((m) => m.id === nextAssistant.id) ? prev : [...prev, nextAssistant]));
+      if (activeSession.conversationId) {
+        tabSyncRef.current?.publish({
+          kind: 'branch.changed',
+          conversationId: activeSession.conversationId,
+          branchId: res.branchId ?? null,
+        });
+      }
+      addToast('Regenerating response', 'Previous version preserved in branch switcher.', 'info');
     } catch (err: any) {
       setIsStreaming(false);
       addToast('Retry failed', err.message || 'Could not retry', 'error');
+    }
+  };
+
+  const handleEditResend = async (messageId: string, nextText: string) => {
+    if (isMockMode) {
+      void handleSendMessage(nextText, []);
+      return;
+    }
+    setIsStreaming(true);
+    try {
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `edit-${Date.now()}`;
+      const res = await workspaceApi.editResendMessage(messageId, {
+        content: nextText,
+        stream: true,
+        idempotencyKey,
+      });
+      if (res.runId) {
+        activeRunIdRef.current = res.runId;
+        setActiveRunId(res.runId);
+      }
+      const nextUser = mapApiMessage(res.userMessage);
+      const nextAssistant = mapApiMessage(res.assistantMessage);
+      setMessages((prev) => {
+        const out = [...prev];
+        if (!out.some((m) => m.id === nextUser.id)) out.push(nextUser);
+        if (!out.some((m) => m.id === nextAssistant.id)) out.push(nextAssistant);
+        return out;
+      });
+      if (activeSession.conversationId) {
+        tabSyncRef.current?.publish({
+          kind: 'branch.changed',
+          conversationId: activeSession.conversationId,
+          branchId: res.branchId ?? null,
+        });
+      }
+      addToast('Edited message sent as new branch', 'Original reply kept in history.', 'info');
+    } catch (err: any) {
+      setIsStreaming(false);
+      addToast('Edit & resend failed', err.message || 'Could not resend message', 'error');
     }
   };
 
@@ -3502,12 +4017,18 @@ export const ClaudeCodeShell: React.FC = () => {
     }
 
     if (!isMockMode) {
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const tempUserId = `usr-tmp-${idempotencyKey}`;
       const userMsg: Message = {
-        id: `usr-${Date.now()}`,
+        id: tempUserId,
         role: 'user',
         content: text,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         attachments,
+        selectionRef: selectionContext ? { ...selectionContext } : null,
       };
 
       setMessages((prev) => [...prev, userMsg]);
@@ -3586,22 +4107,43 @@ export const ClaudeCodeShell: React.FC = () => {
           editingMode: isEditFlow,
           sourceVideo: format?.sourceVideo?.id,
           composerMode: activeComposerMode,
+          idempotencyKey,
+          stream: true,
         });
 
-        setIsStreaming(false);
-        const assistantMsg = mapApiMessage(res.assistantMessage);
-        setMessages((prev) => [...prev, assistantMsg]);
+        const persistedUserMsg = res.userMessage ? mapApiMessage(res.userMessage) : null;
+        const assistantPlaceholder = res.assistantMessage ? mapApiMessage(res.assistantMessage) : null;
+        if (res.runId) {
+          activeRunIdRef.current = res.runId;
+          setActiveRunId(res.runId);
+          tabSyncRef.current?.publish({ kind: 'run.started', conversationId: convId, runId: res.runId });
+        }
+
+        setMessages((prev) => {
+          let next = persistedUserMsg
+            ? prev.map((m) => (m.id === tempUserId ? persistedUserMsg : m))
+            : prev;
+          if (assistantPlaceholder && !next.some((m) => m.id === assistantPlaceholder.id)) {
+            next = [...next, assistantPlaceholder];
+          }
+          return next;
+        });
+
+        if (typeof res.lastSeq === 'number') {
+          lastSeqRef.current = Math.max(lastSeqRef.current, res.lastSeq);
+          setIsStreaming(false);
+        }
 
         const effectiveMode =
-          (assistantMsg.structuredParts as any)?.mode ||
+          (assistantPlaceholder?.structuredParts as any)?.mode ||
           (activeComposerMode === 'auto' ? resolvedComposerMode : activeComposerMode);
 
         if (
           effectiveMode === 'reverse_engineering' &&
-          !assistantMsg.structuredParts?.blockedCrossModeOperation
+          !assistantPlaceholder?.structuredParts?.blockedCrossModeOperation
         ) {
           const matchedStyleId =
-            assistantMsg.structuredParts?.activeStyle?.id || reController.selectedStyleId;
+            assistantPlaceholder?.structuredParts?.activeStyle?.id || reController.selectedStyleId;
           if (matchedStyleId && !reController.selectedStyleId) {
             reController.setSelectedStyleId(matchedStyleId);
           }
@@ -3612,32 +4154,26 @@ export const ClaudeCodeShell: React.FC = () => {
         }
         if (
           editModeAuthorized &&
-          !assistantMsg.structuredParts?.blockedCrossModeOperation &&
+          !assistantPlaceholder?.structuredParts?.blockedCrossModeOperation &&
           effectiveMode === 'edit'
         ) {
           void editController.refresh();
         }
         if (
           createModeAuthorized &&
-          !assistantMsg.structuredParts?.blockedCrossModeOperation &&
+          !assistantPlaceholder?.structuredParts?.blockedCrossModeOperation &&
           effectiveMode === 'create'
         ) {
           void createController.refresh();
         }
-
-        addToast(
-          effectiveMode === 'reverse_engineering'
-            ? 'Style intelligence updated'
-            : effectiveMode === 'edit'
-              ? 'Edit workflow updated'
-              : 'Production workflow updated',
-          'Interactive artifacts updated inline in your conversation',
-        );
+        return true;
       } catch (err: any) {
         setIsStreaming(false);
-        addToast('Direction error', err.message || 'Could not direct scene', 'error');
+        // Remove unpersisted optimistic message and return false so Composer preserves draft text
+        setMessages((prev) => prev.filter((m) => m.id !== tempUserId));
+        addToast('Direction error', err.message || 'Could not send message — draft kept in box.', 'error');
+        return false;
       }
-      return;
     }
 
     if (!activeSessionId) {
@@ -3823,6 +4359,11 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
             type: a.kind || a.category || 'asset',
           }));
 
+  const promptHistory = useMemo(
+    () => messages.filter((m) => m.role === 'user' && m.content.trim().length > 0).map((m) => m.content),
+    [messages],
+  );
+
   const sharedComposerProps = {
     conversationId: activeSession.conversationId,
     projectId: activeSession.projectId,
@@ -3853,6 +4394,10 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
     mentionFiles: activeMentionFiles,
     onSendMessage: handleSendMessage,
     onStopStreaming: handleStopStreaming,
+    onQueueMessage: handleQueueMessage,
+    queuedMessages,
+    onRemoveQueued: handleRemoveQueued,
+    promptHistory,
     isStreaming,
     models: AVAILABLE_MODELS,
     selectedModel,
@@ -4061,8 +4606,11 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
                             onOpenDiff={handleOpenDiff}
                             onPermissionRespond={handlePermissionRespond}
                             onRetry={handleRetry}
+                            onEditResend={handleEditResend}
                             onFeedback={handleFeedback}
                             onTodoToggle={handleTodoToggle}
+                            compaction={compaction}
+                            connectionStatus={connectionStatus}
                             aspectRatio={activeSession.aspectRatio || '9:16'}
                             durationSec={activeSession.durationSec ?? 30}
                             onChangeAspectRatio={(ratio) => void handleUpdateProjectConfig({ aspectRatio: ratio })}

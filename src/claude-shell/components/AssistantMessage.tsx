@@ -1,19 +1,27 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  Copy,
+  AlertCircle,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
   RotateCcw,
-  ThumbsUp,
-  ThumbsDown,
-  Terminal,
 } from 'lucide-react';
-import { Message, FileDiffSummary, type AspectRatio, type ComposerMode, type WorkspaceSelectionContext } from '../types';
-import { ThinkingBlock } from './ThinkingBlock';
-import { ToolCallBlock } from './ToolCallBlock';
+import {
+  Message,
+  FileDiffSummary,
+  type AspectRatio,
+  type ComposerMode,
+  type WorkspaceSelectionContext,
+} from '../types';
 import { DiffBlock } from './DiffBlock';
-import { TodoCard } from './TodoCard';
 import { PermissionCard } from './PermissionCard';
 import { ComposerStructuredCard } from './ComposerStructuredCard';
+import { SafeMarkdown } from '../chat/markdown';
+import { ActivityGroup } from '../chat/ActivityGroup';
+import { PlanChecklist } from '../chat/PlanChecklist';
+import { InlineApprovalCard } from '../chat/InlineApprovalCard';
+import type { ActivityStep, InlineApprovalData, PlanChecklistData } from '../chat/types';
 import type { GenerativeActionHandlers } from '../generative-ui/actions';
 import type { StyleFoundryController } from './foundry/useStyleFoundryController';
 import type { CreateWorkspaceController } from './workspace/useCreateWorkspace';
@@ -23,11 +31,13 @@ interface AssistantMessageProps {
   message: Message;
   onOpenDiff: (diff: FileDiffSummary) => void;
   onPermissionRespond: (id: string, status: 'allowed' | 'always_allowed' | 'denied') => void;
-  onRetry?: () => void;
+  onRetry?: (messageId?: string) => void;
   onTodoToggle?: (todoId: string) => void;
   onFeedback?: (messageId: string, feedback: 'up' | 'down' | null) => void;
   onActionCompleted?: (title: string, detail: string, responseData?: any) => void;
   onRequestPrompt?: (prompt: string) => void;
+  onApprovalDecide?: (approvalId: string, optionId: string, revisionId: string, contentHash: string) => void;
+  branchInfo?: { index: number; total: number; onPrev: () => void; onNext: () => void } | null;
   aspectRatio?: AspectRatio;
   durationSec?: number;
   onChangeAspectRatio?: (ratio: AspectRatio) => Promise<void> | void;
@@ -42,15 +52,15 @@ interface AssistantMessageProps {
   generativeActionHandlers?: GenerativeActionHandlers;
 }
 
-export const AssistantMessage: React.FC<AssistantMessageProps> = ({
+const AssistantMessageInner: React.FC<AssistantMessageProps> = ({
   message,
   onOpenDiff,
   onPermissionRespond,
   onRetry,
-  onTodoToggle,
-  onFeedback,
   onActionCompleted,
   onRequestPrompt,
+  onApprovalDecide,
+  branchInfo,
   aspectRatio,
   durationSec,
   onChangeAspectRatio,
@@ -64,214 +74,132 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
   isLatestMessage = false,
   generativeActionHandlers,
 }) => {
-  const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null);
   const [copiedFull, setCopiedFull] = useState(false);
-  const [thumb, setThumb] = useState<'up' | 'down' | null>(message.feedback ?? null);
-
-  const handleCopyCode = (code: string, idx: number) => {
-    navigator.clipboard.writeText(code);
-    setCopiedCodeIdx(idx);
-    setTimeout(() => setCopiedCodeIdx(null), 2000);
-  };
 
   const handleCopyFullMessage = () => {
-    navigator.clipboard.writeText(message.content);
-    setCopiedFull(true);
-    setTimeout(() => setCopiedFull(false), 2000);
+    try {
+      void navigator.clipboard?.writeText(message.content);
+      setCopiedFull(true);
+      window.setTimeout(() => setCopiedFull(false), 1800);
+    } catch {}
   };
 
-  // Render markdown blocks: paragraphs, lists, tables, headers, code blocks
-  const renderMarkdownContent = (text: string) => {
-    const parts = text.split(/(```[\s\S]*?```)/g);
-    let codeBlockCounter = 0;
-
-    return parts.map((part, pIdx) => {
-      // Fenced code block
-      if (part.startsWith('```') && part.endsWith('```')) {
-        const lines = part.slice(3, -3).trim().split('\n');
-        const firstLine = lines[0]?.trim() || '';
-        const hasLang = !firstLine.includes(' ') && firstLine.length > 0;
-        const language = hasLang ? firstLine : 'text';
-        const code = (hasLang ? lines.slice(1) : lines).join('\n');
-        const currentIdx = codeBlockCounter++;
-
-        return (
-          <div
-            key={pIdx}
-            className="my-3.5 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-code-bg)] overflow-hidden shadow-xs"
-          >
-            {/* Header bar with language & copy button */}
-            <div className="px-3.5 py-1.5 flex items-center justify-between claude-hairline-b bg-[var(--cc-card)]/70 text-[11px] font-mono text-[var(--cc-muted)]">
-              <span className="capitalize">{language}</span>
-              <button
-                onClick={() => handleCopyCode(code, currentIdx)}
-                className="flex items-center gap-1 hover:text-[var(--cc-text)] p-1 rounded-sm transition-colors"
-                title="Copy snippet"
-              >
-                {copiedCodeIdx === currentIdx ? (
-                  <>
-                    <Check size={12} className="text-emerald-500" />
-                    <span>Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy size={12} />
-                    <span>Copy</span>
-                  </>
-                )}
-              </button>
-            </div>
-
-            {/* Code container with line numbers */}
-            <pre className="p-3.5 overflow-x-auto claude-scroll text-[12.5px] font-mono leading-relaxed text-[var(--cc-text)]">
-              <code>{code}</code>
-            </pre>
-          </div>
-        );
-      }
-
-      // Prose formatting: headers, lists, paragraphs, tables
-      const lines = part.split('\n');
-      return (
-        <div key={pIdx} className="space-y-2">
-          {lines.map((line, lIdx) => {
-            const trimmed = line.trim();
-            if (!trimmed) return <div key={lIdx} className="h-1.5" />;
-
-            // Headings
-            if (trimmed.startsWith('### ')) {
-              return (
-                <h4 key={lIdx} className="text-[15px] font-semibold text-[var(--cc-text)] mt-3 mb-1">
-                  {trimmed.slice(4)}
-                </h4>
-              );
-            }
-            if (trimmed.startsWith('## ')) {
-              return (
-                <h3 key={lIdx} className="text-[16px] font-bold text-[var(--cc-text)] mt-4 mb-1.5">
-                  {trimmed.slice(3)}
-                </h3>
-              );
-            }
-            if (trimmed.startsWith('# ')) {
-              return (
-                <h2 key={lIdx} className="text-[18px] font-bold text-[var(--cc-text)] mt-4 mb-2">
-                  {trimmed.slice(2)}
-                </h2>
-              );
-            }
-
-            // Bullet points
-            if (trimmed.startsWith('• ') || trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
-              const textContent = trimmed.slice(2);
-              return (
-                <div key={lIdx} className="flex items-start gap-2 ml-1 text-[14px]">
-                  <span className="select-none text-[var(--cc-accent)] mt-0.5">•</span>
-                  <div className="flex-1">{renderInlineStyles(textContent)}</div>
-                </div>
-              );
-            }
-
-            // Numbered lists
-            const numMatch = trimmed.match(/^(\d+)\.\s+(.*)/);
-            if (numMatch) {
-              return (
-                <div key={lIdx} className="flex items-start gap-2 ml-1 text-[14px]">
-                  <span className="select-none font-mono text-[12px] text-[var(--cc-muted)] mt-0.5">
-                    {numMatch[1]}.
-                  </span>
-                  <div className="flex-1">{renderInlineStyles(numMatch[2])}</div>
-                </div>
-              );
-            }
-
-            // Tables
-            if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-              const cells = trimmed.split('|').filter(Boolean).map((c) => c.trim());
-              const isDivider = cells.every((c) => /^:?-+:?$/.test(c));
-              if (isDivider) return null;
-
-              return (
-                <div key={lIdx} className="overflow-x-auto my-1">
-                  <div className="flex border-b border-[var(--cc-border)] py-1 text-[13px] font-mono">
-                    {cells.map((cell, cIdx) => (
-                      <div key={cIdx} className="flex-1 px-2 text-[var(--cc-text)]">
-                        {renderInlineStyles(cell)}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              );
-            }
-
-            // Standard paragraph line
-            return (
-              <p key={lIdx} className="text-[14px] leading-[1.6] text-[var(--cc-text)]">
-                {renderInlineStyles(line)}
-              </p>
-            );
-          })}
-        </div>
-      );
-    });
-  };
-
-  // Helper for inline styles: bold, italic, code
-  const renderInlineStyles = (raw: string) => {
-    const inlineCodeParts = raw.split(/(`[^`]+`)/g);
-
-    return inlineCodeParts.map((sub, sIdx) => {
-      if (sub.startsWith('`') && sub.endsWith('`')) {
-        return (
-          <code
-            key={sIdx}
-            className="px-1.5 py-0.5 rounded-xs text-[12.5px] font-mono bg-[var(--cc-code-bg)] border border-[var(--cc-border)] text-[var(--cc-accent)] mx-0.5"
-          >
-            {sub.slice(1, -1)}
-          </code>
-        );
-      }
-
-      // Bold match
-      const boldParts = sub.split(/(\*\*[^*]+\*\*)/g);
-      return boldParts.map((bSub, bIdx) => {
-        if (bSub.startsWith('**') && bSub.endsWith('**')) {
-          return (
-            <strong key={bIdx} className="font-semibold text-[var(--cc-text)]">
-              {bSub.slice(2, -2)}
-            </strong>
-          );
+  // Derive compact activity steps ONLY from real tool/activity events (never chain-of-thought)
+  const activitySteps = useMemo<ActivityStep[]>(() => {
+    const out: ActivityStep[] = [];
+    if (Array.isArray(message.parts)) {
+      for (const p of message.parts) {
+        if (p?.type === 'activity' && p.data) {
+          out.push({
+            activityId: String(p.data.activityId || p.id),
+            label: String(p.data.label || 'Working'),
+            groupId: p.data.groupId ? String(p.data.groupId) : undefined,
+            detail: p.data.detail ? String(p.data.detail) : undefined,
+            progressCurrent:
+              typeof p.data.progressCurrent === 'number' ? p.data.progressCurrent : undefined,
+            progressTotal:
+              typeof p.data.progressTotal === 'number' ? p.data.progressTotal : undefined,
+            status:
+              p.data.status === 'running' ||
+              p.data.status === 'failed' ||
+              p.data.status === 'cancelled'
+                ? p.data.status
+                : 'done',
+            elapsedMs: typeof p.data.elapsedMs === 'number' ? p.data.elapsedMs : undefined,
+            summary: p.data.summary ? String(p.data.summary) : undefined,
+            warnings: Array.isArray(p.data.warnings) ? p.data.warnings.map(String) : undefined,
+          });
         }
-        return bSub;
-      });
-    });
-  };
+      }
+    }
+    if (out.length === 0 && Array.isArray(message.toolCalls) && message.toolCalls.length > 0) {
+      for (const tc of message.toolCalls) {
+        out.push({
+          activityId: tc.id,
+          label: tc.summary,
+          detail: tc.commandOrPath,
+          summary: tc.output,
+          status: tc.status === 'error' ? 'failed' : tc.status === 'running' ? 'running' : 'done',
+        });
+      }
+    }
+    return out;
+  }, [message.parts, message.toolCalls]);
+
+  // Derive live plan checklist from parts or legacy todoCard
+  const planData = useMemo<PlanChecklistData | null>(() => {
+    if (Array.isArray(message.parts)) {
+      const part = [...message.parts].reverse().find((p) => p?.type === 'plan');
+      if (part?.data && Array.isArray(part.data.steps) && part.data.steps.length > 0) {
+        return {
+          planId: String(part.data.planId || part.id),
+          title: String(part.data.title || 'Execution plan'),
+          steps: part.data.steps as PlanChecklistData['steps'],
+          collapsed: Boolean(part.data.collapsed),
+        };
+      }
+    }
+    if (message.todoCard && message.todoCard.items.length > 0) {
+      return {
+        planId: 'legacy_plan',
+        title: message.todoCard.title || 'Execution plan',
+        steps: message.todoCard.items.map((i) => ({
+          id: i.id,
+          label: i.text,
+          status: i.status === 'completed' ? 'done' : i.status === 'in_progress' ? 'running' : 'pending',
+        })),
+      };
+    }
+    return null;
+  }, [message.parts, message.todoCard]);
+
+  // Derive inline approval requests from versioned parts
+  const approvals = useMemo<InlineApprovalData[]>(() => {
+    if (!Array.isArray(message.parts)) return [];
+    return message.parts
+      .filter((p) => p?.type === 'approval_request' && p.data)
+      .map((p) => p.data as unknown as InlineApprovalData);
+  }, [message.parts]);
+
+  // Derive inline error part
+  const errorPart = useMemo<{ message: string; retryable: boolean } | null>(() => {
+    if (message.error) {
+      return { message: message.error, retryable: message.retryable ?? true };
+    }
+    if (Array.isArray(message.parts)) {
+      const ep = [...message.parts].reverse().find((p) => p?.type === 'error');
+      if (ep?.data?.message) {
+        return {
+          message: String(ep.data.message),
+          retryable: Boolean(ep.data.retryable ?? true),
+        };
+      }
+    }
+    return null;
+  }, [message.error, message.retryable, message.parts]);
+
+  const isPartialCancelled = message.status === 'cancelled' || Boolean(message.partial);
 
   return (
-    <div className="my-5 group relative select-text transition-all">
-      {/* 1. Collapsible Thinking state (if present) */}
-      {message.thinking && (
-        <ThinkingBlock
-          content={message.thinking.content}
-          isShimmering={message.thinking.isShimmering || message.isStreaming}
+    <article
+      data-testid="chat-assistant-message"
+      data-message-id={message.id}
+      className="my-5 group relative select-text transition-colors"
+    >
+      {/* 1. Compact Activity Steps (real events only — private chain-of-thought never rendered) */}
+      {activitySteps.length > 0 && <ActivityGroup steps={activitySteps} />}
+
+      {/* 2. Live Plan Checklist */}
+      {planData && <PlanChecklist plan={planData} />}
+
+      {/* 3. Inline Approvals (versioned parts + legacy PermissionCard) */}
+      {approvals.map((ap) => (
+        <InlineApprovalCard
+          key={ap.approvalId}
+          approval={ap}
+          onDecide={onApprovalDecide}
         />
-      )}
-
-      {/* 2. Tool-call blocks inline */}
-      {message.toolCalls && message.toolCalls.length > 0 && (
-        <div className="space-y-1 my-2">
-          {message.toolCalls.map((tc) => (
-            <ToolCallBlock key={tc.id} toolCall={tc} />
-          ))}
-        </div>
-      )}
-
-      {/* 3. To-do / plan card */}
-      {message.todoCard && (
-        <TodoCard data={message.todoCard} onToggleItem={onTodoToggle} />
-      )}
-
-      {/* 4. Permission request cards */}
+      ))}
       {message.permissionRequest && (
         <PermissionCard
           permission={message.permissionRequest}
@@ -279,7 +207,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
         />
       )}
 
-      {/* 5. Mini Diff Blocks */}
+      {/* 4. Mini Diff Blocks */}
       {message.fileDiffs && message.fileDiffs.length > 0 && (
         <div className="space-y-2 my-3">
           {message.fileDiffs.map((diff) => (
@@ -288,13 +216,51 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
         </div>
       )}
 
-      {/* 6. Plain text flowing in the column with full markdown */}
-      <div className="text-[14px] leading-[1.6] text-[var(--cc-text)]">
-        {renderMarkdownContent(message.content)}
-        {message.isStreaming && <span className="claude-cursor" />}
-      </div>
+      {/* 5. Safe Markdown text content */}
+      {(message.content || message.isStreaming) && (
+        <div className="text-[14px] leading-[1.6] text-[var(--cc-text)]">
+          <SafeMarkdown content={message.content} />
+          {message.isStreaming && (
+            <span className="claude-cursor" aria-hidden="true" />
+          )}
+        </div>
+      )}
 
-      {/* 7. Structured Create/Edit/RE Style Artifact & inline workflow actions */}
+      {/* 6. Cancelled / partial output indicator */}
+      {isPartialCancelled && !message.isStreaming && (
+        <div
+          data-testid="chat-partial-label"
+          className="mt-2 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-amber-500/40 bg-amber-500/10 text-[11px] font-mono text-amber-300"
+        >
+          <span>Stopped — partial response</span>
+        </div>
+      )}
+
+      {/* 7. Inline Error Part with Retry */}
+      {errorPart && !message.isStreaming && (
+        <div
+          role="alert"
+          data-testid="chat-inline-error"
+          className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm,9px)] border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-300"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <AlertCircle size={13} className="shrink-0" aria-hidden="true" />
+            <span className="break-words">{errorPart.message}</span>
+          </span>
+          {errorPart.retryable && onRetry && (
+            <button
+              type="button"
+              onClick={() => onRetry(message.id)}
+              className="min-h-[36px] sm:min-h-[28px] px-2.5 rounded-[var(--radius-xs,6px)] border border-rose-400/50 bg-rose-500/15 hover:bg-rose-500/25 text-[11.5px] font-medium text-rose-200 inline-flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <RotateCcw size={11} aria-hidden="true" />
+              <span>Retry</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* 8. Structured Artifacts */}
       <ComposerStructuredCard
         structuredParts={message.structuredParts}
         onActionCompleted={onActionCompleted}
@@ -313,60 +279,72 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
         generativeActionHandlers={generativeActionHandlers}
       />
 
-      {/* Message Hover Actions */}
-      <div className="flex items-center gap-1 mt-2.5 opacity-0 group-hover:opacity-100 transition-opacity text-[var(--cc-muted)]">
-        <button
-          onClick={handleCopyFullMessage}
-          title="Copy response"
-          className="p-1.5 rounded-sm hover:bg-[var(--cc-card)] hover:text-[var(--cc-text)] transition-colors"
-        >
-          {copiedFull ? <Check size={13} className="text-emerald-500" /> : <Copy size={13} />}
-        </button>
-
-        {onRetry && (
+      {/* Minimal Message Actions (Copy, Retry, optional Branch switcher — no reactions or extra chrome) */}
+      {!message.isStreaming && (
+        <div className="flex items-center gap-1 mt-2 text-[var(--cc-muted)]">
+          <div className="flex items-center gap-1 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity">
           <button
-            onClick={onRetry}
-            title="Retry response"
-            className="p-1.5 rounded-sm hover:bg-[var(--cc-card)] hover:text-[var(--cc-text)] transition-colors"
+            type="button"
+            onClick={handleCopyFullMessage}
+            aria-label="Copy response"
+            title="Copy response"
+            className="min-h-[36px] min-w-[36px] sm:min-h-[28px] sm:min-w-[28px] inline-flex items-center justify-center rounded-[var(--radius-xs,6px)] hover:bg-[var(--cc-card)] hover:text-[var(--cc-text)] transition-colors cursor-pointer"
           >
-            <RotateCcw size={13} />
+            {copiedFull ? (
+              <Check size={13} className="text-emerald-400" aria-hidden="true" />
+            ) : (
+              <Copy size={13} aria-hidden="true" />
+            )}
           </button>
-        )}
 
-        <div className="h-3 w-px bg-[var(--cc-border)] mx-1" />
+          {onRetry && (
+            <button
+              type="button"
+              onClick={() => onRetry(message.id)}
+              aria-label="Retry response"
+              title="Regenerate response (keeps previous version)"
+              className="min-h-[36px] min-w-[36px] sm:min-h-[28px] sm:min-w-[28px] inline-flex items-center justify-center rounded-[var(--radius-xs,6px)] hover:bg-[var(--cc-card)] hover:text-[var(--cc-text)] transition-colors cursor-pointer"
+            >
+              <RotateCcw size={13} aria-hidden="true" />
+            </button>
+          )}
+          </div>
 
-        <button
-          onClick={() => {
-            const next = thumb === 'up' ? null : 'up';
-            setThumb(next);
-            onFeedback?.(message.id, next);
-          }}
-          title="Good response"
-          className={`p-1.5 rounded-sm hover:bg-[var(--cc-card)] transition-colors ${
-            thumb === 'up' ? 'text-emerald-500 bg-[var(--cc-card)]' : 'hover:text-[var(--cc-text)]'
-          }`}
-        >
-          <ThumbsUp size={13} />
-        </button>
+          {branchInfo && branchInfo.total > 1 && (
+            <div
+              data-testid="chat-branch-switcher"
+              className="inline-flex items-center gap-0.5 ml-1 px-1.5 py-0.5 rounded-full border border-[var(--cc-border)] bg-[var(--cc-card)] font-mono text-[10.5px]"
+            >
+              <button
+                type="button"
+                aria-label="Previous response branch"
+                disabled={branchInfo.index <= 0}
+                onClick={branchInfo.onPrev}
+                className="p-0.5 hover:text-[var(--cc-text)] disabled:opacity-35 cursor-pointer"
+              >
+                <ChevronLeft size={11} aria-hidden="true" />
+              </button>
+              <span>
+                {branchInfo.index + 1}/{branchInfo.total}
+              </span>
+              <button
+                type="button"
+                aria-label="Next response branch"
+                disabled={branchInfo.index >= branchInfo.total - 1}
+                onClick={branchInfo.onNext}
+                className="p-0.5 hover:text-[var(--cc-text)] disabled:opacity-35 cursor-pointer"
+              >
+                <ChevronRight size={11} aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
-        <button
-          onClick={() => {
-            const next = thumb === 'down' ? null : 'down';
-            setThumb(next);
-            onFeedback?.(message.id, next);
-          }}
-          title="Bad response"
-          className={`p-1.5 rounded-sm hover:bg-[var(--cc-card)] transition-colors ${
-            thumb === 'down' ? 'text-rose-500 bg-[var(--cc-card)]' : 'hover:text-[var(--cc-text)]'
-          }`}
-        >
-          <ThumbsDown size={13} />
-        </button>
-
-        <span className="text-[11px] text-[var(--cc-muted)]/70 ml-2">
-          {message.timestamp}
-        </span>
-      </div>
-    </div>
+          <span className="text-[11px] text-[var(--cc-muted)]/70 ml-2 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity">{message.timestamp}</span>
+        </div>
+      )}
+    </article>
   );
 };
+
+export const AssistantMessage = React.memo(AssistantMessageInner);
+AssistantMessage.displayName = 'AssistantMessage';

@@ -45,6 +45,7 @@ import { ComposerModeSelector } from './ComposerModeSelector';
 import { EditMediaUploadPanel, type EditUploadCategoryOption } from './EditMediaUploadPanel';
 import type { ReverseReferenceUploadController } from './useReverseReferenceUpload';
 import { editStudioApi, publicStylesApi, storageApi, workspaceApi } from '../../lib/api';
+import type { QueuedMessage } from '../chat/types';
 
 export type ComposerWorkspaceMode = ApiComposerWorkspaceMode;
 
@@ -88,8 +89,26 @@ interface ComposerProps {
       attachmentRightsConfirmed?: Record<string, boolean>;
       modelId?: string;
     }
-  ) => void;
+  ) => boolean | void | Promise<boolean | void>;
   onStopStreaming?: () => void;
+  onQueueMessage?: (
+    text: string,
+    attachments: Attachment[],
+    format?: {
+      aspectRatio: AspectRatio;
+      animationStyle?: string;
+      visualMode?: string;
+      editingMode?: boolean;
+      sourceVideo?: Attachment;
+      composerMode?: ComposerWorkspaceMode;
+      attachmentRoles?: Record<string, string>;
+      attachmentRightsConfirmed?: Record<string, boolean>;
+      modelId?: string;
+    }
+  ) => void;
+  queuedMessages?: QueuedMessage[];
+  onRemoveQueued?: (id: string) => void;
+  promptHistory?: string[];
   isStreaming?: boolean;
   models: ModelOption[];
   selectedModel: ModelOption;
@@ -172,6 +191,10 @@ export const Composer: React.FC<ComposerProps> = ({
   mentionFiles,
   onSendMessage,
   onStopStreaming,
+  onQueueMessage,
+  queuedMessages = [],
+  onRemoveQueued,
+  promptHistory = [],
   isStreaming = false,
   models,
   selectedModel,
@@ -318,6 +341,11 @@ export const Composer: React.FC<ComposerProps> = ({
   const [slashQuery, setSlashQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
 
+  // Prompt history recall state (Up-arrow when box empty / Down-arrow to return to draft)
+  const historyIdxRef = useRef<number>(-1);
+  const historyDraftRef = useRef<string>('');
+  const submitInFlightRef = useRef<boolean>(false);
+
   // Refs
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachButtonRef = useRef<HTMLButtonElement>(null);
@@ -452,6 +480,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
+    historyIdxRef.current = -1;
     setText(val);
 
     const cursor = e.target.selectionStart;
@@ -502,9 +531,46 @@ export const Composer: React.FC<ComposerProps> = ({
         return;
       }
       if (e.key === 'Escape') {
+        e.preventDefault();
         setSlashMenuMode(null);
         return;
       }
+    }
+
+    // Esc interrupts active run safely when menus are closed
+    if (e.key === 'Escape' && isStreaming && onStopStreaming) {
+      e.preventDefault();
+      onStopStreaming();
+      return;
+    }
+
+    // Up-arrow recalls previous prompt when box is empty (or while stepping through history)
+    if (e.key === 'ArrowUp' && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && promptHistory.length > 0) {
+      const el = textareaRef.current;
+      const atStart = !el || (el.selectionStart === 0 && el.selectionEnd === 0);
+      if (text === '' || (historyIdxRef.current >= 0 && atStart)) {
+        e.preventDefault();
+        if (historyIdxRef.current === -1) {
+          historyDraftRef.current = text;
+          historyIdxRef.current = promptHistory.length - 1;
+        } else if (historyIdxRef.current > 0) {
+          historyIdxRef.current -= 1;
+        }
+        setText(promptHistory[historyIdxRef.current] ?? '');
+        return;
+      }
+    }
+
+    if (e.key === 'ArrowDown' && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && historyIdxRef.current >= 0) {
+      e.preventDefault();
+      if (historyIdxRef.current < promptHistory.length - 1) {
+        historyIdxRef.current += 1;
+        setText(promptHistory[historyIdxRef.current] ?? '');
+      } else {
+        historyIdxRef.current = -1;
+        setText(historyDraftRef.current);
+      }
+      return;
     }
 
     // Shift + Tab cycles execution plan modes: Review -> Auto -> Storyboard
@@ -516,17 +582,25 @@ export const Composer: React.FC<ComposerProps> = ({
       return;
     }
 
-    // Enter sends cleanly unless Shift is held (Shift+Enter inserts newline) or IME is composing
+    // Enter sends cleanly (or queues while streaming) unless Shift is held or IME is composing
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
       e.preventDefault();
-      handleSubmit();
+      if (isStreaming && onQueueMessage && text.trim()) {
+        handleQueueCurrent();
+      } else {
+        void handleSubmit();
+      }
       return;
     }
 
-    // Cmd/Ctrl + Enter also sends
+    // Cmd/Ctrl + Enter also sends (or queues while streaming)
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
-      handleSubmit();
+      if (isStreaming && onQueueMessage && text.trim()) {
+        handleQueueCurrent();
+      } else {
+        void handleSubmit();
+      }
     }
   };
 
@@ -1115,9 +1189,7 @@ export const Composer: React.FC<ComposerProps> = ({
     return 'Send instruction (Enter · Shift+Enter for newline)';
   };
 
-  const handleSubmit = () => {
-    if (isSendDisabled) return;
-
+  const buildSubmitPayload = () => {
     const submitMode = activeUiMode;
     const readyReAttachments =
       submitMode === 'reverse_engineering'
@@ -1149,10 +1221,11 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     }
 
-    onSendMessage(
-      text.trim() || `Process ${combinedReadyAttachments.length} attached media resource(s).`,
+    return {
+      submitMode,
+      messageText: text.trim() || `Process ${combinedReadyAttachments.length} attached media resource(s).`,
       combinedReadyAttachments,
-      {
+      format: {
         aspectRatio,
         animationStyle: selectedStyleId,
         visualMode,
@@ -1164,12 +1237,50 @@ export const Composer: React.FC<ComposerProps> = ({
           submitMode === 'create' || submitMode === 'edit' ? attachmentRightsConfirmed : undefined,
         modelId: selectedModel?.id,
       },
-    );
+    };
+  };
 
+  const handleQueueCurrent = () => {
+    if (!onQueueMessage || noAuthorizedMode || hasUploading || hasProcessing || editRightsBlocked) return;
+    if (!text.trim() && !hasReadyAttachments && !hasReadyReRefs) return;
+    const { submitMode, messageText, combinedReadyAttachments, format } = buildSubmitPayload();
+    onQueueMessage(messageText, combinedReadyAttachments, format);
+    historyIdxRef.current = -1;
+    historyDraftRef.current = '';
     setText('');
     setAttachmentsForMode(submitMode, []);
     setEditUploadPanelOpen(false);
     setSlashMenuMode(null);
+  };
+
+  const handleSubmit = async () => {
+    if (isSendDisabled || submitInFlightRef.current) return;
+
+    const { submitMode, messageText, combinedReadyAttachments, format } = buildSubmitPayload();
+    const prevText = text;
+    const prevAttachments = attachments;
+
+    submitInFlightRef.current = true;
+    historyIdxRef.current = -1;
+    historyDraftRef.current = '';
+    setText('');
+    setAttachmentsForMode(submitMode, []);
+    setEditUploadPanelOpen(false);
+    setSlashMenuMode(null);
+
+    try {
+      const outcome = await onSendMessage(messageText, combinedReadyAttachments, format);
+      if (outcome === false) {
+        // Failed sends keep the draft text & attachments in the prompt box
+        setText((cur) => (cur ? cur : prevText));
+        setAttachmentsForMode(submitMode, (cur) => (cur.length > 0 ? cur : prevAttachments));
+      }
+    } catch {
+      setText((cur) => (cur ? cur : prevText));
+      setAttachmentsForMode(submitMode, (cur) => (cur.length > 0 ? cur : prevAttachments));
+    } finally {
+      submitInFlightRef.current = false;
+    }
   };
 
   // Computed layout state for Plan & unified prompt placeholder
@@ -1256,6 +1367,40 @@ export const Composer: React.FC<ComposerProps> = ({
 
           {/* Zone B: Inner Prompt Input Box */}
           <div className="composer-inner-box">
+            {/* Queued Messages Strip (sent sequentially after the active run completes) */}
+            {queuedMessages.length > 0 && (
+              <div
+                data-testid="composer-queued-list"
+                aria-label="Queued messages"
+                className="flex flex-col gap-1 pb-2 mb-1.5 claude-hairline-b"
+              >
+                {queuedMessages.map((q) => (
+                  <div
+                    key={q.id}
+                    data-testid="composer-queued-item"
+                    className="flex items-center justify-between gap-2 px-2 py-1 rounded-sm text-[11.5px] border border-[var(--cc-border)] bg-[var(--cc-sidebar)] text-[var(--cc-text)]"
+                  >
+                    <span className="truncate min-w-0">
+                      <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--cc-muted)] mr-1.5">
+                        Queued
+                      </span>
+                      {q.text}
+                    </span>
+                    {onRemoveQueued && (
+                      <button
+                        type="button"
+                        aria-label={`Remove queued message: ${q.text}`}
+                        onClick={() => onRemoveQueued(q.id)}
+                        className="p-0.5 text-[var(--cc-muted)] hover:text-rose-400 shrink-0 cursor-pointer"
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* Target Context Indicator (inside prompt box when user targets a scene/clip) */}
             {editSelectionLabel && (
               <div className="flex flex-wrap items-center gap-1.5 pb-2 mb-1.5 claude-hairline-b">

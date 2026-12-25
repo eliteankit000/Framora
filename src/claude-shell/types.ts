@@ -165,6 +165,21 @@ export interface PermissionRequest {
   status: 'pending' | 'allowed' | 'always_allowed' | 'denied';
 }
 
+export interface MessagePart {
+  version: 1;
+  id: string;
+  type:
+    | 'text'
+    | 'activity'
+    | 'plan'
+    | 'artifact_ref'
+    | 'approval_request'
+    | 'selection_ref'
+    | 'error'
+    | 'system_notice';
+  data: Record<string, unknown>;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -181,7 +196,17 @@ export interface Message {
   todoCard?: TodoCardData;
   permissionRequest?: PermissionRequest;
   isStreaming?: boolean;
+  status?: 'streaming' | 'sent' | 'complete' | 'cancelled' | 'error';
+  partial?: boolean;
   error?: string;
+  errorCode?: string;
+  retryable?: boolean;
+  parts?: MessagePart[] | null;
+  parentMessageId?: string | null;
+  branchId?: string | null;
+  runId?: string | null;
+  finalizedAt?: string | null;
+  selectionRef?: Record<string, unknown> | null;
   structuredParts?: StructuredAssistantPayload | null;
   feedback?: 'up' | 'down' | null;
 }
