@@ -313,13 +313,6 @@ export const TopBar: React.FC<TopBarProps> = ({
           </div>
         )}
       </div>
-
-      {/* Empty, zero-size portal mount point for Edit Workspace controls (hidden when empty) */}
-      <div
-        id="framora-edit-workspace-topbar-slot"
-        data-testid="edit-workspace-topbar-slot"
-        className="flex empty:hidden items-center justify-end shrink-0 min-w-0"
-      />
     </header>
   );
 };

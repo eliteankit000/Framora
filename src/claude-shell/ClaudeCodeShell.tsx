@@ -41,10 +41,6 @@ import { useStyleFoundryController } from './components/foundry/useStyleFoundryC
 import { useCreateWorkspace } from './components/workspace/useCreateWorkspace';
 import { useEditWorkspace } from './components/workspace/useEditWorkspace';
 import { useReverseReferenceUpload } from './components/useReverseReferenceUpload';
-import { isEditWorkspaceEnabled } from './edit-workspace/featureFlag';
-import { EditWorkspaceToggle } from './edit-workspace/EditWorkspaceToggle';
-import { EditWorkspaceShell } from './edit-workspace/EditWorkspaceShell';
-import { readStoredWorkspaceView, updateEditSession, useEditSession } from './edit-workspace/editSessionStore';
 import type { GenerativeActionHandlers } from './generative-ui/actions';
 import {
   buildDomainIntelligenceArtifact,
@@ -627,31 +623,6 @@ export const ClaudeCodeShell: React.FC = () => {
       (!initialProjectsResolved && centerView !== 'library' && centerView !== 'animation-library'),
   );
   const showEmptyCentered = !hasConversation && !isSessionLoading;
-
-  // Additive Edit Workspace integration (feature-flagged, non-destructive toggle)
-  const editWorkspaceEnabled = isEditWorkspaceEnabled();
-  const editWorkspaceProjectId = activeSession.projectId;
-  const editSessionState = useEditSession(editWorkspaceProjectId);
-  const openEditWorkspaceToggleRef = useRef<HTMLButtonElement>(null);
-  const showEditWorkspaceToggle =
-    editWorkspaceEnabled &&
-    centerView === 'workspace' &&
-    resolvedComposerMode === 'edit' &&
-    Boolean(editWorkspaceProjectId) &&
-    !showEmptyCentered;
-  const isEditWorkspaceOpen =
-    showEditWorkspaceToggle &&
-    (editSessionState?.viewMode ?? readStoredWorkspaceView(editWorkspaceProjectId)) === 'workspace';
-  const handleToggleEditWorkspace = useCallback(() => {
-    if (!editWorkspaceProjectId) return;
-    const nextView = isEditWorkspaceOpen ? 'chat' : 'workspace';
-    updateEditSession(editWorkspaceProjectId, (prev) => ({ ...prev, viewMode: nextView }));
-    if (nextView === 'chat' && typeof window !== 'undefined') {
-      window.requestAnimationFrame(() => {
-        openEditWorkspaceToggleRef.current?.focus();
-      });
-    }
-  }, [editWorkspaceProjectId, isEditWorkspaceOpen]);
 
   // Allowlisted Generative UI action dispatcher wiring all interactive card actions to real handlers
   const handleSendRef = useRef<typeof handleSendMessage | null>(null);
@@ -4051,94 +4022,14 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
                     onStartNewChat={handleOpenNewChatHome}
                   />
                 ) : (
-                  <>
-                    {isEditWorkspaceOpen && (
-                      <EditWorkspaceShell
-                        session={activeSession}
-                        sessions={sessions}
-                        user={user}
-                        messages={messages}
-                        editModeAuthorized={editModeAuthorized}
-                        selectionContext={selectionContext}
-                        onChangeSelectionContext={setSelectionContext}
-                        composerProps={sharedComposerProps}
-                        createController={createController}
-                        editController={editController}
-                        reController={reController}
-                        generativeActionHandlers={generativeActionHandlers}
-                        onBackToChat={handleToggleEditWorkspace}
-                        onSelectSession={handleSelectSession}
-                        onRenameSession={handleRenameSession}
-                        onArchiveSession={handleArchiveSession}
-                        onDeleteSession={handleDeleteSession}
-                        onNewProject={() => void handleNewProject()}
-                        onOpenSettings={(tab) => {
-                          setSettingsTab(tab || 'general');
-                          setIsSettingsOpen(true);
-                        }}
-                        onOpenDiff={handleOpenDiff}
-                        onPermissionRespond={handlePermissionRespond}
-                        onRetry={handleRetry}
-                        onFeedback={handleFeedback}
-                        onTodoToggle={handleTodoToggle}
-                        onChangeAspectRatio={(ratio) => void handleUpdateProjectConfig({ aspectRatio: ratio })}
-                        onSyncSessionAspectRatio={(ratio) => {
-                          setSessions((prev) =>
-                            prev.map((s) =>
-                              s.id === activeSession.id || (activeSession.projectId && s.projectId === activeSession.projectId)
-                                ? {
-                                    ...s,
-                                    aspectRatio: ratio,
-                                    branch: `${ratio} • ${s.durationSec ?? 30}s`,
-                                  }
-                                : s,
-                            ),
-                          );
-                        }}
-                        onSwitchMode={(nextMode) => handleChangeComposerMode(nextMode)}
-                        onRequestPrompt={(prompt) =>
-                          void handleSendMessage(prompt, [], {
-                            aspectRatio: activeSession.aspectRatio || '9:16',
-                            composerMode: resolvedComposerMode,
-                          })
-                        }
-                        onPrefillComposer={(prompt) => setDraftPromptRequest({ id: Date.now(), text: prompt })}
-                        onActionCompleted={(title, detail, responseData) => {
-                          addToast(title, detail);
-                          if (responseData?.job?.id) setReActiveJobId(responseData.job.id);
-                          if (responseData?.set?.id) setReActiveSetId(responseData.set.id);
-                          const styleId =
-                            responseData?.style?.id ||
-                            responseData?.preview?.style_profile_id ||
-                            reController.selectedStyleId;
-                          if (styleId) {
-                            void reController.loadStyleIntelligence(styleId);
-                          }
-                          if (responseData?.set || responseData?.style || responseData?.proposal || responseData?.preview) {
-                            void reController.refreshLibrary();
-                          }
-                        }}
-                        onToast={addToast}
-                      />
-                    )}
                     <section
                       data-testid="conversation-region"
                       data-has-conversation={hasConversation ? 'true' : 'false'}
                       aria-label="Unified AI production conversation and composer"
-                      aria-hidden={isEditWorkspaceOpen || undefined}
                       className={`flex-1 min-w-0 flex flex-col min-h-0 bg-[var(--cc-page)] ${
-                        isEditWorkspaceOpen ? 'hidden' : ''
-                      } ${showEmptyCentered ? 'overflow-y-auto claude-scroll' : 'overflow-hidden'}`}
+                        showEmptyCentered ? 'overflow-y-auto claude-scroll' : 'overflow-hidden'
+                      }`}
                     >
-                      {showEditWorkspaceToggle && (
-                        <div className="shrink-0 flex items-center justify-end px-4 pt-2 pb-1">
-                          <EditWorkspaceToggle
-                            isWorkspaceOpen={isEditWorkspaceOpen}
-                            onToggle={handleToggleEditWorkspace}
-                            buttonRef={openEditWorkspaceToggleRef}
-                          />
-                        </div>
-                      )}
                     <div
                       data-testid={showEmptyCentered ? 'new-chat-home' : 'workspace-chat-stage'}
                       className={
@@ -4237,7 +4128,6 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
                       ) : null}
                     </div>
                   </section>
-                  </>
                 )}
               </main>
             )}
