@@ -54,6 +54,7 @@ const SELECTION_TYPES = new Set([
   'timeline_selector',
   'revision_picker',
   'result_list',
+  'qa_report',
   'project_picker',
   'style_library',
   'media_search',

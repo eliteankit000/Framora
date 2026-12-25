@@ -281,10 +281,13 @@ async function runAssistantTurn(params: {
     });
     pendingPolicyDecisions = gate.decisions;
     enrichedStructuredParts = {
-      ...enrichedStructuredParts,
+      ...(enrichedStructuredParts as any),
       artifacts: gate.allowedLegacyArtifacts,
       generativeArtifacts: gate.allowedGenerativeArtifacts,
-    };
+      policyApprovedExecutedCards: Boolean(
+        gate.signals.userRequestedView || gate.signals.requiresApproval,
+      ),
+    } as any;
   }
 
   return {
