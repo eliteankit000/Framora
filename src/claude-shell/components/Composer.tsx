@@ -735,7 +735,7 @@ export const Composer: React.FC<ComposerProps> = ({
           .registerMedia(projectId, {
             assetId: asset.id,
             mediaRole: editRole,
-            rightsConfirmed: workspaceMinimal ? workspaceRightsConfirmedRef.current : true,
+            rightsConfirmed: workspaceMinimal ? workspaceRightsConfirmedRef.current : false,
           })
           .catch(() => {});
         onEditMediaSynced?.();
@@ -985,7 +985,7 @@ export const Composer: React.FC<ComposerProps> = ({
         .registerMedia(projectId, {
           assetId: id,
           mediaRole: nextRole,
-          rightsConfirmed: workspaceMinimal ? workspaceRightsConfirmedRef.current : true,
+          rightsConfirmed: workspaceMinimal ? workspaceRightsConfirmedRef.current : Boolean(target.rightsConfirmed),
         })
         .then(() => onEditMediaSynced?.())
         .catch(() => {});
@@ -1080,12 +1080,16 @@ export const Composer: React.FC<ComposerProps> = ({
   const hasUploading = attachments.some((a) => a.status === 'uploading');
   const hasProcessing = attachments.some((a) => a.status === 'processing');
   const hasReadyAttachments = attachments.some((a) => a.status === 'ready' || (!a.status && a.id));
-  const hasMediaAttachments = attachments.some(
-    (a) =>
-      ['video', 'audio', 'image'].includes(a.type || '') ||
-      ['broll', 'reference_video', 'voiceover', 'reference_image'].includes(a.kind || ''),
-  );
+  const isMediaAttachment = (a: Attachment) =>
+    ['video', 'audio', 'image'].includes(a.type || '') ||
+    ['broll', 'reference_video', 'voiceover', 'reference_image'].includes(a.kind || '');
+  const hasMediaAttachments = attachments.some(isMediaAttachment);
   const workspaceRightsBlocked = Boolean(workspaceMinimal && hasMediaAttachments && !workspaceRightsConfirmed);
+  const editRightsBlocked = Boolean(
+    !workspaceMinimal &&
+      activeUiMode === 'edit' &&
+      attachments.some((a) => isMediaAttachment(a) && !a.rightsConfirmed),
+  );
   const hasReadyReRefs =
     activeUiMode === 'reverse_engineering' && stagedReRefs.some((r) => r.attachment.status === 'ready');
 
@@ -1108,6 +1112,7 @@ export const Composer: React.FC<ComposerProps> = ({
     hasUploading ||
     hasProcessing ||
     workspaceRightsBlocked ||
+    editRightsBlocked ||
     (legacyInlineEditActive
       ? !sourceVideoAttachment || !text.trim()
       : !text.trim() && !hasReadyAttachments && !hasReadyReRefs);
@@ -1118,6 +1123,7 @@ export const Composer: React.FC<ComposerProps> = ({
     if (hasUploading) return 'Waiting for uploads to finish';
     if (hasProcessing) return 'Validating media attachments (Checking...)';
     if (workspaceRightsBlocked) return 'Confirm "I own or have rights to this media" before sending';
+    if (editRightsBlocked) return 'Confirm usage rights for each attached media item before sending';
     if (legacyInlineEditActive && !sourceVideoAttachment) return 'Attach a video to edit before submitting';
     if (legacyInlineEditActive && !text.trim()) return 'Describe what changes you want to apply';
     if (!text.trim() && !hasReadyAttachments && !hasReadyReRefs) {
@@ -1154,7 +1160,7 @@ export const Composer: React.FC<ComposerProps> = ({
           submitMode === 'reverse_engineering' && att.reRole
             ? att.reRole
             : att.editRole || defaultEditRoleForKind(att.kind || 'other');
-        if (submitMode === 'create' || workspaceMinimal) {
+        if (submitMode === 'create' || submitMode === 'edit' || workspaceMinimal) {
           attachmentRightsConfirmed[att.id] = workspaceMinimal
             ? Boolean(workspaceRightsConfirmed || att.rightsConfirmed)
             : Boolean(att.rightsConfirmed);
@@ -1173,7 +1179,8 @@ export const Composer: React.FC<ComposerProps> = ({
         sourceVideo: sourceVideoAttachment,
         composerMode: composerModeRef.current,
         attachmentRoles,
-        attachmentRightsConfirmed: submitMode === 'create' || workspaceMinimal ? attachmentRightsConfirmed : undefined,
+        attachmentRightsConfirmed:
+          submitMode === 'create' || submitMode === 'edit' || workspaceMinimal ? attachmentRightsConfirmed : undefined,
         modelId: selectedModel?.id,
       },
     );
@@ -1393,19 +1400,34 @@ export const Composer: React.FC<ComposerProps> = ({
                             <option value="camera">role: camera</option>
                           </select>
                         )}
-                        {!workspaceMinimal && activeUiMode === 'create' && (
+                        {!workspaceMinimal &&
+                          (activeUiMode === 'create' ||
+                            (activeUiMode === 'edit' && isMediaAttachment(att))) && (
                           <button
                             type="button"
                             data-testid="attachment-rights-toggle"
-                            onClick={() =>
-                              setAttachmentsForMode('create', (prev) =>
+                            onClick={() => {
+                              const nextRights = !att.rightsConfirmed;
+                              setAttachmentsForMode(activeUiMode, (prev) =>
                                 prev.map((item) =>
                                   item.id === att.id
-                                    ? { ...item, rightsConfirmed: !item.rightsConfirmed }
+                                    ? { ...item, rightsConfirmed: nextRights }
                                     : item,
                                 ),
-                              )
-                            }
+                              );
+                              if (
+                                activeUiMode === 'edit' &&
+                                att.id &&
+                                !att.id.startsWith('up-') &&
+                                resolvedEditAccess.authorized &&
+                                projectId
+                              ) {
+                                void editStudioApi
+                                  .updateMedia(projectId, att.id, { rightsConfirmed: nextRights })
+                                  .then(() => onEditMediaSynced?.())
+                                  .catch(() => {});
+                              }
+                            }}
                             title={
                               att.rightsConfirmed
                                 ? 'Usage rights confirmed'
