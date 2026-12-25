@@ -26,6 +26,32 @@ import {
   validateToolForMode,
 } from '../lib/mode-tool-registry.ts';
 import { isAllowedPublicStyle } from '../lib/style-verification.ts';
+import {
+  appendConversationEvent,
+  assembleMessagePartsFromEvents,
+  buildSafeChatTitle,
+  createConversationRun,
+  finalizeConversationRun,
+  getActiveRunForConversation,
+  getConversationLastSeq,
+  isDefaultConversationTitle,
+  isRunCancelRequested,
+  listConversationEventsAfter,
+  listEventsForRun,
+  registerRunAbortController,
+  requestRunCancel,
+  subscribeConversationEvents,
+  type MessagePart,
+} from '../lib/chat/event-store.ts';
+import {
+  setupSseHeaders,
+  sleepAbortable,
+  splitTextIntoStreamChunks,
+  writeSseEvent,
+  writeSseHeartbeat,
+} from '../lib/chat/safe-stream.ts';
+import { getLatestCompaction, maybeCompactConversation } from '../lib/chat/compaction.ts';
+import { scrubSecrets } from '../lib/security/log-scrubber.ts';
 
 export const messagesRouter = Router();
 messagesRouter.use(requireAuth);
@@ -38,15 +64,634 @@ function parseMessageRow(row: any) {
     ...row,
     metadata: typeof row.metadata === 'string' ? JSON.parse(row.metadata || '{}') : (row.metadata || {}),
     structured_parts: typeof row.structured_parts === 'string' ? JSON.parse(row.structured_parts || 'null') : (row.structured_parts || null),
+    parts: typeof row.parts === 'string' ? JSON.parse(row.parts || 'null') : (row.parts || null),
   };
 }
 
-// List messages for a conversation with cursor pagination
+function buildPlanStepPayload(todoCard: any) {
+  if (!todoCard || !Array.isArray(todoCard.items) || todoCard.items.length === 0) return null;
+  const steps = todoCard.items.map((item: any, idx: number) => ({
+    id: String(item.id || `step_${idx + 1}`),
+    label: String(item.text || item.label || `Step ${idx + 1}`),
+    status:
+      item.status === 'completed' || item.status === 'done'
+        ? 'done'
+        : item.status === 'in_progress' || item.status === 'running'
+          ? 'running'
+          : item.status === 'failed'
+            ? 'failed'
+            : item.status === 'skipped'
+              ? 'skipped'
+              : 'pending',
+  }));
+  const allDone = steps.every((s: any) => s.status === 'done' || s.status === 'skipped');
+  return {
+    planId: String(todoCard.id || 'plan_main'),
+    title: String(todoCard.title || 'Execution plan'),
+    steps,
+    collapsed: allDone,
+  };
+}
+
+function normalizeErrorForClient(err: any): { code: string; message: string; retryable: boolean } {
+  const raw = scrubSecrets(String(err?.message || 'Unable to generate a response.'));
+  return {
+    code: typeof err?.code === 'string' ? err.code : 'RESPONDER_ERROR',
+    message: raw.slice(0, 400),
+    retryable: true,
+  };
+}
+
+async function runAssistantTurn(params: {
+  conv: any;
+  userId: string;
+  content: string;
+  effectiveMode?: 'create' | 'edit' | 'reverse_engineering' | 'auto';
+  responderType: unknown;
+  attachments: string[];
+  attachmentRoles: Record<string, string>;
+  attachmentRightsConfirmed: Record<string, boolean>;
+  selectionContext?: Record<string, unknown>;
+  directionMode?: string;
+  effectiveStyle: string;
+  visualMode?: string;
+  aspectRatio?: string;
+  isEditing: boolean;
+}) {
+  const defaultResponder = getAssistantResponder();
+  const isCustomTestResponder = defaultResponder.constructor?.name !== 'RealResponder';
+  const roleValues = Object.values(params.attachmentRoles || {}).map((r) => String(r).toLowerCase());
+  const crossModeCheck =
+    params.responderType !== 'stub' &&
+    !isCustomTestResponder &&
+    params.effectiveMode &&
+    params.effectiveMode !== 'auto'
+      ? detectCrossModeMismatch(params.effectiveMode, params.content, {
+          hasEditAttachments: roleValues.some((r) => ['edit_raw', 'raw_footage', 'source_footage'].includes(r)),
+          hasRefAttachments: roleValues.some((r) => ['style_reference', 'reference_video'].includes(r)),
+        })
+      : { mismatch: false as const };
+
+  let responderResult: Awaited<ReturnType<typeof defaultResponder.generateResponse>>;
+  if (crossModeCheck.mismatch && crossModeCheck.requiredMode && params.effectiveMode && params.effectiveMode !== 'auto') {
+    const activeCopy = MODE_ANNOUNCEMENT_COPY[params.effectiveMode];
+    const targetCopy = MODE_ANNOUNCEMENT_COPY[crossModeCheck.requiredMode];
+    responderResult = {
+      content:
+        `**${crossModeCheck.operationSummary || 'Cross-mode operation'} requires ${targetCopy.shortLabel} Mode**\n\n` +
+        `${crossModeCheck.reason}\n\n` +
+        `FRAMORA preserved your active **${activeCopy.shortLabel} Mode**, your conversation, and your project context without switching silently or running external tools.`,
+      structured_parts: {
+        mode: params.effectiveMode,
+        blockedCrossModeOperation: true,
+        requiredMode: crossModeCheck.requiredMode,
+        allowedTools: MODE_TOOL_REGISTRY[params.effectiveMode],
+        sharedCapabilities: [...SHARED_CAPABILITIES],
+        suggestedModeSwitch: {
+          requiredMode: crossModeCheck.requiredMode,
+          label: `Switch to ${targetCopy.shortLabel} Mode`,
+          reason: crossModeCheck.reason,
+          operationSummary: crossModeCheck.operationSummary,
+        },
+        artifacts: [],
+      },
+      metadata: {
+        mode: params.effectiveMode,
+        composerMode: params.effectiveMode,
+        blockedCrossModeOperation: true,
+        requiredMode: crossModeCheck.requiredMode,
+      },
+    };
+  } else {
+    const responder =
+      process.env.NODE_ENV !== 'production' && params.responderType === 'stub'
+        ? new StubResponder()
+        : params.effectiveMode === 'auto'
+          ? new UnifiedOrchestratorResponder()
+          : params.effectiveMode === 'create'
+            ? new CreateModeResponder()
+            : params.effectiveMode === 'edit'
+              ? new EditModeResponder()
+              : params.effectiveMode === 'reverse_engineering'
+                ? new ReverseEngineeringResponder()
+                : defaultResponder;
+    responderResult = await responder.generateResponse(params.content, {
+      userId: params.userId,
+      projectId: params.conv.project_id,
+      conversationId: params.conv.id,
+      aspectRatio: params.aspectRatio || params.conv.aspect_ratio,
+      selectedStyleId: params.effectiveStyle,
+      visualMode: params.visualMode || params.conv.visual_mode,
+      directionMode: params.directionMode || params.conv.direction_mode,
+      editingMode: params.isEditing,
+      attachments: params.attachments,
+      attachmentRoles: params.attachmentRoles,
+      attachmentRightsConfirmed: params.attachmentRightsConfirmed,
+      selectionContext: params.selectionContext,
+    });
+  }
+
+  let enrichedStructuredParts = responderResult.structured_parts || null;
+  if (
+    params.responderType !== 'stub' &&
+    !isCustomTestResponder &&
+    !enrichedStructuredParts?.blockedCrossModeOperation &&
+    (!enrichedStructuredParts?.artifacts || !Array.isArray(enrichedStructuredParts.artifacts))
+  ) {
+    const inferredDomain =
+      params.effectiveMode === 'edit'
+        ? 'edit'
+        : params.effectiveMode === 'reverse_engineering'
+          ? 'reverse_engineering'
+          : params.effectiveMode === 'create'
+            ? 'create'
+            : 'general';
+    const { unifiedIntents } = classifyUnifiedPrompt(params.content, {
+      hasSelectionClips: Boolean(
+        params.selectionContext &&
+          Array.isArray((params.selectionContext as any).clipIds) &&
+          (params.selectionContext as any).clipIds.length > 0,
+      ),
+    });
+    const derivedArtifacts = await withTransaction(
+      { tenantId: params.userId, userId: params.userId, roleContext: 'api', purpose: 'messages_enrich_artifacts' },
+      (tx) =>
+        buildArtifactsForStructuredResultTx(tx, {
+          userId: params.userId,
+          projectId: params.conv.project_id,
+          conversationId: params.conv.id,
+          domain: inferredDomain,
+          unifiedIntents,
+          structuredParts: enrichedStructuredParts as Record<string, any> | null,
+        }),
+    );
+    enrichedStructuredParts = {
+      ...(enrichedStructuredParts || {}),
+      ...(params.effectiveMode ? { mode: params.effectiveMode } : {}),
+      allowedTools:
+        params.effectiveMode && params.effectiveMode !== 'auto'
+          ? MODE_TOOL_REGISTRY[params.effectiveMode]
+          : undefined,
+      unifiedIntents: enrichedStructuredParts?.unifiedIntents || unifiedIntents,
+      artifacts: derivedArtifacts,
+    };
+  }
+  if (enrichedStructuredParts && Array.isArray((enrichedStructuredParts as any).generativeArtifacts)) {
+    enrichedStructuredParts = {
+      ...enrichedStructuredParts,
+      generativeArtifacts: sanitizeServerGenerativeArtifacts((enrichedStructuredParts as any).generativeArtifacts),
+    };
+  }
+  return {
+    content: responderResult.content,
+    metadata: responderResult.metadata || {},
+    structuredParts: enrichedStructuredParts,
+  };
+}
+
+function finalizeAssistantMessageFromRun(params: {
+  conversationId: string;
+  userId: string;
+  runId: string;
+  assistantMsgId: string;
+  metadata?: Record<string, unknown>;
+  structuredParts?: any;
+  fallbackStatus?: 'complete' | 'cancelled' | 'error';
+  partial?: boolean;
+}) {
+  const runEvents = listEventsForRun(params.conversationId, params.userId, params.runId);
+  const assembled = assembleMessagePartsFromEvents(runEvents);
+  const finalStatus = params.fallbackStatus ?? assembled.status;
+  const finalPartial = params.partial ?? assembled.partial;
+  const msgStatus =
+    finalStatus === 'cancelled' ? 'cancelled' : finalStatus === 'error' ? 'error' : 'sent';
+  const mergedMeta = {
+    ...(params.metadata || {}),
+    partial: finalPartial,
+    runStatus: finalStatus,
+  };
+  db.prepare(
+    `UPDATE conversation_messages
+     SET content = ?, metadata = ?, structured_parts = ?, parts = ?, status = ?, finalized_at = ?
+     WHERE id = ? AND conversation_id = ?`,
+  ).run(
+    assembled.text,
+    JSON.stringify(mergedMeta),
+    JSON.stringify(params.structuredParts ?? null),
+    JSON.stringify(assembled.parts),
+    msgStatus,
+    now(),
+    params.assistantMsgId,
+    params.conversationId,
+  );
+  return parseMessageRow(
+    db.prepare(`SELECT * FROM conversation_messages WHERE id = ?`).get(params.assistantMsgId),
+  );
+}
+
+async function executeStreamingRun(params: {
+  conv: any;
+  userId: string;
+  runId: string;
+  assistantMsgId: string;
+  parentMessageId: string | null;
+  branchId: string | null;
+  executeWork: (signal: AbortSignal) => Promise<{
+    content: string;
+    metadata: Record<string, unknown>;
+    structuredParts: any;
+  }>;
+  paceMs?: number;
+}) {
+  const ctrl = registerRunAbortController(params.runId);
+  const startedAt = Date.now();
+  const actId = uid('act');
+
+  appendConversationEvent({
+    conversationId: params.conv.id,
+    userId: params.userId,
+    runId: params.runId,
+    messageId: params.assistantMsgId,
+    type: 'message.start',
+    payload: {
+      role: 'assistant',
+      parentMessageId: params.parentMessageId,
+      branchId: params.branchId,
+    },
+  });
+
+  appendConversationEvent({
+    conversationId: params.conv.id,
+    userId: params.userId,
+    runId: params.runId,
+    messageId: params.assistantMsgId,
+    type: 'activity.start',
+    payload: {
+      activityId: actId,
+      label: 'Preparing response',
+      groupId: 'turn_work',
+    },
+  });
+
+  let result: { content: string; metadata: Record<string, unknown>; structuredParts: any } | null = null;
+  try {
+    result = await params.executeWork(ctrl.signal);
+  } catch (err: any) {
+    const cancelled = ctrl.signal.aborted || isRunCancelRequested(params.runId);
+    appendConversationEvent({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      messageId: params.assistantMsgId,
+      type: 'activity.end',
+      payload: {
+        activityId: actId,
+        status: cancelled ? 'cancelled' : 'failed',
+        elapsedMs: Date.now() - startedAt,
+        summary: cancelled ? 'Cancelled by user' : 'Response failed',
+      },
+    });
+    if (cancelled) {
+      appendConversationEvent({
+        conversationId: params.conv.id,
+        userId: params.userId,
+        runId: params.runId,
+        messageId: params.assistantMsgId,
+        type: 'message.end',
+        payload: { status: 'cancelled', partial: false },
+      });
+      finalizeAssistantMessageFromRun({
+        conversationId: params.conv.id,
+        userId: params.userId,
+        runId: params.runId,
+        assistantMsgId: params.assistantMsgId,
+        fallbackStatus: 'cancelled',
+        partial: false,
+      });
+      finalizeConversationRun({
+        runId: params.runId,
+        conversationId: params.conv.id,
+        userId: params.userId,
+        status: 'cancelled',
+        partial: false,
+      });
+      return;
+    }
+
+    const safeErr = normalizeErrorForClient(err);
+    appendConversationEvent({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      messageId: params.assistantMsgId,
+      type: 'error',
+      payload: { ...safeErr, runId: params.runId },
+    });
+    appendConversationEvent({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      messageId: params.assistantMsgId,
+      type: 'message.end',
+      payload: { status: 'error', partial: false },
+    });
+    finalizeAssistantMessageFromRun({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      assistantMsgId: params.assistantMsgId,
+      fallbackStatus: 'error',
+      partial: false,
+    });
+    finalizeConversationRun({
+      runId: params.runId,
+      conversationId: params.conv.id,
+      userId: params.userId,
+      status: 'error',
+      partial: false,
+      errorCode: safeErr.code,
+      errorMessage: safeErr.message,
+    });
+    return;
+  }
+
+  if (ctrl.signal.aborted || isRunCancelRequested(params.runId)) {
+    appendConversationEvent({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      messageId: params.assistantMsgId,
+      type: 'activity.end',
+      payload: {
+        activityId: actId,
+        status: 'cancelled',
+        elapsedMs: Date.now() - startedAt,
+        summary: 'Cancelled before text output',
+      },
+    });
+    appendConversationEvent({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      messageId: params.assistantMsgId,
+      type: 'message.end',
+      payload: { status: 'cancelled', partial: false },
+    });
+    finalizeAssistantMessageFromRun({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      assistantMsgId: params.assistantMsgId,
+      fallbackStatus: 'cancelled',
+      partial: false,
+    });
+    finalizeConversationRun({
+      runId: params.runId,
+      conversationId: params.conv.id,
+      userId: params.userId,
+      status: 'cancelled',
+      partial: false,
+    });
+    return;
+  }
+
+  appendConversationEvent({
+    conversationId: params.conv.id,
+    userId: params.userId,
+    runId: params.runId,
+    messageId: params.assistantMsgId,
+    type: 'activity.end',
+    payload: {
+      activityId: actId,
+      status: 'done',
+      elapsedMs: Date.now() - startedAt,
+      summary: 'Response ready',
+    },
+  });
+
+  // Emit real toolCalls as compact activity entries (never private chain-of-thought)
+  const toolCalls = Array.isArray(result.structuredParts?.toolCalls)
+    ? result.structuredParts.toolCalls
+    : [];
+  for (const tc of toolCalls.slice(0, 12)) {
+    const tcId = String(tc.id || uid('act'));
+    appendConversationEvent({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      messageId: params.assistantMsgId,
+      type: 'activity.start',
+      payload: {
+        activityId: tcId,
+        label: String(tc.summary || tc.commandOrPath || 'Step'),
+        groupId: 'turn_work',
+        detail: tc.commandOrPath ? String(tc.commandOrPath) : undefined,
+      },
+    });
+    appendConversationEvent({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      messageId: params.assistantMsgId,
+      type: 'activity.end',
+      payload: {
+        activityId: tcId,
+        status: tc.status === 'error' ? 'failed' : 'done',
+        summary: tc.output ? String(tc.output).slice(0, 300) : undefined,
+      },
+    });
+  }
+
+  const planPayload = buildPlanStepPayload(result.structuredParts?.todoCard);
+  if (planPayload) {
+    appendConversationEvent({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      messageId: params.assistantMsgId,
+      type: 'plan.update',
+      payload: planPayload,
+    });
+  }
+
+  const chunks = splitTextIntoStreamChunks(result.content, 48);
+  let emittedAnyText = false;
+  let wasCancelled = false;
+  const paceMs = params.paceMs ?? 0;
+
+  for (let i = 0; i < chunks.length; i++) {
+    if (ctrl.signal.aborted || isRunCancelRequested(params.runId)) {
+      wasCancelled = true;
+      break;
+    }
+    appendConversationEvent({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      messageId: params.assistantMsgId,
+      type: 'text.delta',
+      payload: { delta: chunks[i] },
+    });
+    emittedAnyText = true;
+    if (paceMs > 0 && i < chunks.length - 1) {
+      const ok = await sleepAbortable(paceMs, ctrl.signal);
+      if (!ok || isRunCancelRequested(params.runId)) {
+        wasCancelled = true;
+        break;
+      }
+    }
+  }
+
+  if (wasCancelled) {
+    appendConversationEvent({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      messageId: params.assistantMsgId,
+      type: 'message.end',
+      payload: { status: 'cancelled', partial: emittedAnyText },
+    });
+    finalizeAssistantMessageFromRun({
+      conversationId: params.conv.id,
+      userId: params.userId,
+      runId: params.runId,
+      assistantMsgId: params.assistantMsgId,
+      metadata: result.metadata,
+      structuredParts: result.structuredParts,
+      fallbackStatus: 'cancelled',
+      partial: emittedAnyText,
+    });
+    finalizeConversationRun({
+      runId: params.runId,
+      conversationId: params.conv.id,
+      userId: params.userId,
+      status: 'cancelled',
+      partial: emittedAnyText,
+    });
+    return;
+  }
+
+  // Emit existing artifact events so reload/reconnect stays consistent (policy gate enforced in Phase 2)
+  const genArts = Array.isArray(result.structuredParts?.generativeArtifacts)
+    ? result.structuredParts.generativeArtifacts
+    : [];
+  for (const art of genArts) {
+    if (art && typeof art === 'object' && art.id) {
+      appendConversationEvent({
+        conversationId: params.conv.id,
+        userId: params.userId,
+        runId: params.runId,
+        messageId: params.assistantMsgId,
+        type: 'artifact.create',
+        payload: { artifact: art },
+      });
+    }
+  }
+
+  const compaction = maybeCompactConversation(params.conv.id, params.userId);
+  appendConversationEvent({
+    conversationId: params.conv.id,
+    userId: params.userId,
+    runId: params.runId,
+    messageId: params.assistantMsgId,
+    type: 'message.end',
+    payload: {
+      status: 'complete',
+      partial: false,
+      ...(compaction ? { compactedUpToSeq: compaction.upToSeq } : {}),
+    },
+  });
+
+  finalizeAssistantMessageFromRun({
+    conversationId: params.conv.id,
+    userId: params.userId,
+    runId: params.runId,
+    assistantMsgId: params.assistantMsgId,
+    metadata: result.metadata,
+    structuredParts: result.structuredParts,
+    fallbackStatus: 'complete',
+    partial: false,
+  });
+  finalizeConversationRun({
+    runId: params.runId,
+    conversationId: params.conv.id,
+    userId: params.userId,
+    status: 'complete',
+    partial: false,
+  });
+}
+
+// SSE ordered event stream with Last-Event-ID / ?afterSeq=N reconnect resume
+messagesRouter.get('/conversations/:conversationId/events', (req, res) => {
+  const conv = conversationOwned(String(req.params.conversationId), req.user!.id);
+  if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
+
+  const headerLastId = req.headers['last-event-id'];
+  const rawAfter =
+    typeof headerLastId === 'string' && headerLastId.trim() !== ''
+      ? headerLastId
+      : (req.query.afterSeq as string | undefined);
+  const afterSeq = rawAfter !== undefined ? Math.max(0, parseInt(rawAfter, 10) || 0) : 0;
+
+  setupSseHeaders(res);
+
+  let lastEmittedSeq = afterSeq;
+  const replay = listConversationEventsAfter(conv.id, req.user!.id, afterSeq, 1000);
+  for (const ev of replay) {
+    if (ev.seq > lastEmittedSeq) {
+      writeSseEvent(res, ev);
+      lastEmittedSeq = ev.seq;
+    }
+  }
+
+  const unsubscribe = subscribeConversationEvents(conv.id, (ev) => {
+    if (res.writableEnded || ev.seq <= lastEmittedSeq) return;
+    writeSseEvent(res, ev);
+    lastEmittedSeq = ev.seq;
+  });
+
+  const heartbeatTimer = setInterval(() => {
+    if (res.writableEnded) {
+      cleanup();
+      return;
+    }
+    writeSseHeartbeat(res);
+  }, 15_000);
+
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeatTimer);
+    unsubscribe();
+  };
+  req.on('close', cleanup);
+  req.on('aborted', cleanup);
+  res.on('close', cleanup);
+});
+
+// Cancel a currently running streaming turn safely
+messagesRouter.post('/conversations/:conversationId/runs/:runId/cancel', requireVerifiedEmail, (req, res) => {
+  const conv = conversationOwned(String(req.params.conversationId), req.user!.id);
+  if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
+
+  const out = requestRunCancel(conv.id, String(req.params.runId), req.user!.id);
+  if (!out.found) return res.status(404).json({ error: 'Run not found' });
+
+  return res.json({
+    ok: true,
+    runId: String(req.params.runId),
+    status: out.alreadyFinished ? out.run?.status : 'cancelling',
+    alreadyFinished: out.alreadyFinished,
+  });
+});
+
+// List messages for a conversation with cursor pagination + resume metadata
 messagesRouter.get('/conversations/:conversationId/messages', (req, res) => {
   const conv = conversationOwned(req.params.conversationId, req.user!.id);
   if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
 
-  const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || 50, 1), 100);
+  const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || 100, 1), 200);
   const cursor = (req.query.cursor as string) || null;
 
   let query = 'SELECT * FROM conversation_messages WHERE conversation_id = ?';
@@ -68,6 +713,9 @@ messagesRouter.get('/conversations/:conversationId/messages', (req, res) => {
   return res.json({
     messages: items,
     nextCursor,
+    lastSeq: getConversationLastSeq(conv.id, req.user!.id),
+    activeRun: getActiveRunForConversation(conv.id, req.user!.id),
+    compaction: getLatestCompaction(conv.id, req.user!.id),
   });
 });
 
@@ -90,6 +738,11 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
     sourceVideo: z.string().optional(),
     composerMode: z.enum(['create', 'edit', 'reverse_engineering', 'auto']).optional(),
     requestedTool: z.string().trim().min(1).max(100).optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+    parentMessageId: z.string().trim().min(1).max(160).optional(),
+    branchId: z.string().trim().min(1).max(120).optional(),
+    stream: z.boolean().optional().default(false),
+    streamPaceMs: z.number().int().min(0).max(100).optional(),
   }).safeParse(req.body);
 
   if (!parsed.success) return res.status(400).json({ error: 'Invalid message payload or mode' });
@@ -108,7 +761,39 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
     sourceVideo,
     composerMode,
     requestedTool,
+    idempotencyKey,
+    parentMessageId,
+    branchId,
+    stream,
+    streamPaceMs,
   } = parsed.data;
+
+  // Idempotency guard: duplicate retries return the original run/messages cleanly
+  if (idempotencyKey) {
+    const existingRun = db
+      .prepare(
+        `SELECT * FROM conversation_runs
+         WHERE conversation_id = ? AND user_id = ? AND idempotency_key = ?`,
+      )
+      .get(conv.id, req.user!.id, idempotencyKey) as any;
+    if (existingRun) {
+      const existingUserMsg = existingRun.user_message_id
+        ? db.prepare(`SELECT * FROM conversation_messages WHERE id = ?`).get(existingRun.user_message_id)
+        : null;
+      const existingAssistantMsg = existingRun.assistant_message_id
+        ? db.prepare(`SELECT * FROM conversation_messages WHERE id = ?`).get(existingRun.assistant_message_id)
+        : null;
+      const statusCode = stream && existingRun.status === 'running' ? 202 : 200;
+      return res.status(statusCode).json({
+        userMessage: existingUserMsg ? parseMessageRow(existingUserMsg) : null,
+        assistantMessage: existingAssistantMsg ? parseMessageRow(existingAssistantMsg) : null,
+        runId: existingRun.id,
+        branchId: existingRun.branch_id ?? null,
+        lastSeq: Number(existingRun.last_seq ?? getConversationLastSeq(conv.id, req.user!.id)),
+        replayed: true,
+      });
+    }
+  }
 
   const convActiveMode = normalizeProductionMode(conv.active_composer_mode);
 
@@ -213,8 +898,16 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
 
   const timestamp = now();
   const userMsgId = uid('msg');
+  const assistantMsgId = uid('msg');
+  const resolvedBranchId = branchId || uid('br');
+  const userParts: MessagePart[] = [
+    ...(selectionContext
+      ? [{ version: 1 as const, id: uid('selref'), type: 'selection_ref' as const, data: selectionContext }]
+      : []),
+    { version: 1 as const, id: 'text_main', type: 'text' as const, data: { text: content } },
+  ];
 
-  // Insert user message with format metadata
+  // Insert user message with format metadata + versioned parts
   const userMetadata = {
     attachments,
     attachmentRoles,
@@ -228,9 +921,29 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
     sourceVideo: sourceVideo || null,
   };
   db.prepare(`
-    INSERT INTO conversation_messages (id, conversation_id, user_id, role, content, metadata, created_at, status)
-    VALUES (?, ?, ?, 'user', ?, ?, ?, 'sent')
-  `).run(userMsgId, conv.id, req.user!.id, content, JSON.stringify(userMetadata), timestamp);
+    INSERT INTO conversation_messages (
+      id, conversation_id, user_id, role, content, metadata, parts,
+      parent_message_id, branch_id, idempotency_key, created_at, status, finalized_at
+    ) VALUES (?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, 'sent', ?)
+  `).run(
+    userMsgId,
+    conv.id,
+    req.user!.id,
+    content,
+    JSON.stringify(userMetadata),
+    JSON.stringify(userParts),
+    parentMessageId ?? null,
+    resolvedBranchId,
+    idempotencyKey ?? null,
+    timestamp,
+    timestamp,
+  );
+
+  // Auto-title conversation on first meaningful prompt when using default title
+  if (isDefaultConversationTitle(conv.title)) {
+    const autoTitle = buildSafeChatTitle(content);
+    db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(autoTitle, conv.id);
+  }
 
   // Link attachments to this conversation if provided
   if (attachments.length > 0) {
@@ -250,154 +963,100 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
   db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(timestamp, conv.id);
   db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(timestamp, conv.project_id);
 
-  // Generate assistant response
+  // Placeholder assistant message linked to durable run
+  const startSeq = getConversationLastSeq(conv.id, req.user!.id);
+  const { run } = createConversationRun({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    userMessageId: userMsgId,
+    assistantMessageId: assistantMsgId,
+    parentMessageId: userMsgId,
+    branchId: resolvedBranchId,
+    idempotencyKey: idempotencyKey ?? null,
+  });
+
+  db.prepare(`
+    INSERT INTO conversation_messages (
+      id, conversation_id, user_id, role, content, metadata, structured_parts, parts,
+      parent_message_id, branch_id, run_id, created_at, status
+    ) VALUES (?, ?, ?, 'assistant', '', '{}'::jsonb, NULL, '[]'::jsonb, ?, ?, ?, ?, 'streaming')
+  `).run(assistantMsgId, conv.id, req.user!.id, userMsgId, resolvedBranchId, run.id, now());
+
   const responderType = req.headers['x-assistant-responder'];
-  const defaultResponder = getAssistantResponder();
-  const isCustomTestResponder = defaultResponder.constructor?.name !== 'RealResponder';
   const effectiveMode =
     composerMode === 'auto'
       ? 'auto'
       : composerMode
         ? composerMode
         : undefined;
-  const roleValues = Object.values(attachmentRoles || {}).map((r) => String(r).toLowerCase());
-  const crossModeCheck =
-    responderType !== 'stub' &&
-    !isCustomTestResponder &&
-    effectiveMode &&
-    effectiveMode !== 'auto'
-      ? detectCrossModeMismatch(effectiveMode, content, {
-          hasEditAttachments: roleValues.some((r) => ['edit_raw', 'raw_footage', 'source_footage'].includes(r)),
-          hasRefAttachments: roleValues.some((r) => ['style_reference', 'reference_video'].includes(r)),
-        })
-      : { mismatch: false as const };
 
-  let responderResult: Awaited<ReturnType<typeof defaultResponder.generateResponse>>;
-  if (crossModeCheck.mismatch && crossModeCheck.requiredMode && effectiveMode && effectiveMode !== 'auto') {
-    const activeCopy = MODE_ANNOUNCEMENT_COPY[effectiveMode];
-    const targetCopy = MODE_ANNOUNCEMENT_COPY[crossModeCheck.requiredMode];
-    responderResult = {
-      content:
-        `**${crossModeCheck.operationSummary || 'Cross-mode operation'} requires ${targetCopy.shortLabel} Mode**\n\n` +
-        `${crossModeCheck.reason}\n\n` +
-        `FRAMORA preserved your active **${activeCopy.shortLabel} Mode**, your conversation, and your project context without switching silently or running external tools.`,
-      structured_parts: {
-        mode: effectiveMode,
-        blockedCrossModeOperation: true,
-        requiredMode: crossModeCheck.requiredMode,
-        allowedTools: MODE_TOOL_REGISTRY[effectiveMode],
-        sharedCapabilities: [...SHARED_CAPABILITIES],
-        suggestedModeSwitch: {
-          requiredMode: crossModeCheck.requiredMode,
-          label: `Switch to ${targetCopy.shortLabel} Mode`,
-          reason: crossModeCheck.reason,
-          operationSummary: crossModeCheck.operationSummary,
-        },
-        artifacts: [],
-      },
-      metadata: {
-        mode: effectiveMode,
-        composerMode: effectiveMode,
-        blockedCrossModeOperation: true,
-        requiredMode: crossModeCheck.requiredMode,
-      },
-    };
-  } else {
-    const responder =
-      process.env.NODE_ENV !== 'production' && responderType === 'stub'
-        ? new StubResponder()
-        : effectiveMode === 'auto'
-          ? new UnifiedOrchestratorResponder()
-          : effectiveMode === 'create'
-            ? new CreateModeResponder()
-            : effectiveMode === 'edit'
-              ? new EditModeResponder()
-              : effectiveMode === 'reverse_engineering'
-                ? new ReverseEngineeringResponder()
-                : defaultResponder;
-    responderResult = await responder.generateResponse(content, {
+  const executeWork = async () =>
+    runAssistantTurn({
+      conv,
       userId: req.user!.id,
-      projectId: conv.project_id,
-      conversationId: conv.id,
-      aspectRatio: aspectRatio || conv.aspect_ratio,
-      selectedStyleId: effectiveStyle,
-      visualMode: visualMode || conv.visual_mode,
-      directionMode: directionMode || conv.direction_mode,
-      editingMode: isEditing,
+      content,
+      effectiveMode,
+      responderType,
       attachments,
       attachmentRoles,
       attachmentRightsConfirmed,
       selectionContext,
+      directionMode,
+      effectiveStyle,
+      visualMode,
+      aspectRatio,
+      isEditing,
     });
-  }
-
-  // Always ensure Create / Edit / RE / RealResponder turns carry validated typed artifact descriptors when not mocked
-  let enrichedStructuredParts = responderResult.structured_parts || null;
-  if (
-    responderType !== 'stub' &&
-    !isCustomTestResponder &&
-    !enrichedStructuredParts?.blockedCrossModeOperation &&
-    (!enrichedStructuredParts?.artifacts || !Array.isArray(enrichedStructuredParts.artifacts))
-  ) {
-    const inferredDomain =
-      effectiveMode === 'edit'
-        ? 'edit'
-        : effectiveMode === 'reverse_engineering'
-          ? 'reverse_engineering'
-          : effectiveMode === 'create'
-            ? 'create'
-            : 'general';
-    const { unifiedIntents } = classifyUnifiedPrompt(content, {
-      hasSelectionClips: Boolean(selectionContext && Array.isArray((selectionContext as any).clipIds) && (selectionContext as any).clipIds.length > 0),
-    });
-    const derivedArtifacts = await withTransaction(
-      { tenantId: req.user!.id, userId: req.user!.id, roleContext: 'api', purpose: 'messages_enrich_artifacts' },
-      (tx) =>
-        buildArtifactsForStructuredResultTx(tx, {
-          userId: req.user!.id,
-          projectId: conv.project_id,
-          conversationId: conv.id,
-          domain: inferredDomain,
-          unifiedIntents,
-          structuredParts: enrichedStructuredParts as Record<string, any> | null,
-        }),
-    );
-    enrichedStructuredParts = {
-      ...(enrichedStructuredParts || {}),
-      ...(effectiveMode ? { mode: effectiveMode } : {}),
-      allowedTools: effectiveMode && effectiveMode !== 'auto' ? MODE_TOOL_REGISTRY[effectiveMode] : undefined,
-      unifiedIntents: enrichedStructuredParts?.unifiedIntents || unifiedIntents,
-      artifacts: derivedArtifacts,
-    };
-  }
-  if (enrichedStructuredParts && Array.isArray((enrichedStructuredParts as any).generativeArtifacts)) {
-    enrichedStructuredParts = {
-      ...enrichedStructuredParts,
-      generativeArtifacts: sanitizeServerGenerativeArtifacts((enrichedStructuredParts as any).generativeArtifacts),
-    };
-  }
-
-  const assistantMsgId = uid('msg');
-  const assistantTime = now();
-  db.prepare(`
-    INSERT INTO conversation_messages (id, conversation_id, user_id, role, content, metadata, structured_parts, created_at, status)
-    VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, 'sent')
-  `).run(
-    assistantMsgId,
-    conv.id,
-    req.user!.id,
-    responderResult.content,
-    JSON.stringify(responderResult.metadata || {}),
-    JSON.stringify(enrichedStructuredParts),
-    assistantTime
-  );
 
   const userMsg = parseMessageRow(db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(userMsgId));
+
+  if (stream) {
+    const assistantPlaceholder = parseMessageRow(
+      db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(assistantMsgId),
+    );
+    const paceMs = process.env.NODE_ENV !== 'production' && typeof streamPaceMs === 'number' ? streamPaceMs : 8;
+    void executeStreamingRun({
+      conv,
+      userId: req.user!.id,
+      runId: run.id,
+      assistantMsgId,
+      parentMessageId: userMsgId,
+      branchId: resolvedBranchId,
+      executeWork,
+      paceMs,
+    }).catch((err) => {
+      console.error('[messages] streaming run error (send):', scrubSecrets(String(err?.message || err)));
+    });
+    return res.status(202).json({
+      userMessage: userMsg,
+      assistantMessage: assistantPlaceholder,
+      runId: run.id,
+      branchId: resolvedBranchId,
+      startSeq,
+      replayed: false,
+    });
+  }
+
+  await executeStreamingRun({
+    conv,
+    userId: req.user!.id,
+    runId: run.id,
+    assistantMsgId,
+    parentMessageId: userMsgId,
+    branchId: resolvedBranchId,
+    executeWork,
+    paceMs: 0,
+  });
+
   const assistantMsg = parseMessageRow(db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(assistantMsgId));
 
   return res.status(201).json({
     userMessage: userMsg,
     assistantMessage: assistantMsg,
+    runId: run.id,
+    branchId: resolvedBranchId,
+    lastSeq: getConversationLastSeq(conv.id, req.user!.id),
+    replayed: false,
   });
 });
 
@@ -473,7 +1132,7 @@ messagesRouter.patch('/conversations/:conversationId/messages/:messageId/artifac
   return res.json({ message: updated });
 });
 
-// Retry message response
+// Retry message response (non-destructive: creates a new assistant branch keeping old reply viewable)
 messagesRouter.post('/messages/:id/retry', requireVerifiedEmail, async (req, res) => {
   const msg = db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(req.params.id) as any;
   if (!msg) return res.status(404).json({ error: 'Message not found' });
@@ -481,20 +1140,28 @@ messagesRouter.post('/messages/:id/retry', requireVerifiedEmail, async (req, res
   const conv = conversationOwned(msg.conversation_id, req.user!.id);
   if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Message not found' });
 
-  // If retrying an assistant message, find preceding user message
+  const optsParsed = z.object({
+    stream: z.boolean().optional().default(false),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  }).safeParse(req.body ?? {});
+  const stream = optsParsed.success ? optsParsed.data.stream : false;
+  const idempotencyKey = optsParsed.success ? optsParsed.data.idempotencyKey : undefined;
+
   let promptText = msg.content;
-  let targetAssistantMsgId: string | null = null;
+  let parentUserMsgId: string | null = msg.role === 'user' ? msg.id : (msg.parent_message_id ?? null);
   const precedingAttachments: string[] = [];
   let precedingEditingMode = Boolean(conv.editing_mode);
 
   if (msg.role === 'assistant') {
-    targetAssistantMsgId = msg.id;
-    const precedingUserMsg = db.prepare(`
-      SELECT * FROM conversation_messages
-      WHERE conversation_id = ? AND role = 'user' AND created_at <= ?
-      ORDER BY created_at DESC LIMIT 1
-    `).get(conv.id, msg.created_at) as any;
+    const precedingUserMsg = (parentUserMsgId
+      ? db.prepare(`SELECT * FROM conversation_messages WHERE id = ? AND conversation_id = ?`).get(parentUserMsgId, conv.id)
+      : db.prepare(`
+          SELECT * FROM conversation_messages
+          WHERE conversation_id = ? AND role = 'user' AND created_at <= ?
+          ORDER BY created_at DESC LIMIT 1
+        `).get(conv.id, msg.created_at)) as any;
     if (precedingUserMsg) {
+      parentUserMsgId = precedingUserMsg.id;
       promptText = precedingUserMsg.content;
       try {
         const meta = typeof precedingUserMsg.metadata === 'string' ? JSON.parse(precedingUserMsg.metadata || '{}') : precedingUserMsg.metadata;
@@ -509,49 +1176,214 @@ messagesRouter.post('/messages/:id/retry', requireVerifiedEmail, async (req, res
   }
 
   const responderType = req.headers['x-assistant-responder'];
-  const responder = process.env.NODE_ENV !== 'production' && responderType === 'stub' ? new StubResponder() : getAssistantResponder();
-  const responderResult = await responder.generateResponse(promptText, {
-    userId: req.user!.id,
-    projectId: conv.project_id,
+  const newAssistantMsgId = uid('msg');
+  const branchId = uid('br');
+  const startSeq = getConversationLastSeq(conv.id, req.user!.id);
+  const { run } = createConversationRun({
     conversationId: conv.id,
-    aspectRatio: conv.aspect_ratio,
-    selectedStyleId: conv.selected_style_id,
-    visualMode: conv.visual_mode,
-    directionMode: conv.direction_mode,
-    editingMode: precedingEditingMode,
-    attachments: precedingAttachments,
+    userId: req.user!.id,
+    userMessageId: parentUserMsgId,
+    assistantMessageId: newAssistantMsgId,
+    parentMessageId: parentUserMsgId,
+    branchId,
+    idempotencyKey: idempotencyKey ?? null,
   });
 
-  const timestamp = now();
-  if (targetAssistantMsgId) {
-    db.prepare(`
-      UPDATE conversation_messages
-      SET content = ?, metadata = ?, structured_parts = ?, created_at = ?
-      WHERE id = ?
-    `).run(
-      responderResult.content,
-      JSON.stringify(responderResult.metadata || {}),
-      JSON.stringify(responderResult.structured_parts || null),
-      timestamp,
-      targetAssistantMsgId
-    );
-    const updated = parseMessageRow(db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(targetAssistantMsgId));
-    return res.json({ assistantMessage: updated });
-  } else {
-    const newAssistantMsgId = uid('msg');
-    db.prepare(`
-      INSERT INTO conversation_messages (id, conversation_id, user_id, role, content, metadata, structured_parts, created_at, status)
-      VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, 'sent')
-    `).run(
-      newAssistantMsgId,
-      conv.id,
-      req.user!.id,
-      responderResult.content,
-      JSON.stringify(responderResult.metadata || {}),
-      JSON.stringify(responderResult.structured_parts || null),
-      timestamp
-    );
-    const created = parseMessageRow(db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(newAssistantMsgId));
-    return res.status(201).json({ assistantMessage: created });
+  db.prepare(`
+    INSERT INTO conversation_messages (
+      id, conversation_id, user_id, role, content, metadata, structured_parts, parts,
+      parent_message_id, branch_id, run_id, created_at, status
+    ) VALUES (?, ?, ?, 'assistant', '', '{}'::jsonb, NULL, '[]'::jsonb, ?, ?, ?, ?, 'streaming')
+  `).run(newAssistantMsgId, conv.id, req.user!.id, parentUserMsgId, branchId, run.id, now());
+
+  const executeWork = async () =>
+    runAssistantTurn({
+      conv,
+      userId: req.user!.id,
+      content: promptText,
+      effectiveMode: normalizeProductionMode(conv.active_composer_mode),
+      responderType,
+      attachments: precedingAttachments,
+      attachmentRoles: {},
+      attachmentRightsConfirmed: {},
+      directionMode: conv.direction_mode,
+      effectiveStyle: conv.selected_style_id || 'auto',
+      visualMode: conv.visual_mode,
+      aspectRatio: conv.aspect_ratio,
+      isEditing: precedingEditingMode,
+    });
+
+  if (stream) {
+    const placeholder = parseMessageRow(db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(newAssistantMsgId));
+    void executeStreamingRun({
+      conv,
+      userId: req.user!.id,
+      runId: run.id,
+      assistantMsgId: newAssistantMsgId,
+      parentMessageId: parentUserMsgId,
+      branchId,
+      executeWork,
+      paceMs: process.env.NODE_ENV !== 'production' ? 8 : 8,
+    }).catch((err) => {
+      console.error('[messages] streaming run error (retry):', scrubSecrets(String(err?.message || err)));
+    });
+    return res.status(202).json({
+      assistantMessage: placeholder,
+      previousMessageId: msg.id,
+      runId: run.id,
+      branchId,
+      startSeq,
+    });
   }
+
+  await executeStreamingRun({
+    conv,
+    userId: req.user!.id,
+    runId: run.id,
+    assistantMsgId: newAssistantMsgId,
+    parentMessageId: parentUserMsgId,
+    branchId,
+    executeWork,
+    paceMs: 0,
+  });
+
+  const created = parseMessageRow(db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(newAssistantMsgId));
+  return res.status(201).json({
+    assistantMessage: created,
+    previousMessageId: msg.id,
+    branchId,
+    runId: run.id,
+  });
+});
+
+// Edit-and-resend a user message (creates a new branch; preserves original message & reply)
+messagesRouter.post('/messages/:id/edit-resend', requireVerifiedEmail, async (req, res) => {
+  const origMsg = db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(req.params.id) as any;
+  if (!origMsg || origMsg.role !== 'user') return res.status(404).json({ error: 'User message not found' });
+
+  const conv = conversationOwned(origMsg.conversation_id, req.user!.id);
+  if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Message not found' });
+
+  const parsed = z.object({
+    content: z.string().trim().min(1).max(10000),
+    stream: z.boolean().optional().default(false),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Edited message content is required' });
+
+  const origMeta = typeof origMsg.metadata === 'string' ? JSON.parse(origMsg.metadata || '{}') : (origMsg.metadata || {});
+  const branchId = uid('br');
+  const branchParentId = origMsg.parent_message_id ?? origMsg.id;
+  const newUserMsgId = uid('msg');
+  const newAssistantMsgId = uid('msg');
+  const ts = now();
+
+  const userParts: MessagePart[] = [
+    ...(origMeta?.selectionContext
+      ? [{ version: 1 as const, id: uid('selref'), type: 'selection_ref' as const, data: origMeta.selectionContext }]
+      : []),
+    { version: 1 as const, id: 'text_main', type: 'text' as const, data: { text: parsed.data.content } },
+  ];
+
+  db.prepare(`
+    INSERT INTO conversation_messages (
+      id, conversation_id, user_id, role, content, metadata, parts,
+      parent_message_id, branch_id, idempotency_key, created_at, status, finalized_at
+    ) VALUES (?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, 'sent', ?)
+  `).run(
+    newUserMsgId,
+    conv.id,
+    req.user!.id,
+    parsed.data.content,
+    JSON.stringify({ ...origMeta, editedFromMessageId: origMsg.id }),
+    JSON.stringify(userParts),
+    branchParentId,
+    branchId,
+    parsed.data.idempotencyKey ?? null,
+    ts,
+    ts,
+  );
+
+  const startSeq = getConversationLastSeq(conv.id, req.user!.id);
+  const { run } = createConversationRun({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    userMessageId: newUserMsgId,
+    assistantMessageId: newAssistantMsgId,
+    parentMessageId: newUserMsgId,
+    branchId,
+    idempotencyKey: parsed.data.idempotencyKey ?? null,
+  });
+
+  db.prepare(`
+    INSERT INTO conversation_messages (
+      id, conversation_id, user_id, role, content, metadata, structured_parts, parts,
+      parent_message_id, branch_id, run_id, created_at, status
+    ) VALUES (?, ?, ?, 'assistant', '', '{}'::jsonb, NULL, '[]'::jsonb, ?, ?, ?, ?, 'streaming')
+  `).run(newAssistantMsgId, conv.id, req.user!.id, newUserMsgId, branchId, run.id, now());
+
+  const responderType = req.headers['x-assistant-responder'];
+  const executeWork = async () =>
+    runAssistantTurn({
+      conv,
+      userId: req.user!.id,
+      content: parsed.data.content,
+      effectiveMode: normalizeProductionMode(origMeta?.composerMode || conv.active_composer_mode),
+      responderType,
+      attachments: Array.isArray(origMeta?.attachments) ? origMeta.attachments : [],
+      attachmentRoles: origMeta?.attachmentRoles || {},
+      attachmentRightsConfirmed: {},
+      selectionContext: origMeta?.selectionContext || undefined,
+      directionMode: origMeta?.directionMode || conv.direction_mode,
+      effectiveStyle: origMeta?.animationStyle || conv.selected_style_id || 'auto',
+      visualMode: origMeta?.visualMode || conv.visual_mode,
+      aspectRatio: origMeta?.aspectRatio || conv.aspect_ratio,
+      isEditing: Boolean(origMeta?.editingMode ?? conv.editing_mode),
+    });
+
+  const userMsg = parseMessageRow(db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(newUserMsgId));
+
+  if (parsed.data.stream) {
+    const placeholder = parseMessageRow(db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(newAssistantMsgId));
+    void executeStreamingRun({
+      conv,
+      userId: req.user!.id,
+      runId: run.id,
+      assistantMsgId: newAssistantMsgId,
+      parentMessageId: newUserMsgId,
+      branchId,
+      executeWork,
+      paceMs: process.env.NODE_ENV !== 'production' ? 8 : 8,
+    }).catch((err) => {
+      console.error('[messages] streaming run error (edit-resend):', scrubSecrets(String(err?.message || err)));
+    });
+    return res.status(202).json({
+      userMessage: userMsg,
+      assistantMessage: placeholder,
+      originalMessageId: origMsg.id,
+      runId: run.id,
+      branchId,
+      startSeq,
+    });
+  }
+
+  await executeStreamingRun({
+    conv,
+    userId: req.user!.id,
+    runId: run.id,
+    assistantMsgId: newAssistantMsgId,
+    parentMessageId: newUserMsgId,
+    branchId,
+    executeWork,
+    paceMs: 0,
+  });
+
+  const assistantMsg = parseMessageRow(db.prepare('SELECT * FROM conversation_messages WHERE id = ?').get(newAssistantMsgId));
+  return res.status(201).json({
+    userMessage: userMsg,
+    assistantMessage: assistantMsg,
+    originalMessageId: origMsg.id,
+    runId: run.id,
+    branchId,
+  });
 });
