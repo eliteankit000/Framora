@@ -100,7 +100,6 @@ interface ComposerProps {
   isEditingMode?: boolean;
   onToggleEditingMode?: (enabled: boolean) => void;
   variant?: 'sticky' | 'inline';
-  workspaceMinimal?: boolean;
 }
 
 const UPLOAD_LIMITS: Record<string, number> = {
@@ -183,12 +182,8 @@ export const Composer: React.FC<ComposerProps> = ({
   isEditingMode = false,
   onToggleEditingMode,
   variant = 'sticky',
-  workspaceMinimal = false,
 }) => {
   const [text, setText] = useState('');
-  const [workspaceRightsConfirmed, setWorkspaceRightsConfirmed] = useState(false);
-  const workspaceRightsConfirmedRef = useRef(false);
-  const workspaceFileInputRef = useRef<HTMLInputElement>(null);
   const [attachmentsByMode, setAttachmentsByMode] = useState<Record<ComposerMode, Attachment[]>>({
     create: [],
     edit: [],
@@ -416,18 +411,18 @@ export const Composer: React.FC<ComposerProps> = ({
     stylesCatalog.find((s) => s.id === 'auto') ||
     AUTO_STYLE;
 
-  // Auto-grow textarea height (default: 1-line 36px/44px up to 160px; workspaceMinimal: 2-line 48px up to 120px)
+  // Auto-grow textarea height (1-line 36px/44px up to 160px)
   const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
     const isMobileInput = typeof window !== 'undefined' && window.innerWidth < 640;
-    const minH = workspaceMinimal ? 48 : isMobileInput ? 44 : 36;
-    const maxH = workspaceMinimal ? 120 : 160;
+    const minH = isMobileInput ? 44 : 36;
+    const maxH = 160;
     const newHeight = Math.min(Math.max(el.scrollHeight, minH), maxH);
     el.style.height = `${newHeight}px`;
     el.style.overflowY = el.scrollHeight > maxH ? 'auto' : 'hidden';
-  }, [workspaceMinimal]);
+  }, []);
 
   useEffect(() => {
     syncTextareaHeight();
@@ -735,7 +730,7 @@ export const Composer: React.FC<ComposerProps> = ({
           .registerMedia(projectId, {
             assetId: asset.id,
             mediaRole: editRole,
-            rightsConfirmed: workspaceMinimal ? workspaceRightsConfirmedRef.current : false,
+            rightsConfirmed: false,
           })
           .catch(() => {});
         onEditMediaSynced?.();
@@ -985,7 +980,7 @@ export const Composer: React.FC<ComposerProps> = ({
         .registerMedia(projectId, {
           assetId: id,
           mediaRole: nextRole,
-          rightsConfirmed: workspaceMinimal ? workspaceRightsConfirmedRef.current : Boolean(target.rightsConfirmed),
+          rightsConfirmed: Boolean(target.rightsConfirmed),
         })
         .then(() => onEditMediaSynced?.())
         .catch(() => {});
@@ -1083,22 +1078,12 @@ export const Composer: React.FC<ComposerProps> = ({
   const isMediaAttachment = (a: Attachment) =>
     ['video', 'audio', 'image'].includes(a.type || '') ||
     ['broll', 'reference_video', 'voiceover', 'reference_image'].includes(a.kind || '');
-  const hasMediaAttachments = attachments.some(isMediaAttachment);
-  const workspaceRightsBlocked = Boolean(workspaceMinimal && hasMediaAttachments && !workspaceRightsConfirmed);
   const editRightsBlocked = Boolean(
-    !workspaceMinimal &&
-      activeUiMode === 'edit' &&
+    activeUiMode === 'edit' &&
       attachments.some((a) => isMediaAttachment(a) && !a.rightsConfirmed),
   );
   const hasReadyReRefs =
     activeUiMode === 'reverse_engineering' && stagedReRefs.some((r) => r.attachment.status === 'ready');
-
-  useEffect(() => {
-    if (attachments.length === 0 && workspaceRightsConfirmed) {
-      workspaceRightsConfirmedRef.current = false;
-      setWorkspaceRightsConfirmed(false);
-    }
-  }, [attachments.length, workspaceRightsConfirmed]);
 
   const noAuthorizedMode =
     !composerModesLoading &&
@@ -1111,7 +1096,6 @@ export const Composer: React.FC<ComposerProps> = ({
     isStreaming ||
     hasUploading ||
     hasProcessing ||
-    workspaceRightsBlocked ||
     editRightsBlocked ||
     (legacyInlineEditActive
       ? !sourceVideoAttachment || !text.trim()
@@ -1122,7 +1106,6 @@ export const Composer: React.FC<ComposerProps> = ({
     if (isStreaming) return 'Production assistant is responding';
     if (hasUploading) return 'Waiting for uploads to finish';
     if (hasProcessing) return 'Validating media attachments (Checking...)';
-    if (workspaceRightsBlocked) return 'Confirm "I own or have rights to this media" before sending';
     if (editRightsBlocked) return 'Confirm usage rights for each attached media item before sending';
     if (legacyInlineEditActive && !sourceVideoAttachment) return 'Attach a video to edit before submitting';
     if (legacyInlineEditActive && !text.trim()) return 'Describe what changes you want to apply';
@@ -1160,10 +1143,8 @@ export const Composer: React.FC<ComposerProps> = ({
           submitMode === 'reverse_engineering' && att.reRole
             ? att.reRole
             : att.editRole || defaultEditRoleForKind(att.kind || 'other');
-        if (submitMode === 'create' || submitMode === 'edit' || workspaceMinimal) {
-          attachmentRightsConfirmed[att.id] = workspaceMinimal
-            ? Boolean(workspaceRightsConfirmed || att.rightsConfirmed)
-            : Boolean(att.rightsConfirmed);
+        if (submitMode === 'create' || submitMode === 'edit') {
+          attachmentRightsConfirmed[att.id] = Boolean(att.rightsConfirmed);
         }
       }
     }
@@ -1180,14 +1161,12 @@ export const Composer: React.FC<ComposerProps> = ({
         composerMode: composerModeRef.current,
         attachmentRoles,
         attachmentRightsConfirmed:
-          submitMode === 'create' || submitMode === 'edit' || workspaceMinimal ? attachmentRightsConfirmed : undefined,
+          submitMode === 'create' || submitMode === 'edit' ? attachmentRightsConfirmed : undefined,
         modelId: selectedModel?.id,
       },
     );
 
     setText('');
-    workspaceRightsConfirmedRef.current = false;
-    setWorkspaceRightsConfirmed(false);
     setAttachmentsForMode(submitMode, []);
     setEditUploadPanelOpen(false);
     setSlashMenuMode(null);
@@ -1233,14 +1212,12 @@ export const Composer: React.FC<ComposerProps> = ({
     <div
       data-testid="composer-sticky-container"
       className={
-        workspaceMinimal
-          ? 'relative z-[var(--z-composer,10)] w-full p-0 m-0 bg-[var(--cc-page)] select-none box-border'
-          : variant === 'inline'
-            ? 'relative z-[var(--z-composer,10)] w-full px-3 sm:px-6 select-none'
-            : 'sticky bottom-0 z-[var(--z-composer,10)] w-full px-3 sm:px-6 pt-1 pb-[max(8px,env(safe-area-inset-bottom))] bg-[var(--cc-page)] select-none'
+        variant === 'inline'
+          ? 'relative z-[var(--z-composer,10)] w-full px-3 sm:px-6 select-none'
+          : 'sticky bottom-0 z-[var(--z-composer,10)] w-full px-3 sm:px-6 pt-1 pb-[max(8px,env(safe-area-inset-bottom))] bg-[var(--cc-page)] select-none'
       }
     >
-      <div className={workspaceMinimal ? 'relative w-full' : 'relative w-full max-w-[680px] mx-auto'}>
+      <div className="relative w-full max-w-[680px] mx-auto">
         {/* Floating Slash/Mention picker */}
         {slashMenuMode && (
           <SlashMenu
@@ -1255,26 +1232,17 @@ export const Composer: React.FC<ComposerProps> = ({
 
         {/* Outer Composer Card */}
         <div
-          data-has-text={workspaceMinimal && text.trim().length > 0 ? 'true' : 'false'}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
           onPaste={handlePaste}
-          className={
-            workspaceMinimal
-              ? `relative overflow-visible w-full box-border rounded-[var(--radius-sm,9px)] border composer-card composer-card--workspace-minimal p-2 flex flex-col gap-1.5 transition-[border-color,box-shadow] motion-reduce:transition-none ${
-                  isDragging
-                    ? 'border-dashed !border-[var(--cc-accent)] bg-[var(--cc-sidebar)]/80'
-                    : ''
-                }`
-              : `relative overflow-visible w-full rounded-media border composer-card p-[10px] flex flex-col gap-[6px] transition-all duration-200 shadow-sm ${
-                  isStreaming ? 'composer-generating' : ''
-                } ${
-                  isDragging
-                    ? 'border-dashed border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)]/80'
-                    : 'border-[var(--cc-border)] bg-[var(--cc-card)]'
-                }`
-          }
+          className={`relative overflow-visible w-full rounded-media border composer-card p-[10px] flex flex-col gap-[6px] transition-all duration-200 shadow-sm ${
+            isStreaming ? 'composer-generating' : ''
+          } ${
+            isDragging
+              ? 'border-dashed border-[var(--cc-border-strong)] bg-[var(--cc-sidebar)]/80'
+              : 'border-[var(--cc-border)] bg-[var(--cc-card)]'
+          }`}
         >
           {/* Drag and Drop Overlay */}
           {isDragging && (
@@ -1368,17 +1336,12 @@ export const Composer: React.FC<ComposerProps> = ({
                       </span>
                     ) : (
                       <>
-                        {att.size && workspaceMinimal && (
-                          <span className="text-[10px] text-[var(--cc-muted)] font-mono">
-                            {att.size}
-                          </span>
-                        )}
                         {att.duration && (
                           <span className="text-[10px] text-[var(--cc-muted)] font-mono">
                             ({att.duration})
                           </span>
                         )}
-                        {!workspaceMinimal && activeUiMode === 'reverse_engineering' && (
+                        {activeUiMode === 'reverse_engineering' && (
                           <select
                             data-testid="attachment-re-role-select"
                             aria-label={`Reference role for ${att.name}`}
@@ -1400,9 +1363,8 @@ export const Composer: React.FC<ComposerProps> = ({
                             <option value="camera">role: camera</option>
                           </select>
                         )}
-                        {!workspaceMinimal &&
-                          (activeUiMode === 'create' ||
-                            (activeUiMode === 'edit' && isMediaAttachment(att))) && (
+                        {(activeUiMode === 'create' ||
+                          (activeUiMode === 'edit' && isMediaAttachment(att))) && (
                           <button
                             type="button"
                             data-testid="attachment-rights-toggle"
@@ -1476,46 +1438,6 @@ export const Composer: React.FC<ComposerProps> = ({
                     </button>
                   </div>
                 ))}
-
-                {/* Single required rights confirmation when media attached in workspace minimal mode */}
-                {workspaceMinimal && hasMediaAttachments && (
-                  <label className="w-full inline-flex items-center gap-1.5 pt-1 text-[11px] text-[var(--cc-text)] cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      data-testid="ew-composer-rights-checkbox"
-                      checked={workspaceRightsConfirmed}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        workspaceRightsConfirmedRef.current = checked;
-                        setWorkspaceRightsConfirmed(checked);
-                        const isMediaItem = (item: Attachment) =>
-                          ['video', 'audio', 'image'].includes(item.type || '') ||
-                          ['broll', 'reference_video', 'voiceover', 'reference_image'].includes(item.kind || '');
-                        setAttachments((prev) =>
-                          prev.map((item) =>
-                            isMediaItem(item) ? { ...item, rightsConfirmed: checked } : item,
-                          ),
-                        );
-                        if (activeModeKeyRef.current === 'edit' && resolvedEditAccess.authorized && projectId) {
-                          const syncedIds = attachments
-                            .filter((item) => isMediaItem(item) && item.id && !item.id.startsWith('up-'))
-                            .map((item) => item.id);
-                          if (syncedIds.length > 0) {
-                            Promise.all(
-                              syncedIds.map((id) =>
-                                editStudioApi
-                                  .updateMedia(projectId, id, { rightsConfirmed: checked })
-                                  .catch(() => {}),
-                              ),
-                            ).then(() => onEditMediaSynced?.());
-                          }
-                        }
-                      }}
-                      className="accent-[var(--cc-accent)]"
-                    />
-                    <span>I own or have rights to this media</span>
-                  </label>
-                )}
               </div>
             )}
 
@@ -1528,18 +1450,13 @@ export const Composer: React.FC<ComposerProps> = ({
               onChange={handleTextChange}
               onKeyDown={handleKeyDown}
               placeholder={composerPlaceholder}
-              rows={workspaceMinimal ? 2 : 1}
-              className={
-                workspaceMinimal
-                  ? 'composer-textarea-input block w-full bg-transparent resize-none border-none focus:outline-none text-[16px] md:text-[14px] leading-[20px] py-1 px-0.5 text-[var(--cc-text)] caret-[var(--cc-accent)] placeholder-[var(--cc-muted)] claude-scroll'
-                  : 'composer-textarea-input block w-full bg-transparent resize-none border-none focus:outline-none text-[14px] leading-[20px] py-[8px] px-0.5 text-[var(--cc-text)] placeholder-[var(--cc-muted)] claude-scroll'
-              }
-              style={{ minHeight: workspaceMinimal ? '48px' : '36px', maxHeight: workspaceMinimal ? '120px' : '160px' }}
+              rows={1}
+              className="composer-textarea-input block w-full bg-transparent resize-none border-none focus:outline-none text-[14px] leading-[20px] py-[8px] px-0.5 text-[var(--cc-text)] placeholder-[var(--cc-muted)] claude-scroll"
+              style={{ minHeight: '36px', maxHeight: '160px' }}
             />
 
-            {/* Categorized Media Role Tray (hidden in minimal workspace variant; roles inferred automatically) */}
-            {!workspaceMinimal &&
-              activeUiMode === 'edit' &&
+            {/* Categorized Media Role Tray */}
+            {activeUiMode === 'edit' &&
               resolvedEditAccess.authorized &&
               (editUploadPanelOpen ||
                 attachments.some(
@@ -1617,83 +1534,7 @@ export const Composer: React.FC<ComposerProps> = ({
             className="hidden"
           />
 
-          {/* Hidden unified file picker for minimal workspace variant */}
-          {workspaceMinimal && (
-            <input
-              type="file"
-              data-testid="composer-workspace-file-input"
-              ref={workspaceFileInputRef}
-              multiple
-              accept="video/*,audio/*,image/*,.mp4,.mov,.webm,.mp3,.wav,.aac,.m4a,.jpg,.jpeg,.png,.webp,.txt,.md,.srt,.vtt"
-              onChange={(e) => {
-                if (e.target.files) handleFilesSelected(e.target.files);
-                e.target.value = '';
-              }}
-              className="hidden"
-            />
-          )}
-
           {/* Zone C: Bottom Toolbar */}
-          {workspaceMinimal ? (
-            <div
-              data-testid="composer-bottom-toolbar"
-              className="flex items-center justify-between gap-2 min-h-[30px]"
-            >
-              <span aria-live="polite" aria-atomic="true" className="sr-only">
-                {isStreaming
-                  ? 'Sending message'
-                  : workspaceRightsBlocked
-                    ? 'Confirm media ownership or rights before sending'
-                    : hasUploading
-                      ? 'Uploading attachments'
-                      : attachments.some((a) => a.status === 'error')
-                        ? 'Attachment upload failed'
-                        : ''}
-              </span>
-              <button
-                type="button"
-                data-testid="composer-attach-btn"
-                onClick={() => workspaceFileInputRef.current?.click()}
-                title="Attach media or script"
-                aria-label="Attach media or script"
-                className="min-h-[44px] min-w-[44px] md:min-h-[30px] md:min-w-[30px] md:h-[30px] md:w-[30px] inline-flex items-center justify-center rounded-[var(--radius-sm,9px)] border border-[var(--cc-subtle)] bg-[var(--cc-card)] text-[var(--cc-text)] hover:bg-[var(--cc-sidebar)] hover:border-[var(--cc-text)]/70 active:scale-95 transition-colors motion-reduce:transition-none motion-reduce:active:scale-100 shrink-0 cursor-pointer"
-              >
-                <Plus size={15} strokeWidth={1.75} aria-hidden="true" />
-              </button>
-
-              {isStreaming ? (
-                <button
-                  type="button"
-                  onClick={onStopStreaming}
-                  aria-label="Stop generation"
-                  title="Stop generation (Esc)"
-                  className="min-h-[44px] min-w-[44px] md:min-h-[30px] md:min-w-[30px] md:h-[30px] md:w-[30px] rounded-[var(--radius-sm,9px)] flex items-center justify-center bg-rose-500 hover:bg-rose-600 active:scale-95 text-white border border-rose-400 shadow-xs shrink-0 cursor-pointer motion-reduce:active:scale-100"
-                >
-                  <Square size={11} strokeWidth={2} fill="currentColor" aria-hidden="true" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  data-testid="composer-submit-btn"
-                  data-send-state={isSendDisabled ? 'disabled' : 'enabled'}
-                  onClick={handleSubmit}
-                  disabled={isSendDisabled}
-                  aria-label={isSendDisabled ? getSendDisabledTooltip() : 'Send message'}
-                  title={getSendDisabledTooltip()}
-                  className={`min-h-[44px] min-w-[44px] md:min-h-[30px] md:min-w-[30px] md:h-[30px] md:w-[30px] rounded-[var(--radius-sm,9px)] border flex items-center justify-center shrink-0 transition-colors motion-reduce:transition-none ${
-                    isSendDisabled
-                      ? 'text-[var(--cc-muted)] border-[var(--cc-subtle)]/60 cursor-not-allowed'
-                      : 'text-[#111111] border-[var(--cc-accent)] hover:brightness-110 active:scale-95 motion-reduce:active:scale-100 shadow-xs cursor-pointer'
-                  }`}
-                  style={{
-                    backgroundColor: isSendDisabled ? 'var(--cc-border-strong)' : 'var(--cc-accent)',
-                  }}
-                >
-                  <ArrowUp size={14} strokeWidth={2.25} aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          ) : (
           <div
             data-testid="composer-bottom-toolbar"
             className="composer-toolbar flex items-center gap-[6px] min-h-[30px] text-[12.5px]"
@@ -1886,7 +1727,6 @@ export const Composer: React.FC<ComposerProps> = ({
               )}
             </div>
           </div>
-          )}
 
           {/* 1. Attach Menu Portal */}
           <ComposerPortal

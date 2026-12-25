@@ -422,12 +422,6 @@ html[data-theme="light"],
   box-shadow: 0 0 0 1.5px var(--cc-border-strong);
 }
 
-.claude-shell-root .composer-card.composer-card--workspace-minimal button:focus-visible {
-  outline: 2px solid var(--cc-accent);
-  outline-offset: 2px;
-  box-shadow: none;
-}
-
 .claude-shell-root .composer-card textarea:focus-visible,
 .claude-shell-root .composer-inner-box textarea:focus-visible {
   outline: none;
@@ -686,27 +680,6 @@ html[data-theme="light"],
 .claude-theme-light .composer-card:focus-within {
   border-color: rgba(0, 0, 0, 0.18);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06);
-}
-
-/* Workspace-minimal Composer variant ONLY: high-visibility matte surface, >=3:1 border contrast, small radius, orange focus/active ring */
-.composer-card.composer-card--workspace-minimal {
-  box-sizing: border-box;
-  background-color: var(--cc-card-hover);
-  border: 1px solid var(--cc-subtle);
-  border-radius: var(--radius-sm, 9px);
-  box-shadow: none;
-}
-
-.composer-card.composer-card--workspace-minimal:focus-within,
-.composer-card.composer-card--workspace-minimal[data-has-text="true"] {
-  border-color: var(--cc-accent);
-  box-shadow: inset 0 0 0 2px var(--cc-accent-glow);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .composer-card.composer-card--workspace-minimal {
-    transition: none;
-  }
 }
 
 .composer-generating {
