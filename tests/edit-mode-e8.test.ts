@@ -107,16 +107,16 @@ await runCase('server and client allowlists include all E8 timeline/proposal act
 });
 
 await runCase('classifyEditPrompt routes post-render natural-language edits and timeline selection to selective_timeline_edit', () => {
-  const opening = classifyEditPrompt('Tighten the opening 5 seconds and add crossfade', false);
+  const opening = classifyEditPrompt('Tighten the opening 5 seconds and add crossfade');
   assert.ok(opening.intents.includes('selective_timeline_edit'));
 
-  const ending = classifyEditPrompt('Slow down the ending by 20%', false);
+  const ending = classifyEditPrompt('Slow down the ending by 20%');
   assert.ok(ending.intents.includes('selective_timeline_edit'));
 
-  const around = classifyEditPrompt('Around 0:06 zoom in subtly', false);
+  const around = classifyEditPrompt('Around 0:06 zoom in subtly');
   assert.ok(around.intents.includes('selective_timeline_edit'));
 
-  const selected = classifyEditPrompt('Make this look punchier', true);
+  const selected = classifyEditPrompt('Make this look punchier', { clipIds: ['sh_1'] });
   assert.ok(selected.intents.includes('selective_timeline_edit'));
 });
 

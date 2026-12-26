@@ -1,6 +1,6 @@
 import { ALLOWED_ARTIFACT_ACTION_IDS, type AllowedArtifactActionId } from './schema';
 
-export type GenerativeActionParams = Record<string, string | number | boolean | null>;
+export type GenerativeActionParams = Record<string, string | number | boolean | null | string[]>;
 
 export interface GenerativeActionHandlers {
   onAttachReferenceMedia?: (params?: GenerativeActionParams) => Promise<void> | void;

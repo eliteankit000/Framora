@@ -151,7 +151,7 @@ async function callApi(
 }
 
 // Multipart helper for file upload
-function createMultipartZip(fieldName: string, filename: string, zipBuf: Buffer): { buffer: Buffer; contentType: string } {
+function createMultipartZip(fieldName: string, filename: string, zipBuf: Buffer): { buffer: Uint8Array<ArrayBuffer>; contentType: string } {
   const boundary = '----FramoraTestBoundary' + Math.random().toString(36).slice(2);
   const header = Buffer.from(
     `--${boundary}\r\nContent-Disposition: form-data; name="${fieldName}"; filename="${filename}"\r\nContent-Type: application/zip\r\n\r\n`,
@@ -159,7 +159,7 @@ function createMultipartZip(fieldName: string, filename: string, zipBuf: Buffer)
   );
   const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
   return {
-    buffer: Buffer.concat([header, zipBuf, footer]),
+    buffer: new Uint8Array(Buffer.concat([header, zipBuf, footer])),
     contentType: `multipart/form-data; boundary=${boundary}`,
   };
 }

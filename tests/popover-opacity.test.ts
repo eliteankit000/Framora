@@ -64,6 +64,7 @@ async function run() {
 
     // Inspect the style panel
     const panel = await page.waitForSelector('div[aria-label="Animation style catalog"]', { timeout: 4000 });
+    if (!panel) throw new Error('Style panel not found');
     check('Animation style panel opens into DOM via portal', Boolean(panel));
 
     const darkPanelStyles = await page.evaluate((el) => {

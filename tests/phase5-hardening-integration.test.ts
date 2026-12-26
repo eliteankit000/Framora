@@ -104,8 +104,8 @@ test('Phase 5 hardening integration: reverse-cursor compound keyset pagination, 
     let firstPageLastId = '';
 
     while (true) {
-      const qs = cursor ? `?limit=200&cursor=${encodeURIComponent(cursor)}` : '?limit=200';
-      const r = await fetch(`${baseUrl}/api/conversations/${convId}/messages${qs}`, {
+      const qs: string = cursor ? `?limit=200&cursor=${encodeURIComponent(cursor)}` : '?limit=200';
+      const r: Response = await fetch(`${baseUrl}/api/conversations/${convId}/messages${qs}`, {
         headers: { Cookie: user.cookie },
       });
       assert.equal(r.status, 200);
