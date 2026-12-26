@@ -1,0 +1,64 @@
+name: FRAMORA Desktop CI (Windows x64)
+
+on:
+  push:
+    branches: [main, chore/remove-edit-workspace]
+    paths:
+      - 'src-tauri/**'
+      - 'src/**'
+      - 'index.html'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/desktop-ci.yml'
+  pull_request:
+    paths:
+      - 'src-tauri/**'
+      - 'src/**'
+      - 'index.html'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/desktop-ci.yml'
+  workflow_dispatch:
+
+jobs:
+  windows-tauri-unsigned:
+    name: Build & Test Tauri v2 Shell (Unsigned NSIS)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.92.0'
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - run: npm ci
+      - run: npm run design:check
+      - run: npx tsc --noEmit -p tsconfig.json
+      - run: npm run build
+
+      - name: Rust unit tests & lint
+        working-directory: src-tauri
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build unsigned Windows NSIS installer (per-user, no admin)
+        run: npx @tauri-apps/cli@2.13.1 build --bundles nsis
+
+      - name: Upload unsigned installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: framora-windows-x64-nsis-unsigned
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error

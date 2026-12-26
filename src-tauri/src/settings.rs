@@ -1,0 +1,90 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use url::Url;
+
+pub const DEFAULT_CLOUD_API_ORIGIN: &str = "https://api.framora.app";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSettings {
+    pub schema_version: u32,
+    pub cloud_api_origin: String,
+    pub telemetry_opt_in: bool,
+    pub crash_reports_opt_in: bool,
+    pub byok_enabled: bool,
+    pub advanced_tools_enabled: bool,
+    pub auto_check_updates: bool,
+    pub update_channel: String,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            cloud_api_origin: DEFAULT_CLOUD_API_ORIGIN.to_string(),
+            telemetry_opt_in: false,
+            crash_reports_opt_in: false,
+            byok_enabled: false,
+            advanced_tools_enabled: false,
+            auto_check_updates: true,
+            update_channel: "stable".to_string(),
+        }
+    }
+}
+
+pub fn validate_settings(next: &DesktopSettings) -> Result<(), String> {
+    if next.schema_version != 1 {
+        return Err("Unsupported settings schema version".to_string());
+    }
+    let parsed = Url::parse(&next.cloud_api_origin)
+        .map_err(|_| "cloudApiOrigin must be a valid URL".to_string())?;
+    let host = parsed.host_str().unwrap_or_default();
+    let is_local_dev = matches!(host, "127.0.0.1" | "localhost");
+    if parsed.scheme() != "https" && !(cfg!(debug_assertions) && is_local_dev && parsed.scheme() == "http") {
+        return Err("cloudApiOrigin must use HTTPS in production builds".to_string());
+    }
+    if !matches!(next.update_channel.as_str(), "stable" | "beta") {
+        return Err("updateChannel must be 'stable' or 'beta'".to_string());
+    }
+    Ok(())
+}
+
+pub fn load_settings(path: &Path) -> DesktopSettings {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return DesktopSettings::default();
+    };
+    match serde_json::from_str::<DesktopSettings>(&raw) {
+        Ok(s) if validate_settings(&s).is_ok() => s,
+        _ => DesktopSettings::default(),
+    }
+}
+
+pub fn save_settings_atomic(path: &Path, settings: &DesktopSettings) -> Result<(), String> {
+    validate_settings(settings)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create settings directory: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let encoded = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+    std::fs::write(&tmp, encoded).map_err(|e| format!("Failed to write temp settings: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("Failed to commit settings atomically: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_https_and_bad_channel() {
+        let mut s = DesktopSettings::default();
+        s.cloud_api_origin = "http://evil.example".to_string();
+        assert!(validate_settings(&s).is_err());
+        s.cloud_api_origin = DEFAULT_CLOUD_API_ORIGIN.to_string();
+        s.update_channel = "nightly".to_string();
+        assert!(validate_settings(&s).is_err());
+        s.update_channel = "stable".to_string();
+        assert!(validate_settings(&s).is_ok());
+    }
+}

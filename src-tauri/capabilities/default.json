@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-window-minimal",
+  "description": "Least-privilege capability for the main FRAMORA desktop window. Exposes zero fs, shell, process, http, or opener plugin permissions directly to the webview; all privileged actions pass through validated Rust commands.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
