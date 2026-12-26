@@ -257,6 +257,47 @@ def main() -> None:
                 "-movflags", "+faststart", "-shortest", str(out_mp4),
             ]
             require_audio = True
+        elif mode == "image_sequence":
+            seq_dir = safe_path(scratch_dir, str(inputs.get("framesDir") or "frames"))
+            pattern = str(inputs.get("pattern") or "frame_%05d.png")
+            if "/" in pattern or "\\" in pattern or ".." in pattern or ":" in pattern:
+                raise ValueError(f"Unsafe sequence pattern rejected: {pattern}")
+            src_fps = max(1.0, float(inputs.get("sourceFps") or fps))
+            frame_count = int(inputs.get("frameCount") or 0)
+            if frame_count <= 0:
+                frame_count = len(list(seq_dir.glob("*.png")))
+            if frame_count <= 0:
+                raise ValueError("No PNG frames found in image_sequence framesDir")
+            expected_dur = frame_count / src_fps
+            audio_rel = inputs.get("audioFile")
+            if audio_rel:
+                audio_input = ["-i", str(safe_path(scratch_dir, audio_rel))]
+            else:
+                audio_input = [
+                    "-f", "lavfi",
+                    "-i", f"sine=frequency=440:sample_rate={profile['audioSampleRate']}:duration={expected_dur:.3f}",
+                ]
+            af = f"loudnorm=I={profile['targetLufs']}:TP={profile['maxTruePeakDbtp']}:LRA=11,aresample={profile['audioSampleRate']}"
+            cmd = [
+                ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-framerate", f"{src_fps:.3f}",
+                "-start_number", "0",
+                "-i", str(seq_dir / pattern),
+                *audio_input,
+                "-t", f"{expected_dur:.3f}",
+                "-vf", vf,
+                "-af", af,
+                "-c:v", encoder_info["selected"],
+                "-pix_fmt", profile["pixFmt"],
+                "-color_range", profile["colorRange"],
+                "-b:v", f"{profile['videoBitrateKbps']}k",
+                "-c:a", "aac", "-ac", str(profile["audioChannels"]), "-ar", str(profile["audioSampleRate"]),
+                "-b:a", f"{profile['audioBitrateKbps']}k",
+                "-movflags", "+faststart",
+                "-shortest",
+                str(out_mp4),
+            ]
+            require_audio = True
         else:
             shots = inputs.get("shots") or []
             if not shots:

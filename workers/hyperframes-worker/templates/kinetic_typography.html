@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>FRAMORA Kinetic Typography</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 540px;
+      height: 960px;
+      overflow: hidden;
+      background: #080808;
+      color: #F5F5F5;
+      font-family: "Segoe UI", Arial, sans-serif;
+    }
+    #stage {
+      position: relative;
+      width: 540px;
+      height: 960px;
+      background: #080808;
+      padding: 56px 44px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .grid-accent {
+      position: absolute;
+      top: 120px;
+      right: -80px;
+      width: 300px;
+      height: 300px;
+      border-radius: 50%;
+      border: 2px solid #D97757;
+      opacity: 0.35;
+    }
+    .kicker {
+      font-family: Consolas, monospace;
+      font-size: 16px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: #D97757;
+    }
+    .headline-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .word {
+      font-size: 62px;
+      font-weight: 800;
+      line-height: 1.02;
+      letter-spacing: -0.03em;
+      will-change: transform, opacity;
+    }
+    .word.accent { color: #D97757; }
+    .bar-track {
+      width: 100%;
+      height: 4px;
+      background: #292929;
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: #D97757;
+    }
+    .footer {
+      font-family: Consolas, monospace;
+      font-size: 14px;
+      color: #A1A1AA;
+      display: flex;
+      justify-content: space-between;
+      margin-top: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage" data-composition-id="kinetic-typography-demo" data-width="540" data-height="960" data-duration="1.5">
+    <div class="grid-accent" id="ring"></div>
+    <div class="kicker" id="kicker">FRAMORA · HYPERFRAMES</div>
+    <div class="headline-wrap">
+      <div class="word" id="w1">Where</div>
+      <div class="word" id="w2">ideas</div>
+      <div class="word accent" id="w3">become</div>
+      <div class="word accent" id="w4">motion.</div>
+    </div>
+    <div>
+      <div class="bar-track"><div class="bar-fill" id="progressBar"></div></div>
+      <div class="footer">
+        <span>9:16 · Deterministic</span>
+        <span id="timecode">00:00.00</span>
+      </div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var words = ['w1', 'w2', 'w3', 'w4'].map(function (id) { return document.getElementById(id); });
+      var ring = document.getElementById('ring');
+      var bar = document.getElementById('progressBar');
+      var tc = document.getElementById('timecode');
+      var total = 1.5;
+
+      function easeOutCubic(t) {
+        return 1 - Math.pow(1 - t, 3);
+      }
+
+      function clamp(v, min, max) {
+        return Math.max(min, Math.min(max, v));
+      }
+
+      window.__HF_SEEK_TO__ = function (timeSec) {
+        var t = clamp(Number(timeSec) || 0, 0, total);
+        var p = t / total;
+
+        for (var i = 0; i < words.length; i++) {
+          var start = i * 0.16;
+          var local = clamp((t - start) / 0.42, 0, 1);
+          var e = easeOutCubic(local);
+          var ty = (1 - e) * 34;
+          words[i].style.opacity = e.toFixed(4);
+          words[i].style.transform = 'translateY(' + ty.toFixed(2) + 'px)';
+        }
+
+        ring.style.transform = 'translateY(' + (Math.sin(p * Math.PI * 2) * 18).toFixed(2) + 'px)';
+        bar.style.width = (p * 100).toFixed(2) + '%';
+        tc.textContent = '00:' + t.toFixed(2).padStart(5, '0');
+      };
+
+      window.__HF_SEEK_TO__(0);
+    })();
+  </script>
+</body>
+</html>
