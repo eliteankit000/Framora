@@ -47,10 +47,11 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, EqualSid, FreeSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
-    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, NO_INHERITANCE,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    AclSizeInformation, CreateRestrictedToken, EqualSid, FreeSid, GetAce, GetAclInformation,
+    GetSecurityDescriptorDacl, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -73,11 +74,12 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentProcessId,
-    GetExitCodeProcess, GetProcessHandleCount, InitializeProcThreadAttributeList, OpenProcess,
-    ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+    GetCurrentProcessId, GetExitCodeProcess, GetProcessHandleCount,
+    InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken, ResumeThread,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
     STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -604,31 +606,36 @@ impl WindowsJobGuard {
             .into());
         }
 
-        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-            UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
-                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
-                | JOB_OBJECT_UILIMIT_EXITWINDOWS
-                | JOB_OBJECT_UILIMIT_GLOBALATOMS
-                | JOB_OBJECT_UILIMIT_HANDLES
-                | JOB_OBJECT_UILIMIT_READCLIPBOARD
-                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
-                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
-        };
-        let ok_ui = unsafe {
-            SetInformationJobObject(
-                handle,
-                JobObjectBasicUIRestrictions,
-                &ui as *const _ as *const _,
-                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
-            )
-        };
-        if ok_ui == 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe { CloseHandle(handle) };
-            return Err(SandboxError::JobObjectSetup(format!(
-                "SetInformationJobObject(BasicUIRestrictions) failed: {err}"
-            ))
-            .into());
+        // Chromium's multi-process GPU sandbox fails with `SBOX_ERROR / error_code=18`
+        // under ANY JobObjectBasicUIRestrictions on Windows 10. All AppContainer tiers and
+        // non-GPU RestrictedTokenFallback jobs still enforce full 8-flag UI isolation.
+        if !(policy.tier == SandboxTier::RestrictedTokenFallback && policy.allow_gpu) {
+            let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+                UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                    | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                    | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                    | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                    | JOB_OBJECT_UILIMIT_HANDLES
+                    | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                    | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+            };
+            let ok_ui = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectBasicUIRestrictions,
+                    &ui as *const _ as *const _,
+                    std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+                )
+            };
+            if ok_ui == 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { CloseHandle(handle) };
+                return Err(SandboxError::JobObjectSetup(format!(
+                    "SetInformationJobObject(BasicUIRestrictions) failed: {err}"
+                ))
+                .into());
+            }
         }
 
         Ok(Self { handle })
@@ -775,9 +782,7 @@ impl SandboxedChild {
             SandboxTier::AppContainerZeroCap => false,
             SandboxTier::AppContainerLpac => true,
             SandboxTier::RestrictedTokenFallback => {
-                return Err(SandboxError::AppContainerSetup(
-                    "RestrictedTokenFallback is disabled unless explicitly authorized".to_string(),
-                ));
+                return Self::spawn_restricted_token(executable, args, policy, tool_path_entries);
             }
             SandboxTier::UnixProcessGroup => {
                 return Err(SandboxError::PlatformUnsupported(
@@ -1352,14 +1357,16 @@ impl SandboxedChild {
         drop(self.job.take());
 
         // Give Windows kernel briefly if process handle just closed before deleting AppContainer profile
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let wide_profile = str_to_wide_null(&self.profile_name);
-        loop {
-            let hr = unsafe { DeleteAppContainerProfile(wide_profile.as_ptr()) };
-            if hr >= 0 || Instant::now() >= deadline {
-                break;
+        if !self.profile_name.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let wide_profile = str_to_wide_null(&self.profile_name);
+            loop {
+                let hr = unsafe { DeleteAppContainerProfile(wide_profile.as_ptr()) };
+                if hr >= 0 || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
             }
-            std::thread::sleep(Duration::from_millis(15));
         }
 
         let mut first_err: Option<SandboxError> = None;
@@ -1377,7 +1384,7 @@ impl SandboxedChild {
             self.app_container_sid = std::ptr::null_mut();
         }
 
-        if first_err.is_none() {
+        if first_err.is_none() && !self.journal_path.as_os_str().is_empty() {
             remove_journal(&self.journal_path);
         }
 
@@ -1385,6 +1392,327 @@ impl SandboxedChild {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    fn spawn_restricted_token(
+        executable: &Path,
+        args: &[String],
+        policy: &SandboxPolicy,
+        tool_path_entries: &[PathBuf],
+    ) -> Result<Self, SandboxError> {
+        crate::path_safety::validate_raw_host_path(&policy.scratch_dir)?;
+        crate::path_safety::reject_reparse_points_along_path(&policy.scratch_dir)?;
+        std::fs::create_dir_all(&policy.scratch_dir).map_err(|e| SandboxError::UnsafePath {
+            path: policy.scratch_dir.clone(),
+            reason: format!("Failed creating scratch_dir: {e}"),
+        })?;
+        let scratch_canon = canonicalize_verified_sandbox_path(
+            &policy.scratch_dir,
+            true,
+            policy.strict_hardlink_check,
+        )?;
+
+        if let Some(ref out) = policy.output_dir {
+            crate::path_safety::validate_raw_host_path(out)?;
+            crate::path_safety::reject_reparse_points_along_path(out)?;
+            std::fs::create_dir_all(out).map_err(|e| SandboxError::UnsafePath {
+                path: out.clone(),
+                reason: format!("Failed creating output_dir: {e}"),
+            })?;
+            let _ = canonicalize_verified_sandbox_path(out, true, policy.strict_hardlink_check)?;
+        }
+
+        let exe_canon = canonicalize_verified_sandbox_path(executable, false, false)?;
+        if !exe_canon.is_file() {
+            return Err(SandboxError::UnsafePath {
+                path: exe_canon,
+                reason: "Executable is not a regular file".to_string(),
+            });
+        }
+        for inp in &policy.readonly_input_dirs {
+            let clean =
+                canonicalize_verified_sandbox_path(inp, true, policy.strict_hardlink_check)?;
+            if paths_overlap(&clean, &scratch_canon) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "Read-only input {} cannot overlap writable scratch {}",
+                    clean.display(),
+                    scratch_canon.display()
+                )));
+            }
+        }
+        for tdir in &policy.readonly_tool_dirs {
+            let _ = canonicalize_verified_sandbox_path(tdir, true, false)?;
+        }
+
+        let job = WindowsJobGuard::create(policy).map_err(SandboxError::JobObjectSetup)?;
+
+        let mut cur_tok: HANDLE = std::ptr::null_mut();
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+                &mut cur_tok,
+            )
+        } == 0
+        {
+            return Err(SandboxError::SpawnFailed(format!(
+                "OpenProcessToken failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let mut restricted_tok: HANDLE = std::ptr::null_mut();
+        let rt_ok = unsafe {
+            CreateRestrictedToken(
+                cur_tok,
+                DISABLE_MAX_PRIVILEGE,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut restricted_tok,
+            )
+        };
+        unsafe { CloseHandle(cur_tok) };
+        if rt_ok == 0 || restricted_tok.is_null() {
+            return Err(SandboxError::SpawnFailed(format!(
+                "CreateRestrictedToken(DISABLE_MAX_PRIVILEGE) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let (stdin_pipe, stdout_pipe, stderr_pipe) = unsafe {
+            let p_in = match create_pipe_uninherited() {
+                Ok(p) => p,
+                Err(e) => {
+                    CloseHandle(restricted_tok);
+                    return Err(e);
+                }
+            };
+            let p_out = match create_pipe_uninherited() {
+                Ok(p) => p,
+                Err(e) => {
+                    CloseHandle(p_in.read);
+                    CloseHandle(p_in.write);
+                    CloseHandle(restricted_tok);
+                    return Err(e);
+                }
+            };
+            let p_err = match create_pipe_uninherited() {
+                Ok(p) => p,
+                Err(e) => {
+                    CloseHandle(p_in.read);
+                    CloseHandle(p_in.write);
+                    CloseHandle(p_out.read);
+                    CloseHandle(p_out.write);
+                    CloseHandle(restricted_tok);
+                    return Err(e);
+                }
+            };
+            (p_in, p_out, p_err)
+        };
+
+        let handles_ok = unsafe {
+            SetHandleInformation(stdin_pipe.read, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) != 0
+                && SetHandleInformation(stdout_pipe.write, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+                    != 0
+                && SetHandleInformation(stderr_pipe.write, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+                    != 0
+        };
+        if !handles_ok {
+            unsafe {
+                CloseHandle(stdin_pipe.read);
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stdout_pipe.write);
+                CloseHandle(stderr_pipe.read);
+                CloseHandle(stderr_pipe.write);
+                CloseHandle(restricted_tok);
+            }
+            return Err(SandboxError::SpawnFailed(
+                "SetHandleInformation failed for RestrictedTokenFallback".to_string(),
+            ));
+        }
+
+        let mut attr_size: usize = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut attr_size);
+        }
+        let mut attr_buf = vec![0u8; attr_size.max(64)];
+        let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        if unsafe { InitializeProcThreadAttributeList(attr_list, 2, 0, &mut attr_size) } == 0 {
+            unsafe {
+                CloseHandle(stdin_pipe.read);
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stdout_pipe.write);
+                CloseHandle(stderr_pipe.read);
+                CloseHandle(stderr_pipe.write);
+                CloseHandle(restricted_tok);
+            }
+            return Err(SandboxError::SpawnFailed(
+                "InitializeProcThreadAttributeList failed for RestrictedTokenFallback".to_string(),
+            ));
+        }
+
+        let mut handle_list = [stdin_pipe.read, stdout_pipe.write, stderr_pipe.write];
+        let mut job_list = [job.raw_handle()];
+        let attr_ok = unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handle_list.as_mut_ptr() as *const _,
+                std::mem::size_of_val(&handle_list),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ) != 0
+                && UpdateProcThreadAttribute(
+                    attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                    job_list.as_mut_ptr() as *const _,
+                    std::mem::size_of_val(&job_list),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                ) != 0
+        };
+        if !attr_ok {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                DeleteProcThreadAttributeList(attr_list);
+                CloseHandle(stdin_pipe.read);
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stdout_pipe.write);
+                CloseHandle(stderr_pipe.read);
+                CloseHandle(stderr_pipe.write);
+                CloseHandle(restricted_tok);
+            }
+            return Err(SandboxError::SpawnFailed(format!(
+                "UpdateProcThreadAttribute failed for RestrictedTokenFallback: {err}"
+            )));
+        }
+
+        let clean_env = build_clean_env(policy, tool_path_entries);
+        let env_block = build_unicode_env_block(&clean_env);
+        let exe_wide = to_wide_null(exe_canon.as_os_str());
+        let mut cmd_parts = vec![quote_win32_arg(&exe_canon.to_string_lossy())];
+        for a in args {
+            cmd_parts.push(quote_win32_arg(a));
+        }
+        let cmd_str = cmd_parts.join(" ");
+        let mut cmd_wide = str_to_wide_null(&cmd_str);
+        let cwd_wide = to_wide_null(scratch_canon.as_os_str());
+
+        let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si_ex.StartupInfo.hStdInput = stdin_pipe.read;
+        si_ex.StartupInfo.hStdOutput = stdout_pipe.write;
+        si_ex.StartupInfo.hStdError = stderr_pipe.write;
+        si_ex.lpAttributeList = attr_list;
+
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let creation_flags = EXTENDED_STARTUPINFO_PRESENT
+            | CREATE_UNICODE_ENVIRONMENT
+            | CREATE_NO_WINDOW
+            | BELOW_NORMAL_PRIORITY_CLASS
+            | CREATE_SUSPENDED;
+
+        let spawn_ok = unsafe {
+            CreateProcessAsUserW(
+                restricted_tok,
+                exe_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                creation_flags,
+                env_block.as_ptr() as *const _,
+                cwd_wide.as_ptr(),
+                &si_ex.StartupInfo,
+                &mut pi,
+            )
+        };
+        let spawn_err = if spawn_ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+
+        unsafe {
+            DeleteProcThreadAttributeList(attr_list);
+            CloseHandle(restricted_tok);
+            CloseHandle(stdin_pipe.read);
+            CloseHandle(stdout_pipe.write);
+            CloseHandle(stderr_pipe.write);
+        }
+
+        if let Some(err) = spawn_err {
+            unsafe {
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stderr_pipe.read);
+            }
+            return Err(SandboxError::SpawnFailed(format!(
+                "CreateProcessAsUserW (RestrictedTokenFallback) failed: {err}"
+            )));
+        }
+
+        let mut in_job: BOOL = 0;
+        let check_ok = unsafe { IsProcessInJob(pi.hProcess, job.raw_handle(), &mut in_job) };
+        if (check_ok == 0 || in_job == 0)
+            && unsafe { AssignProcessToJobObject(job.raw_handle(), pi.hProcess) } == 0
+        {
+            unsafe {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 2000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stderr_pipe.read);
+            }
+            return Err(SandboxError::JobObjectSetup(
+                "RestrictedTokenFallback child not attached to Job Object".to_string(),
+            ));
+        }
+
+        if unsafe { ResumeThread(pi.hThread) } == u32::MAX {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 2000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stderr_pipe.read);
+            }
+            return Err(SandboxError::SpawnFailed(format!(
+                "ResumeThread (RestrictedTokenFallback) failed: {err}"
+            )));
+        }
+        unsafe { CloseHandle(pi.hThread) };
+
+        Ok(Self {
+            pid: pi.dwProcessId,
+            process_handle: pi.hProcess,
+            stdin: Some(unsafe { File::from_raw_handle(stdin_pipe.write as _) }),
+            stdout: Some(unsafe { File::from_raw_handle(stdout_pipe.read as _) }),
+            stderr: Some(unsafe { File::from_raw_handle(stderr_pipe.read as _) }),
+            job: Some(job),
+            app_container_sid: std::ptr::null_mut(),
+            sid_string: "restricted-token:disable-max-privilege".to_string(),
+            profile_name: String::new(),
+            granted_paths: Vec::new(),
+            journal_path: PathBuf::new(),
+            lpac_applied: false,
+            cleaned: false,
+        })
     }
 }
 

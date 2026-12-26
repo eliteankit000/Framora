@@ -109,12 +109,12 @@ fn win_main() {
             started.elapsed().as_millis(),
             out.trim()
                 .chars()
-                .take(400)
+                .take(4000)
                 .collect::<String>()
                 .replace(['\r', '\n'], " "),
             err.trim()
                 .chars()
-                .take(500)
+                .take(1500)
                 .collect::<String>()
                 .replace(['\r', '\n'], " "),
         );
@@ -349,7 +349,10 @@ fn win_main() {
             }
         }
 
-        if node_exe.exists() && chrome_dir.join("chrome.exe").exists() {
+        if node_exe.exists()
+            && chrome_dir.join("chrome.exe").exists()
+            && tier == SandboxTier::AppContainerZeroCap
+        {
             let sc = root_tmp.join(format!("hf_{tier:?}"));
             std::fs::create_dir_all(&sc).unwrap();
             let tpl = std::fs::read_to_string(
@@ -398,25 +401,9 @@ fn win_main() {
                 sc.join("frames").join("frame_00000.png").exists()
             );
 
-            // Probe Node 3-pipe vs 5-pipe stdio in AppContainer (without --no-sandbox anywhere)
+            // Direct probe showing Chrome named-pipe refusal inside AppContainer
             let sc_c = root_tmp.join(format!("chrome_dir_{tier:?}"));
             std::fs::create_dir_all(&sc_c).unwrap();
-            run_tool(ToolEvalCase {
-                label: "node_spawn_3pipes_only",
-                tier,
-                exe: &node_exe,
-                args: &[
-                    "-e".into(),
-                    "const cp=require('child_process'); const r3=cp.spawnSync(process.execPath,['-e','console.log(33)'],{encoding:'utf8',timeout:3000}); console.log(JSON.stringify({s3:r3.status,o3:(r3.stdout||'').trim(),e3:r3.error&&r3.error.code,err3:r3.error&&r3.error.message}));".into(),
-                ],
-                tool_dirs: std::slice::from_ref(&node_dir),
-                input_dirs: &[],
-                path_entries: std::slice::from_ref(&node_dir),
-                stdin_payload: None,
-                allow_gpu: false,
-                scratch: &sc_c,
-                journal: &journal,
-            });
             run_tool(ToolEvalCase {
                 label: "chrome_direct_headless",
                 tier,
@@ -439,5 +426,99 @@ fn win_main() {
                 journal: &journal,
             });
         }
+    }
+
+    // HyperFrames + Headless Chromium (`chromiumSandbox: true`) under RestrictedTokenFallback + Win32 Job Object
+    if node_exe.exists() && chrome_dir.join("chrome.exe").exists() {
+        let sc = root_tmp.join("hf_RestrictedTokenFallback");
+        std::fs::create_dir_all(&sc).unwrap();
+        let tpl = std::fs::read_to_string(
+            workers_dir
+                .join("hyperframes-worker")
+                .join("templates")
+                .join("kinetic_typography.html"),
+        )
+        .unwrap();
+        std::fs::write(sc.join("composition.html"), tpl).unwrap();
+        let payload = serde_json::json!({
+            "type": "job.start",
+            "protocolVersion": 1,
+            "jobId": "tool_eval_hf_rt",
+            "nodeId": "hf_0",
+            "scratchDir": sc.to_string_lossy(),
+            "inputs": { "compositionFile": "composition.html" },
+            "config": { "width": 320, "height": 240, "fps": 5, "durationSec": 0.4, "seed": 7, "framesDir": "frames" },
+            "limits": { "maxMemoryMb": 2048, "maxProcesses": 24, "timeoutMs": 45000, "allowNetwork": false, "allowGpu": true }
+        })
+        .to_string()
+            + "\n";
+        let (code, _, _) = run_tool(ToolEvalCase {
+            label: "hyperframes_chrome_native_sandbox",
+            tier: SandboxTier::RestrictedTokenFallback,
+            exe: &node_exe,
+            args: &[
+                "--preserve-symlinks".into(),
+                "--preserve-symlinks-main".into(),
+                hf_script.to_string_lossy().into(),
+            ],
+            tool_dirs: &[
+                node_dir.clone(),
+                chrome_dir.clone(),
+                hf_eval_workers.clone(),
+            ],
+            input_dirs: &[],
+            path_entries: std::slice::from_ref(&node_dir),
+            stdin_payload: Some(&payload),
+            allow_gpu: true,
+            scratch: &sc,
+            journal: &journal,
+        });
+        println!(
+            "HF_FRAME_EXISTS={}|EXIT={code:?}|TIER=RestrictedTokenFallback",
+            sc.join("frames").join("frame_00000.png").exists()
+        );
+
+        // Verify Chromium egress block inside RestrictedTokenFallback (DNS blackhole + route guard)
+        let sc_leak = root_tmp.join("hf_rt_egress");
+        std::fs::create_dir_all(&sc_leak).unwrap();
+        std::fs::write(
+            sc_leak.join("composition.html"),
+            "<div data-composition-id=\"leak\" data-duration=\"0.2\"><script>fetch(\"https://example.com/leak\").catch(()=>{});window.__HF_SEEK_TO__=()=>{};</script></div>",
+        )
+        .unwrap();
+        let leak_payload = serde_json::json!({
+            "type": "job.start",
+            "protocolVersion": 1,
+            "jobId": "tool_eval_hf_leak",
+            "nodeId": "hf_leak",
+            "scratchDir": sc_leak.to_string_lossy(),
+            "inputs": { "compositionFile": "composition.html" },
+            "config": { "width": 320, "height": 240, "fps": 5, "durationSec": 0.2, "seed": 1, "testBypassStaticValidationOnly": true },
+            "limits": { "maxMemoryMb": 2048, "maxProcesses": 24, "timeoutMs": 30000, "allowNetwork": false, "allowGpu": true }
+        })
+        .to_string()
+            + "\n";
+        let (l_code, l_out, _) = run_tool(ToolEvalCase {
+            label: "hyperframes_chrome_egress_block",
+            tier: SandboxTier::RestrictedTokenFallback,
+            exe: &node_exe,
+            args: &[
+                "--preserve-symlinks".into(),
+                "--preserve-symlinks-main".into(),
+                hf_script.to_string_lossy().into(),
+            ],
+            tool_dirs: &[node_dir, chrome_dir, hf_eval_workers],
+            input_dirs: &[],
+            path_entries: &[PathBuf::from(r"D:\framora-build\scratch\eval-node")],
+            stdin_payload: Some(&leak_payload),
+            allow_gpu: true,
+            scratch: &sc_leak,
+            journal: &journal,
+        });
+        assert_eq!(l_code, Some(0), "egress test crashed: {l_out}");
+        assert!(
+            l_out.contains("\"blockedRequests\":1") || l_out.contains("\"blockedRequests\":2"),
+            "expected blockedRequests >= 1 in RestrictedTokenFallback egress check: {l_out}"
+        );
     }
 }

@@ -917,3 +917,75 @@ fn hardlink_trick_in_inputs_and_scratch_rejected() {
         .expect("hardlink inside input dir must fail closed");
     assert!(matches!(err, SandboxError::HardLinkDetected { .. }));
 }
+
+#[test]
+fn restricted_token_fallback_enforces_job_limits_handle_strip_and_tree_kill() {
+    let base = TempDir::new().unwrap();
+    let scratch = base.path().join("rt_scratch");
+    let journal = base.path().join("rt_journal");
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    // 1. Clean env strips parent secret
+    std::env::set_var("FRAMORA_TEST_SECRET", "rt-secret-no-leak");
+    let mut pol = base_policy(
+        scratch.clone(),
+        journal.clone(),
+        SandboxTier::RestrictedTokenFallback,
+    );
+    pol.allow_gpu = true;
+    let (code, out, _, _, _) = run_sandboxed_capture(&["env-secret".into()], &pol, &[]).unwrap();
+    std::env::remove_var("FRAMORA_TEST_SECRET");
+    assert_eq!(code, Some(0));
+    let j: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(j["hasSecret"], false);
+
+    // 2. Breakaway rejected
+    let bpid = scratch.join("rt_break.txt");
+    let (bc, bout, _, _, _) = run_sandboxed_capture(
+        &[
+            "breakaway".into(),
+            PROBE_EXE.into(),
+            bpid.to_string_lossy().into(),
+        ],
+        &pol,
+        &[],
+    )
+    .unwrap();
+    assert_ne!(
+        bc,
+        Some(0),
+        "RestrictedTokenFallback allowed breakaway: {bout}"
+    );
+    assert!(!bpid.exists());
+
+    // 3. Cancel kills child + grandchild via KILL_ON_JOB_CLOSE
+    let tpid = scratch.join("rt_tree.txt");
+    let mut child = SandboxedChild::spawn(
+        &probe_path(),
+        &[
+            "spawn-tree".into(),
+            PROBE_EXE.into(),
+            tpid.to_string_lossy().into(),
+            "30000".into(),
+        ],
+        &pol,
+        &[],
+    )
+    .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let pids: Vec<u32> = line
+        .trim()
+        .strip_prefix("TREE_READY:")
+        .unwrap()
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    child.terminate_tree(130).unwrap();
+    child.cleanup().unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    for p in pids {
+        assert!(!is_pid_alive(p), "RT child {p} survived tree termination");
+    }
+}

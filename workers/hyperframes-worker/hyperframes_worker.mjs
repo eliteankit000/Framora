@@ -113,6 +113,7 @@ async function main() {
     browser = await chromium.launch({
       executablePath: chromePath,
       headless: true,
+      chromiumSandbox: true,
       args: [
         '--disable-background-networking',
         '--disable-default-apps',
@@ -120,7 +121,7 @@ async function main() {
         '--disable-extensions',
         '--no-first-run',
         '--mute-audio',
-        '--disable-gpu-sandbox',
+        '--host-resolver-rules=MAP * ~NOTFOUND',
         '--force-color-profile=srgb',
       ],
     });
@@ -228,7 +229,7 @@ async function main() {
       type: 'job.error',
       jobId,
       code: 'HYPERFRAMES_RENDER_FAILED',
-      message: String(err?.message || err).slice(0, 2000),
+      message: String(err?.message || err).slice(-2000),
       retryable: false,
     });
     process.exit(1);

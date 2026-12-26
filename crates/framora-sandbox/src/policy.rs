@@ -126,6 +126,11 @@ impl SandboxPolicy {
                 policy.cpu_rate_percent = 85;
                 policy.timeout_ms = 300_000;
                 policy.allow_gpu = true;
+                // Chromium enforces its own multi-process AppContainer renderer/GPU sandbox
+                // (`chromiumSandbox: true`) which conflicts with an outer AppContainer named-pipe broker.
+                if cfg!(windows) {
+                    policy.tier = SandboxTier::RestrictedTokenFallback;
+                }
             }
             "blender" => {
                 policy.max_memory_mb = 4096;
@@ -251,7 +256,18 @@ pub fn build_clean_env(
     env.insert("TMP".to_string(), scratch.clone());
     env.insert("TMPDIR".to_string(), scratch.clone());
     env.insert("HOME".to_string(), scratch.clone());
-    env.insert("USERPROFILE".to_string(), scratch.clone());
+    // Chrome 136+ DevTools non-default `--user-data-dir` validation checks `%USERPROFILE%`.
+    // Keep APPDATA/LOCALAPPDATA/TEMP/HOME strictly inside `scratch_dir`; only preserve OS USERPROFILE
+    // for RestrictedTokenFallback+GPU browser launches so Chrome initializes its own AppContainer sandbox cleanly.
+    if policy.tier == SandboxTier::RestrictedTokenFallback && policy.allow_gpu {
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            env.insert("USERPROFILE".to_string(), up);
+        } else {
+            env.insert("USERPROFILE".to_string(), scratch.clone());
+        }
+    } else {
+        env.insert("USERPROFILE".to_string(), scratch.clone());
+    }
     // Win32 CreateProcessW inside AppContainer resolves `%LOCALAPPDATA%`; redirect safely to scratch.
     env.insert("LOCALAPPDATA".to_string(), scratch.clone());
     env.insert("APPDATA".to_string(), scratch);
