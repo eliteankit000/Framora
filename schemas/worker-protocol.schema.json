@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://framora.app/schemas/worker-protocol.schema.json",
+  "title": "FRAMORA Desktop Framed JSONL Worker Protocol v1",
+  "description": "Each message is a single UTF-8 JSON object terminated by LF, maximum 1,048,576 bytes.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "protocolVersion", "jobId", "nodeId", "scratchDir", "inputs", "config", "limits"],
+      "properties": {
+        "type": { "const": "job.start" },
+        "protocolVersion": { "const": 1 },
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nodeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scratchDir": { "type": "string", "minLength": 1 },
+        "inputs": { "type": "object" },
+        "config": { "type": "object" },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["maxMemoryMb", "maxProcesses", "timeoutMs", "allowNetwork", "allowGpu"],
+          "properties": {
+            "maxMemoryMb": { "type": "integer", "minimum": 64, "maximum": 65536 },
+            "maxProcesses": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 86400000 },
+            "allowNetwork": { "type": "boolean" },
+            "allowGpu": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "jobId"],
+      "properties": {
+        "type": { "const": "job.cancel" },
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "jobId", "phase", "current", "total", "pct"],
+      "properties": {
+        "type": { "const": "progress" },
+        "jobId": { "type": "string" },
+        "phase": { "type": "string", "maxLength": 80 },
+        "current": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "etaMs": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "jobId", "level", "message"],
+      "properties": {
+        "type": { "const": "log" },
+        "jobId": { "type": "string" },
+        "level": { "enum": ["info", "warn", "error"] },
+        "message": { "type": "string", "maxLength": 4000 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "jobId", "path", "sha256", "bytes", "kind"],
+      "properties": {
+        "type": { "const": "artifact" },
+        "jobId": { "type": "string" },
+        "path": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "bytes": { "type": "integer", "minimum": 1 },
+        "kind": { "enum": ["frame_png", "frame_exr", "video_mp4", "audio_wav", "qa_json", "manifest_json"] }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "jobId", "status", "metrics"],
+      "properties": {
+        "type": { "const": "job.done" },
+        "jobId": { "type": "string" },
+        "status": { "enum": ["ok", "cancelled"] },
+        "metrics": { "type": "object" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "jobId", "code", "message", "retryable"],
+      "properties": {
+        "type": { "const": "job.error" },
+        "jobId": { "type": "string" },
+        "code": { "type": "string", "maxLength": 80 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "retryable": { "type": "boolean" }
+      }
+    }
+  ]
+}

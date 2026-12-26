@@ -2,5 +2,7 @@
 resolver = "2"
 members = [
     "crates/framora-core",
+    "crates/framora-sandbox",
+    "crates/framora-supervisor",
     "src-tauri",
 ]
