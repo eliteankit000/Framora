@@ -1751,8 +1751,13 @@ Branch `chore/remove-edit-workspace` (backup tag `pre-workspace-removal` @ `2523
   - Unit & catalog (`chat-core-unit`, `artifact-framework-unit`, `artifact-catalog-policy`, `generative-ui-unit`, `orchestration-approvals-unit`) -> `0` (`36/36`).
   - Integration (`chat-core-integration`, `artifact-framework-integration`, `orchestration-approvals-integration`, `phase5-hardening-integration`) -> `0` (`4/4`).
   - Chromium E2E (`chat-core-e2e`, `artifact-framework-e2e`, `orchestration-approvals-e2e`, `phase5-acceptance-e2e`) -> `0` (`4/4`; `sseDroppedAndReconnected: true`, `0` dupes, `0` page/console errors; `1,050`-msg thread metrics: `domMessages: 17`, typing latency `avg 23.09 ms / max 89.6 ms`, scroll frames `avg 20.57 ms / max 34.6 ms`, `reducedMotion: 0s`).
+- **Remote Supabase Migrations Applied (2026-12-26, explicit owner approval):**
+  - Applied additive migrations `030_chat_core_events_and_selections` (`20261226071605`), `031_artifact_policy_gate_and_selections` (`20261226071621`), and `032_approvals_and_tool_traces` (`20261226071633`) to Supabase project `Framora` (`lhqtouhmnzfjrvqpgmwy`) via MCP `apply_migration` and recorded all three in `public.schema_migrations`.
+  - Omitted `BEGIN`/`COMMIT` and `DROP POLICY IF EXISTS` (used `pg_policies` `IF NOT EXISTS` guard) so execution remained strictly additive/non-destructive and avoided MCP confirmation timeout.
+  - Verified: all 6 new `conversation_messages` columns present; all 7 new tables have `relrowsecurity = true`, `relforcerowsecurity = true`, and `p_*_api:ALL` policies; `framora_api` holds `INSERT,SELECT` only on append-only `conversation_events`, `artifact_policy_gate_decisions`, and `chat_tool_traces`, and `INSERT,SELECT,UPDATE` on the other 4 tables; zero `anon`/`authenticated` grants on any of the 7 tables.
+  - `get_advisors(type='security')` reported **0** findings on migrations `030`–`032` (pre-existing notices noted for separate owner review: 18 `rls_enabled_no_policy` INFO tables, 3 `SECURITY DEFINER` RPC/trigger `anon`/`authenticated` EXECUTE warnings, and disabled Auth leaked-password protection).
 - **Remaining `UNVERIFIED` / `BLOCKED` Owner Decisions:**
-  - Remote Supabase migrations `030`–`032` (`BLOCKED` pending explicit owner authorization).
   - Manual NVDA/VoiceOver/JAWS assistive-technology audit (`UNVERIFIED`).
   - Live AI provider keys, production Redis (`REDIS_URL`), MinIO/S3, and Docker worker infrastructure (`BLOCKED`).
   - Decision on converting or retaining the 24 older inline-form Create/Edit/RE workflow artifact components (zero upload controls remain in any of them; `ReverseReferenceUploadControl.tsx` is unmounted outside `useReverseReferenceUpload` type reference).
+  - Local branch `chore/remove-edit-workspace` not pushed (awaiting explicit owner instruction).
