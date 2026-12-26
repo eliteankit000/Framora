@@ -126,7 +126,7 @@ editModeStudioRouter.post('/projects/:projectId/media', requireVerifiedEmail, as
     ]).optional(),
     sourceOrigin: z.enum(['uploaded', 'native_framora_project', 'flattened_import']).optional(),
     sourceProjectId: z.string().optional().nullable(),
-    rightsConfirmed: z.boolean().optional().default(true),
+    rightsConfirmed: z.boolean().optional().default(false),
     notes: z.string().max(400).optional().default(''),
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid media intake payload' });

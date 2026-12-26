@@ -65,6 +65,12 @@ import {
   validateSelectionsForSend,
   type SelectionInput,
 } from '../lib/chat/selection-service.ts';
+import {
+  decideConversationApproval,
+  listConversationApprovals,
+} from '../lib/chat/approval-service.ts';
+import { resolveAuthorizedTurnContext } from '../lib/chat/context-resolver.ts';
+import { listToolTraces } from '../lib/chat/tool-bridge.ts';
 import { scrubSecrets } from '../lib/security/log-scrubber.ts';
 
 export const messagesRouter = Router();
@@ -795,6 +801,51 @@ messagesRouter.get('/conversations/:conversationId/policy-gate-decisions', (req,
   return res.json({ decisions: listPolicyGateDecisions(conv.id, req.user!.id, limit) });
 });
 
+// List server-bound approvals (recomputes live expiry & revision staleness)
+messagesRouter.get('/conversations/:conversationId/approvals', (req, res) => {
+  const conv = conversationOwned(String(req.params.conversationId), req.user!.id);
+  if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
+  return res.json({ approvals: listConversationApprovals(conv.id, req.user!.id) });
+});
+
+// Decide a server-bound approval (authenticated user only — AI can never approve; bound to revision + content hash)
+messagesRouter.post('/conversations/:conversationId/approvals/:approvalId/decide', requireVerifiedEmail, (req, res) => {
+  const conv = conversationOwned(String(req.params.conversationId), req.user!.id);
+  if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
+
+  const parsed = z.object({
+    optionId: z.string().trim().min(1).max(80),
+    expectedRevisionId: z.string().trim().min(1).max(160),
+    expectedContentHash: z.string().trim().min(4).max(160),
+    actorKind: z.enum(['user', 'ai', 'model', 'system']).optional().default('user'),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid approval decision payload' });
+  }
+
+  const out = decideConversationApproval({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    approvalId: String(req.params.approvalId),
+    optionId: parsed.data.optionId,
+    expectedRevisionId: parsed.data.expectedRevisionId,
+    expectedContentHash: parsed.data.expectedContentHash,
+    actorKind: parsed.data.actorKind,
+  });
+  if (!out.ok) {
+    return res.status(out.status).json({ error: out.error, code: out.code });
+  }
+  return res.json({ approval: out.approval });
+});
+
+// Read append-only typed tool bridge execution traces for this conversation
+messagesRouter.get('/conversations/:conversationId/tool-traces', (req, res) => {
+  const conv = conversationOwned(String(req.params.conversationId), req.user!.id);
+  if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
+  const limit = parseInt(req.query.limit as string, 10) || 100;
+  return res.json({ traces: listToolTraces(conv.id, req.user!.id, limit) });
+});
+
 // List messages for a conversation with cursor pagination + resume metadata
 messagesRouter.get('/conversations/:conversationId/messages', (req, res) => {
   const conv = conversationOwned(req.params.conversationId, req.user!.id);
@@ -1049,12 +1100,22 @@ messagesRouter.post('/conversations/:conversationId/messages', requireVerifiedEm
     { version: 1 as const, id: 'text_main', type: 'text' as const, data: { text: content } },
   ];
 
+  // Resolve authorized context & delimit untrusted prompt text against prompt-injection
+  const authorizedCtx = resolveAuthorizedTurnContext({
+    conversationId: conv.id,
+    userId: req.user!.id,
+    activeMode: composerMode || 'auto',
+    userPrompt: content,
+    validatedSelections,
+  });
+
   // Insert user message with format metadata + versioned parts
   const userMetadata = {
     attachments,
     attachmentRoles,
     selectionContext: selectionContext || null,
     selections: validatedSelections,
+    promptInjectionDetected: Boolean(authorizedCtx?.promptInjectionDetected),
     composerMode: composerMode || null,
     directionMode: directionMode || conv.direction_mode,
     animationStyle: effectiveStyle,

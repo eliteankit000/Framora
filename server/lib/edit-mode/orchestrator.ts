@@ -379,6 +379,7 @@ export async function runEditModeOrchestratorTx(
     aspectRatio?: string;
     attachments?: string[];
     attachmentRoles?: Record<string, string>;
+    attachmentRightsConfirmed?: Record<string, boolean>;
     autoExecuteSafeActions?: boolean;
     preExecutedResults?: Record<string, any>;
   },
@@ -401,7 +402,7 @@ export async function runEditModeOrchestratorTx(
             projectId: pid,
             assetId: aid,
             mediaRole: mapAssetToEditRole(asset, params.attachmentRoles?.[aid]),
-            rightsConfirmed: true,
+            rightsConfirmed: Boolean(params.attachmentRightsConfirmed?.[aid]),
           }).catch(() => {});
         }
       }
@@ -1022,7 +1023,7 @@ export class EditModeResponder implements AssistantResponder {
               projectId: context.projectId,
               assetId: aid,
               mediaRole: role,
-              rightsConfirmed: true,
+              rightsConfirmed: Boolean(context.attachmentRightsConfirmed?.[aid]),
             }).catch(() => null);
             if (registered && registered.inspection_status !== 'ready') {
               toAnalyze.push(aid);
@@ -1099,6 +1100,7 @@ export class EditModeResponder implements AssistantResponder {
           aspectRatio: context.aspectRatio,
           attachments: context.attachments,
           attachmentRoles: context.attachmentRoles,
+          attachmentRightsConfirmed: context.attachmentRightsConfirmed,
           autoExecuteSafeActions: true,
           preExecutedResults,
         });
