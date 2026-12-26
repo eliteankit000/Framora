@@ -51,6 +51,7 @@ export interface ComposerStructuredCardProps {
   generativeActionHandlers?: GenerativeActionHandlers;
   activeSelections?: ArtifactSelection[];
   onChangeArtifactSelection?: (artifactId: string, next: ArtifactSelection | null) => void;
+  onApprovalDecide?: (approvalId: string, optionId: string, revisionId: string, contentHash: string) => void;
 }
 
 export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
@@ -71,6 +72,7 @@ export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
   generativeActionHandlers,
   activeSelections,
   onChangeArtifactSelection,
+  onApprovalDecide,
 }) => {
   const [runningId, setRunningId] = useState<string | null>(null);
   const [doneMap, setDoneMap] = useState<Record<string, { ok: boolean; text: string }>>({});
@@ -425,6 +427,7 @@ export const ComposerStructuredCard: React.FC<ComposerStructuredCardProps> = ({
             isLatestReMessage={isLatestReMessage}
             activeSelections={activeSelections}
             onChangeArtifactSelection={onChangeArtifactSelection}
+            onApprovalDecide={onApprovalDecide}
           />
         );
       })()}

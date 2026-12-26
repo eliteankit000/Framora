@@ -11,6 +11,7 @@ export interface GenerativeArtifactRendererProps {
   isLatestReMessage?: boolean;
   activeSelections?: ArtifactSelection[];
   onChangeArtifactSelection?: (artifactId: string, next: ArtifactSelection | null) => void;
+  onApprovalDecide?: (approvalId: string, optionId: string, revisionId: string, contentHash: string) => void;
 }
 
 export const GenerativeArtifactRenderer: React.FC<GenerativeArtifactRendererProps> = ({
@@ -20,6 +21,7 @@ export const GenerativeArtifactRenderer: React.FC<GenerativeArtifactRendererProp
   isLatestReMessage = false,
   activeSelections,
   onChangeArtifactSelection,
+  onApprovalDecide,
 }) => {
   const items = parseGenerativeArtifacts(rawArtifacts);
   if (items.length === 0) return null;
@@ -76,6 +78,7 @@ export const GenerativeArtifactRenderer: React.FC<GenerativeArtifactRendererProp
             isPrimaryArtifact={isLatestReMessage}
             activeSelections={activeSelections}
             onChangeArtifactSelection={onChangeArtifactSelection}
+            onApprovalDecide={onApprovalDecide}
           />
         );
       })}

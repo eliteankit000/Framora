@@ -136,7 +136,7 @@ export function useEditWorkspace({ projectId, enabled = true, onToast }: UseEdit
         assetId: up.asset.id,
         mediaRole: role,
         sourceOrigin: role === 'flattened_video' ? 'external_flattened' : 'uploaded',
-        rightsConfirmed: true,
+        rightsConfirmed: false,
       });
       onToast?.('Media uploaded & registered', `${file.name} (${role})`);
     });

@@ -4503,6 +4503,47 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
       .catch(() => {});
   }, [activeSession.conversationId, addToast]);
 
+  const handleApprovalDecide = useCallback(
+    (approvalId: string, optionId: string, expectedRevisionId: string, expectedContentHash: string) => {
+      const convId = activeSession.conversationId;
+      if (!convId || isMockMode) return;
+      void workspaceApi
+        .decideApproval(convId, approvalId, {
+          optionId,
+          expectedRevisionId,
+          expectedContentHash,
+        })
+        .then((res) => {
+          const ap = res?.approval;
+          addToast(
+            ap?.status === 'approved' ? 'Proposal approved' : 'Proposal declined',
+            'Decision recorded against exact revision and hash.',
+            ap?.status === 'approved' ? 'success' : 'info',
+          );
+          void workspaceApi
+            .listMessages(convId, { limit: 200 })
+            .then((msgRes) => {
+              if (msgRes.messages) setMessages(msgRes.messages.map(mapApiMessage));
+            })
+            .catch(() => {});
+        })
+        .catch((err: any) => {
+          addToast(
+            'Approval could not execute',
+            err?.message || 'Underlying revision changed or approval expired.',
+            'error',
+          );
+          void workspaceApi
+            .listMessages(convId, { limit: 200 })
+            .then((msgRes) => {
+              if (msgRes.messages) setMessages(msgRes.messages.map(mapApiMessage));
+            })
+            .catch(() => {});
+        });
+    },
+    [activeSession.conversationId, addToast],
+  );
+
   const promptHistory = useMemo(
     () => messages.filter((m) => m.role === 'user' && m.content.trim().length > 0).map((m) => m.content),
     [messages],
@@ -4756,6 +4797,7 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
                             onEditResend={handleEditResend}
                             onFeedback={handleFeedback}
                             onTodoToggle={handleTodoToggle}
+                            onApprovalDecide={handleApprovalDecide}
                             compaction={compaction}
                             connectionStatus={connectionStatus}
                             activeSelections={activeSelections}

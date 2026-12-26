@@ -284,6 +284,7 @@ const AssistantMessageInner: React.FC<AssistantMessageProps> = ({
         generativeActionHandlers={generativeActionHandlers}
         activeSelections={activeSelections}
         onChangeArtifactSelection={onChangeArtifactSelection}
+        onApprovalDecide={onApprovalDecide}
       />
 
       {/* Minimal Message Actions (Copy, Retry, optional Branch switcher — no reactions or extra chrome) */}

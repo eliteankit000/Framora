@@ -508,8 +508,36 @@ export interface ApprovalGatePayload {
 export const ApprovalGateArtifactView: React.FC<GenerativeArtifactViewProps<ApprovalGatePayload>> = ({
   artifact,
   onAction,
+  onApprovalDecide,
 }) => {
   const { payload } = artifact;
+  const [expanded, setExpanded] = React.useState(artifact.status !== 'collapsed');
+  React.useEffect(() => {
+    if (artifact.status === 'collapsed') setExpanded(false);
+  }, [artifact.status]);
+
+  if (artifact.status === 'collapsed' && !expanded) {
+    return (
+      <div
+        data-testid="artifact-collapsed-chip-approval_gate"
+        data-artifact-id={artifact.id}
+        data-artifact-status="collapsed"
+        className="w-full"
+      >
+        <button
+          type="button"
+          onClick={() => setExpanded(true)}
+          aria-expanded="false"
+          className="min-h-[36px] inline-flex items-center gap-2 px-3 py-1.5 rounded-full border border-[var(--cc-border)] bg-[var(--cc-card)] hover:border-[var(--cc-border-strong)] text-[11.5px] font-mono text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors cursor-pointer"
+        >
+          <CheckCircle2 size={12} className="text-emerald-400 shrink-0" aria-hidden="true" />
+          <span className="truncate">{artifact.summaryLabel || `${payload.status}: ${artifact.title}`}</span>
+          <span className="text-[10px] opacity-70">Expand</span>
+        </button>
+      </div>
+    );
+  }
+
   return (
     <InlineApprovalCard
       approval={{
@@ -526,6 +554,10 @@ export const ApprovalGateArtifactView: React.FC<GenerativeArtifactViewProps<Appr
         options: payload.options,
       }}
       onDecide={(approvalId, optionId, revisionId, contentHash) => {
+        if (onApprovalDecide) {
+          onApprovalDecide(approvalId, optionId, revisionId, contentHash);
+          return;
+        }
         void onAction('send_followup_prompt', {
           approvalId,
           optionId,

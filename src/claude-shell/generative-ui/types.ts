@@ -16,6 +16,7 @@ export interface GenerativeArtifactViewProps<TPayload = Record<string, unknown>>
   isPrimaryArtifact?: boolean;
   activeSelections?: ArtifactSelection[];
   onChangeArtifactSelection?: (artifactId: string, next: ArtifactSelection | null) => void;
+  onApprovalDecide?: (approvalId: string, optionId: string, revisionId: string, contentHash: string) => void;
 }
 
 export type ArtifactViewProps<TPayload = Record<string, unknown>> = GenerativeArtifactViewProps<TPayload>;

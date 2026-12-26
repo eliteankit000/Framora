@@ -372,6 +372,19 @@ export const workspaceApi = {
     api.del<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(conversationId)}/selections/${encodeURIComponent(selectionId)}`),
   listPolicyGateDecisions: (conversationId: string, limit = 100) =>
     api.get<{ decisions: any[] }>(`/api/conversations/${encodeURIComponent(conversationId)}/policy-gate-decisions?limit=${limit}`),
+  listApprovals: (conversationId: string) =>
+    api.get<{ approvals: any[] }>(`/api/conversations/${encodeURIComponent(conversationId)}/approvals`),
+  decideApproval: (
+    conversationId: string,
+    approvalId: string,
+    data: { optionId: string; expectedRevisionId: string; expectedContentHash: string },
+  ) =>
+    api.post<{ approval: any }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/approvals/${encodeURIComponent(approvalId)}/decide`,
+      data,
+    ),
+  listToolTraces: (conversationId: string, limit = 100) =>
+    api.get<{ traces: any[] }>(`/api/conversations/${encodeURIComponent(conversationId)}/tool-traces?limit=${limit}`),
   setMessageFeedback: (messageId: string, feedback: 'up' | 'down' | null) =>
     api.patch<{ message: MessageItem }>(`/api/messages/${messageId}/feedback`, { feedback }),
   retryMessage: (messageId: string, data?: { stream?: boolean; idempotencyKey?: string }) =>
