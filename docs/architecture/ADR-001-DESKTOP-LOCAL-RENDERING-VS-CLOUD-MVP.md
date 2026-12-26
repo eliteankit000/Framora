@@ -1,6 +1,6 @@
 # ADR-001: Dual-Target Execution Architecture — Desktop Local Sandboxed Rendering vs. Cloud-Only Web MVP
 
-- **Status:** `PROPOSED` *(awaiting product owner sign-off; does not block M1.1–M1.2 OS sandbox hardening)*
+- **Status:** `ACCEPTED` *(Option 3 adopted per owner decision on 2026-12-26; supersedes cloud-only restriction for the FRAMORA Desktop target under `CONF-009`)*
 - **Date:** 2026-12-26
 - **Scope:** FRAMORA Desktop (`src-tauri/`, `crates/*`, `workers/*`) and FRAMORA Web/Cloud SaaS (`src/`, `server/`, Docker worker stack)
 
@@ -63,6 +63,6 @@ Approve **Option 3 (Dual-Target Separation)**:
 
 ---
 
-## Owner Decision Required
+## Owner Decision
 
-Do you approve **ADR-001 Option 3** (Desktop renders locally inside the Windows AppContainer/DACL/Job sandbox; Web/Cloud SaaS remains unchanged)?
+**ACCEPTED — Option 3** (authorized 2026-12-26): FRAMORA Desktop renders locally inside the Windows `framora-sandbox` isolation layer (`AppContainerZeroCap` for FFmpeg/Python/standalone Node/probe; `RestrictedTokenFallback` + Win32 Job Object + Chrome's native `chromiumSandbox: true` for Headless Chromium workers), while the existing Web/Cloud SaaS stack (`src/`, `server/`, BullMQ, PostgreSQL 16 RLS, Docker render worker) remains cloud-only and unchanged. Tracked as `CONF-009` in [SPECIFICATION_CONFLICTS.md](../audit/SPECIFICATION_CONFLICTS.md).
