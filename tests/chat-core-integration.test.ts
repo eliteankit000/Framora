@@ -388,6 +388,9 @@ test('Phase 1 Chat Core Integration: migration 030, SSE stream, reconnect, idemp
     assert.equal(page1.status, 200);
     const page1Body = (await page1.json()) as any;
     assert.equal(page1Body.messages.length, 100);
+    assert.equal(page1Body.messages[99].id, 'big_1049');
+    assert.equal(page1Body.messages[0].id, 'big_0950');
+    assert.equal(page1Body.hasMore, true);
     assert.ok(page1Body.nextCursor);
     assert.ok(typeof page1Body.lastSeq === 'number');
     assert.equal(page1Body.compaction, null);
