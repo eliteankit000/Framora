@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://framora.app/schemas/project.schema.json",
+  "title": "FRAMORA Desktop Project Manifest (.framora/project.json)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "title",
+    "aspectRatio",
+    "width",
+    "height",
+    "fpsNum",
+    "fpsDen",
+    "engineVersions",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "id": { "type": "string", "minLength": 4, "maxLength": 120 },
+    "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "aspectRatio": { "type": "string", "enum": ["9:16", "16:9", "1:1", "4:5", "21:9"] },
+    "width": { "type": "integer", "minimum": 16, "maximum": 7680 },
+    "height": { "type": "integer", "minimum": 16, "maximum": 4320 },
+    "fpsNum": { "type": "integer", "minimum": 1, "maximum": 240000 },
+    "fpsDen": { "type": "integer", "minimum": 1, "maximum": 1001 },
+    "engineVersions": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "activeRevisionId": { "type": ["string", "null"] },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "updatedAt": { "type": "string", "format": "date-time" }
+  }
+}

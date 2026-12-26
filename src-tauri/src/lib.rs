@@ -5,6 +5,7 @@ pub mod settings;
 
 use commands::{parse_safe_deep_link, AppState};
 use directories::ProjectDirs;
+use framora_core::db::LocalDatabase;
 use keychain::OsKeychainStore;
 use logging::init_logging;
 use settings::load_settings;
@@ -18,10 +19,13 @@ pub fn run() {
     let proj_dirs = ProjectDirs::from("app", "framora", "FRAMORA")
         .expect("Could not resolve OS application data directory");
     let data_dir = proj_dirs.data_local_dir().to_path_buf();
+    let projects_dir = data_dir.join("projects");
     let log_dir = data_dir.join("logs");
     let settings_path = data_dir.join("settings.json");
+    let db_path = data_dir.join("framora_local.sqlite");
 
     let _ = init_logging(&log_dir);
+    let local_db = LocalDatabase::open(&db_path).expect("Could not initialize local SQLite database");
     let initial_settings = load_settings(&settings_path);
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -31,8 +35,11 @@ pub fn run() {
     );
 
     let app_state = AppState {
+        data_dir,
+        projects_dir,
         settings_path,
         log_dir,
+        db: Mutex::new(local_db),
         settings: Mutex::new(initial_settings),
         keychain: Box::new(OsKeychainStore),
     };
@@ -96,6 +103,11 @@ pub fn run() {
             commands::open_system_browser_signin,
             commands::log_frontend_event,
             commands::export_redacted_diagnostics,
+            commands::project_create,
+            commands::project_list,
+            commands::project_disk_usage,
+            commands::project_purge_cache,
+            commands::project_create_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FRAMORA desktop shell");

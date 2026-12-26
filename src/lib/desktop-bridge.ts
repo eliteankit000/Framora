@@ -38,6 +38,27 @@ export interface DesktopDiagnosticsBundle {
   redactedLogTail: string;
 }
 
+export interface DesktopProjectSummary {
+  id: string;
+  title: string;
+  aspectRatio: string;
+  width: number;
+  height: number;
+  fpsNum: number;
+  fpsDen: number;
+  activeRevisionId: string | null;
+  updatedAt: string;
+}
+
+export interface DesktopProjectDiskUsage {
+  assetsBytes: number;
+  outputsBytes: number;
+  cacheBytes: number;
+  revisionsBytes: number;
+  otherBytes: number;
+  totalBytes: number;
+}
+
 interface TauriInternals {
   invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 }
@@ -76,4 +97,19 @@ export const desktopApi = {
     invokeDesktop<void>('log_frontend_event', { level, message }),
   exportRedactedDiagnostics: () =>
     invokeDesktop<DesktopDiagnosticsBundle>('export_redacted_diagnostics'),
+  projectCreate: (req: {
+    title: string;
+    aspectRatio: string;
+    width: number;
+    height: number;
+    fpsNum: number;
+    fpsDen: number;
+  }) => invokeDesktop<DesktopProjectSummary>('project_create', { req }),
+  projectList: () => invokeDesktop<DesktopProjectSummary[]>('project_list'),
+  projectDiskUsage: (projectId: string) =>
+    invokeDesktop<DesktopProjectDiskUsage>('project_disk_usage', { projectId }),
+  projectPurgeCache: (projectId: string) =>
+    invokeDesktop<number>('project_purge_cache', { projectId }),
+  projectCreateBackup: (projectId: string) =>
+    invokeDesktop<string>('project_create_backup', { projectId }),
 };

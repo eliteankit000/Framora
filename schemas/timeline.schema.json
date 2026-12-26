@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://framora.app/schemas/timeline.schema.json",
+  "title": "FRAMORA Desktop Timeline & Deterministic Job Graph (.framora/graph/timeline.json)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "fpsNum", "fpsDen", "width", "height", "nodes", "tracks"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "fpsNum": { "type": "integer", "minimum": 1, "maximum": 240000 },
+    "fpsDen": { "type": "integer", "minimum": 1, "maximum": 1001 },
+    "width": { "type": "integer", "minimum": 16, "maximum": 7680 },
+    "height": { "type": "integer", "minimum": 16, "maximum": 4320 },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "engineId", "engineVersion", "dependencyIds", "inputFingerprint"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "engineId": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "engineVersion": { "type": "string", "minLength": 1, "maxLength": 40 },
+          "dependencyIds": { "type": "array", "items": { "type": "string" } },
+          "inputFingerprint": { "type": "string", "minLength": 8, "maxLength": 128 },
+          "seed": { "type": "integer", "minimum": 0 },
+          "config": { "type": "object" }
+        }
+      }
+    },
+    "tracks": {
+      "type": "array",
+      "items": { "type": "object" }
+    }
+  }
+}

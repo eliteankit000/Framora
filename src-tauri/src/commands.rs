@@ -1,6 +1,10 @@
 use crate::keychain::KeychainStore;
 use crate::logging::{read_redacted_log_tail, scrub_secrets};
 use crate::settings::{save_settings_atomic, DesktopSettings};
+use framora_core::db::LocalDatabase;
+use framora_core::disk::{compute_project_disk_usage, purge_project_cache, ProjectDiskUsage};
+use framora_core::project::{create_project, ProjectManifest};
+use framora_core::recovery::create_backup_snapshot;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -9,10 +13,38 @@ use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
 pub struct AppState {
+    pub data_dir: PathBuf,
+    pub projects_dir: PathBuf,
     pub settings_path: PathBuf,
     pub log_dir: PathBuf,
+    pub db: Mutex<LocalDatabase>,
     pub settings: Mutex<DesktopSettings>,
     pub keychain: Box<dyn KeychainStore>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectRequest {
+    pub title: String,
+    pub aspect_ratio: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub id: String,
+    pub title: String,
+    pub aspect_ratio: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub active_revision_id: Option<String>,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -170,6 +202,130 @@ pub fn export_redacted_diagnostics(state: State<'_, AppState>) -> Result<Diagnos
         telemetry_opt_in,
         redacted_log_tail: read_redacted_log_tail(&state.log_dir, 32 * 1024),
     })
+}
+
+/// Looks up a registered project's root path strictly by ID from SQLite — never accepts raw filesystem paths from the webview.
+fn lookup_project_root(state: &State<'_, AppState>, project_id: &str) -> Result<PathBuf, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.conn()
+        .query_row(
+            "SELECT root_path FROM projects_index WHERE id = ?1",
+            [project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .map(PathBuf::from)
+        .map_err(|_| format!("Project '{project_id}' not found"))
+}
+
+#[tauri::command]
+pub fn project_create(
+    state: State<'_, AppState>,
+    req: CreateProjectRequest,
+) -> Result<ProjectManifest, String> {
+    std::fs::create_dir_all(&state.projects_dir)
+        .map_err(|e| format!("Failed creating projects directory: {e}"))?;
+    let (root, manifest) = create_project(
+        &state.projects_dir,
+        &req.title,
+        &req.aspect_ratio,
+        req.width,
+        req.height,
+        req.fps_num,
+        req.fps_den,
+    )?;
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.conn()
+        .execute(
+            "INSERT INTO projects_index (id, title, root_path, schema_version, aspect_ratio, fps_num, fps_den, width, height, active_revision_id, last_opened_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            rusqlite::params![
+                manifest.id,
+                manifest.title,
+                root.to_string_lossy().to_string(),
+                manifest.schema_version,
+                manifest.aspect_ratio,
+                manifest.fps_num,
+                manifest.fps_den,
+                manifest.width,
+                manifest.height,
+                manifest.active_revision_id,
+                manifest.updated_at,
+                manifest.created_at,
+                manifest.updated_at,
+            ],
+        )
+        .map_err(|e| format!("Failed indexing project in SQLite: {e}"))?;
+    let _ = db.record_audit("user", "project.create", &manifest.id, "{}");
+    Ok(manifest)
+}
+
+#[tauri::command]
+pub fn project_list(state: State<'_, AppState>) -> Result<Vec<ProjectSummary>, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let mut stmt = db
+        .conn()
+        .prepare(
+            "SELECT id, title, aspect_ratio, width, height, fps_num, fps_den, active_revision_id, updated_at
+             FROM projects_index ORDER BY updated_at DESC LIMIT 200",
+        )
+        .map_err(|e| format!("Project list query failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(ProjectSummary {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                aspect_ratio: row.get(2)?,
+                width: row.get(3)?,
+                height: row.get(4)?,
+                fps_num: row.get(5)?,
+                fps_den: row.get(6)?,
+                active_revision_id: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        })
+        .map_err(|e| format!("Project list map failed: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("Project row error: {e}"))?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn project_disk_usage(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ProjectDiskUsage, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    compute_project_disk_usage(&root)
+}
+
+#[tauri::command]
+pub fn project_purge_cache(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<u64, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    let freed = purge_project_cache(&root)?;
+    if let Ok(db) = state.db.lock() {
+        let _ = db.record_audit("user", "project.cache_purge", &project_id, &format!("{{\"freedBytes\":{freed}}}"));
+    }
+    Ok(freed)
+}
+
+#[tauri::command]
+pub fn project_create_backup(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<String, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    let dir = create_backup_snapshot(&root)?;
+    let name = dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    Ok(name)
 }
 
 /// Strictly validates incoming `framora://` deep links before forwarding safe metadata to the UI.

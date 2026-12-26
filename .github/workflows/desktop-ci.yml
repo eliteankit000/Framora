@@ -39,19 +39,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: . -> target
 
       - run: npm ci
       - run: npm run design:check
       - run: npx tsc --noEmit -p tsconfig.json
       - run: npm run build
+      - run: npx tsx --test tests/desktop-schemas.test.ts
 
-      - name: Rust unit tests & lint
-        working-directory: src-tauri
+      - name: Rust workspace unit tests & lint
         run: |
           cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Build unsigned Windows NSIS installer (per-user, no admin)
         run: npx @tauri-apps/cli@2.13.1 build --bundles nsis
