@@ -384,6 +384,9 @@ export const ClaudeCodeShell: React.FC = () => {
   const lastSeqRef = useRef<number>(0);
   const [connectionStatus, setConnectionStatus] = useState<StreamConnectionStatus>('idle');
   const [compaction, setCompaction] = useState<CompactionBannerData | null>(null);
+  const olderCursorRef = useRef<string | null>(null);
+  const [hasEarlierMessages, setHasEarlierMessages] = useState(false);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [activeSelections, setActiveSelections] = useState<ArtifactSelection[]>([]);
   const activeSelectionsRef = useRef<ArtifactSelection[]>([]);
   activeSelectionsRef.current = activeSelections;
@@ -3161,6 +3164,8 @@ export const ClaudeCodeShell: React.FC = () => {
       if (msgRes.messages) {
         setMessages(msgRes.messages.map(mapApiMessage));
       }
+      olderCursorRef.current = msgRes.nextCursor ?? null;
+      setHasEarlierMessages(Boolean(msgRes.hasMore ?? msgRes.nextCursor));
       lastSeqRef.current = Number(msgRes.lastSeq ?? 0);
       setCompaction(msgRes.compaction ?? null);
       // Hydrate persistent per-conversation selections (server authoritative; localStorage fallback)
@@ -4178,6 +4183,10 @@ export const ClaudeCodeShell: React.FC = () => {
 
         if (typeof res.lastSeq === 'number') {
           lastSeqRef.current = Math.max(lastSeqRef.current, res.lastSeq);
+        }
+        // Only clear streaming immediately for synchronous non-streaming responses;
+        // when res.runId is active, message.end (or stop/error) clears isStreaming.
+        if (!res.runId) {
           setIsStreaming(false);
         }
 
@@ -4503,6 +4512,30 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
       .catch(() => {});
   }, [activeSession.conversationId, addToast]);
 
+  const handleLoadEarlierMessages = useCallback(async () => {
+    const convId = activeSession.conversationId;
+    const cursor = olderCursorRef.current;
+    if (!convId || !cursor || loadingEarlier || isMockMode) return;
+    setLoadingEarlier(true);
+    try {
+      const msgRes = await workspaceApi.listMessages(convId, { cursor, limit: 200 });
+      olderCursorRef.current = msgRes.nextCursor ?? null;
+      setHasEarlierMessages(Boolean(msgRes.hasMore ?? msgRes.nextCursor));
+      if (msgRes.messages && msgRes.messages.length > 0) {
+        const olderMapped = msgRes.messages.map(mapApiMessage);
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const uniqueOlder = olderMapped.filter((m) => !seen.has(m.id));
+          return uniqueOlder.length > 0 ? [...uniqueOlder, ...prev] : prev;
+        });
+      }
+    } catch {
+      addToast('Could not load earlier messages', 'Please try again.', 'error');
+    } finally {
+      setLoadingEarlier(false);
+    }
+  }, [activeSession.conversationId, addToast, loadingEarlier]);
+
   const handleApprovalDecide = useCallback(
     (approvalId: string, optionId: string, expectedRevisionId: string, expectedContentHash: string) => {
       const convId = activeSession.conversationId;
@@ -4800,6 +4833,9 @@ Preview is ready in the **Video** tab. You can inspect scene cut adjustments in 
                             onApprovalDecide={handleApprovalDecide}
                             compaction={compaction}
                             connectionStatus={connectionStatus}
+                            hasEarlierMessages={hasEarlierMessages}
+                            loadingEarlier={loadingEarlier}
+                            onLoadEarlier={() => void handleLoadEarlierMessages()}
                             activeSelections={activeSelections}
                             onChangeArtifactSelection={handleChangeArtifactSelection}
                             aspectRatio={activeSession.aspectRatio || '9:16'}

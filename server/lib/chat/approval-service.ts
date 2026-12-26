@@ -100,6 +100,42 @@ function rowToApproval(row: any): StoredApprovalRecord {
   };
 }
 
+function updateEmbeddedApprovalArtifact(
+  messageId: string | null | undefined,
+  conversationId: string,
+  approvalId: string,
+  nextArtifactStatus: string,
+  nextPayloadStatus: string,
+  summaryLabel?: string,
+  chosenOptionId?: string,
+) {
+  if (!messageId) return;
+  const msg = db
+    .prepare(`SELECT structured_parts FROM conversation_messages WHERE id = ? AND conversation_id = ?`)
+    .get(messageId, conversationId) as { structured_parts: unknown } | undefined;
+  if (!msg) return;
+  const sp = safeJson<Record<string, any> | null>(msg.structured_parts, null);
+  if (!sp || !Array.isArray(sp.generativeArtifacts)) return;
+  const nextArts = sp.generativeArtifacts.map((a: any) =>
+    a && a.type === 'approval_gate' && a.payload?.approvalId === approvalId
+      ? {
+          ...a,
+          status: nextArtifactStatus,
+          ...(summaryLabel ? { summaryLabel } : {}),
+          payload: {
+            ...a.payload,
+            status: nextPayloadStatus,
+            ...(chosenOptionId ? { chosenOptionId } : {}),
+          },
+        }
+      : a,
+  );
+  db.prepare(`UPDATE conversation_messages SET structured_parts = ? WHERE id = ?`).run(
+    JSON.stringify({ ...sp, generativeArtifacts: nextArts }),
+    messageId,
+  );
+}
+
 function syncApprovalLifecycle(row: any, userId: string): StoredApprovalRecord {
   const rec = rowToApproval(row);
   if (rec.status !== 'pending') return rec;
@@ -107,6 +143,7 @@ function syncApprovalLifecycle(row: any, userId: string): StoredApprovalRecord {
   const tsMs = Date.now();
   if (rec.expiresAt && new Date(rec.expiresAt).getTime() <= tsMs) {
     db.prepare(`UPDATE conversation_approvals SET status = 'expired', updated_at = ? WHERE id = ?`).run(now(), rec.id);
+    updateEmbeddedApprovalArtifact(rec.messageId, rec.conversationId, rec.id, 'stale', 'expired');
     return { ...rec, status: 'expired' };
   }
 
@@ -114,6 +151,7 @@ function syncApprovalLifecycle(row: any, userId: string): StoredApprovalRecord {
     const liveRev = getCurrentProjectRevisionId(rec.projectId, userId);
     if (liveRev && liveRev !== rec.boundRevisionId) {
       db.prepare(`UPDATE conversation_approvals SET status = 'stale', updated_at = ? WHERE id = ?`).run(now(), rec.id);
+      updateEmbeddedApprovalArtifact(rec.messageId, rec.conversationId, rec.id, 'stale', 'stale');
       return { ...rec, status: 'stale' };
     }
   }
@@ -312,30 +350,15 @@ export function decideConversationApproval(params: {
   }
 
   // Update embedded approval_gate payload inside message if present so reloads reflect final state
-  if (current.messageId) {
-    const msg = db
-      .prepare(`SELECT structured_parts FROM conversation_messages WHERE id = ? AND conversation_id = ?`)
-      .get(current.messageId, params.conversationId) as { structured_parts: unknown } | undefined;
-    if (msg) {
-      const sp = safeJson<Record<string, any> | null>(msg.structured_parts, null);
-      if (sp && Array.isArray(sp.generativeArtifacts)) {
-        const nextArts = sp.generativeArtifacts.map((a: any) =>
-          a && a.type === 'approval_gate' && a.payload?.approvalId === current.id
-            ? {
-                ...a,
-                status: 'collapsed',
-                summaryLabel: `${nextStatus === 'approved' ? 'Approved' : 'Rejected'}: ${current.title}`,
-                payload: { ...a.payload, status: nextStatus, chosenOptionId: chosen.id },
-              }
-            : a,
-        );
-        db.prepare(`UPDATE conversation_messages SET structured_parts = ? WHERE id = ?`).run(
-          JSON.stringify({ ...sp, generativeArtifacts: nextArts }),
-          current.messageId,
-        );
-      }
-    }
-  }
+  updateEmbeddedApprovalArtifact(
+    current.messageId,
+    params.conversationId,
+    current.id,
+    'collapsed',
+    nextStatus,
+    `${nextStatus === 'approved' ? 'Approved' : nextStatus === 'cancelled' ? 'Cancelled' : 'Rejected'}: ${current.title}`,
+    chosen.id,
+  );
 
   return {
     ok: true,

@@ -846,32 +846,66 @@ messagesRouter.get('/conversations/:conversationId/tool-traces', (req, res) => {
   return res.json({ traces: listToolTraces(conv.id, req.user!.id, limit) });
 });
 
-// List messages for a conversation with cursor pagination + resume metadata
+// List messages for a conversation with reverse-cursor pagination (newest window by default) + resume metadata
 messagesRouter.get('/conversations/:conversationId/messages', (req, res) => {
   const conv = conversationOwned(req.params.conversationId, req.user!.id);
   if (!conv || conv.deleted_at) return res.status(404).json({ error: 'Conversation not found' });
 
   const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || 100, 1), 200);
-  const cursor = (req.query.cursor as string) || null;
+  const cursor = typeof req.query.cursor === 'string' && req.query.cursor.trim() ? req.query.cursor.trim() : null;
+  const order = req.query.order === 'asc' ? 'asc' : 'desc';
+
+  let cursorTs: string | null = null;
+  let cursorId: string | null = null;
+  if (cursor) {
+    const sepIdx = cursor.lastIndexOf('|');
+    if (sepIdx > 0) {
+      cursorTs = cursor.slice(0, sepIdx);
+      cursorId = cursor.slice(sepIdx + 1);
+    } else {
+      cursorTs = cursor;
+    }
+  }
 
   let query = 'SELECT * FROM conversation_messages WHERE conversation_id = ?';
   const params: any[] = [conv.id];
 
-  if (cursor) {
-    query += ' AND created_at < ?';
-    params.push(cursor);
+  if (cursorTs) {
+    if (order === 'asc') {
+      if (cursorId) {
+        query += ' AND (created_at > ? OR (created_at = ? AND id > ?))';
+        params.push(cursorTs, cursorTs, cursorId);
+      } else {
+        query += ' AND created_at > ?';
+        params.push(cursorTs);
+      }
+    } else if (cursorId) {
+      query += ' AND (created_at < ? OR (created_at = ? AND id < ?))';
+      params.push(cursorTs, cursorTs, cursorId);
+    } else {
+      query += ' AND created_at < ?';
+      params.push(cursorTs);
+    }
   }
 
-  query += ' ORDER BY created_at ASC, id ASC LIMIT ?';
+  query += order === 'asc'
+    ? ' ORDER BY created_at ASC, id ASC LIMIT ?'
+    : ' ORDER BY created_at DESC, id DESC LIMIT ?';
   params.push(limit + 1);
 
   const rows = db.prepare(query).all(...params) as any[];
   const hasMore = rows.length > limit;
-  const items = (hasMore ? rows.slice(0, limit) : rows).map(parseMessageRow);
-  const nextCursor = hasMore && items.length > 0 ? items[items.length - 1].created_at : null;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  if (order === 'desc') {
+    pageRows.reverse(); // return chronological oldest -> newest for display
+  }
+  const items = pageRows.map(parseMessageRow);
+  const boundary = order === 'asc' ? items[items.length - 1] : items[0];
+  const nextCursor = hasMore && boundary ? `${boundary.created_at}|${boundary.id}` : null;
 
   return res.json({
     messages: items,
+    hasMore,
     nextCursor,
     lastSeq: getConversationLastSeq(conv.id, req.user!.id),
     activeRun: getActiveRunForConversation(conv.id, req.user!.id),

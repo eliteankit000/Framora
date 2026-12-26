@@ -284,13 +284,15 @@ export const workspaceApi = {
     api.del<{ ok: boolean }>(`/api/conversations/${conversationId}`),
 
   // Messages
-  listMessages: (conversationId: string, params?: { cursor?: string; limit?: number }) => {
+  listMessages: (conversationId: string, params?: { cursor?: string; limit?: number; order?: 'asc' | 'desc' }) => {
     const sp = new URLSearchParams();
     if (params?.cursor) sp.set('cursor', params.cursor);
     if (params?.limit) sp.set('limit', String(params.limit));
+    if (params?.order) sp.set('order', params.order);
     const qs = sp.toString();
     return api.get<{
       messages: MessageItem[];
+      hasMore?: boolean;
       nextCursor: string | null;
       lastSeq?: number;
       activeRun?: { id: string; status: string; assistant_message_id?: string | null; last_seq?: number } | null;

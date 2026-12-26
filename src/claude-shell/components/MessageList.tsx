@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, WifiOff } from 'lucide-react';
 import { Message, FileDiffSummary, type AspectRatio, type ComposerMode, type WorkspaceSelectionContext } from '../types';
 import { UserMessage } from './UserMessage';
@@ -36,6 +36,9 @@ interface MessageListProps {
   onChangeArtifactSelection?: (artifactId: string, next: ArtifactSelection | null) => void;
   compaction?: CompactionBannerData | null;
   connectionStatus?: StreamConnectionStatus;
+  hasEarlierMessages?: boolean;
+  loadingEarlier?: boolean;
+  onLoadEarlier?: () => void;
 }
 
 const VIRTUALIZE_THRESHOLD = 60;
@@ -67,12 +70,20 @@ export const MessageList: React.FC<MessageListProps> = ({
   onChangeArtifactSelection,
   compaction,
   connectionStatus,
+  hasEarlierMessages,
+  loadingEarlier,
+  onLoadEarlier,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const heightsRef = useRef<Map<string, number>>(new Map());
   const rafScrollRef = useRef<number | null>(null);
   const stickyBottomRef = useRef(true);
+  const prependAnchorRef = useRef<{
+    prevScrollHeight: number;
+    prevScrollTop: number;
+    firstId: string | undefined;
+  } | null>(null);
 
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [scrollTop, setScrollTop] = useState(0);
@@ -197,6 +208,33 @@ export const MessageList: React.FC<MessageListProps> = ({
     });
   }, []);
 
+  // Restore scroll anchor after prepending older messages so viewport does not jump
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const el = containerRef.current;
+    if (!anchor || !el) return;
+    if (messages[0]?.id !== anchor.firstId) {
+      const delta = el.scrollHeight - anchor.prevScrollHeight;
+      el.scrollTop = Math.max(0, anchor.prevScrollTop + delta);
+      setScrollTop(el.scrollTop);
+      prependAnchorRef.current = null;
+    }
+  }, [messages]);
+
+  const handleLoadEarlierClick = useCallback(() => {
+    if (!onLoadEarlier || loadingEarlier) return;
+    const el = containerRef.current;
+    if (el) {
+      stickyBottomRef.current = false;
+      prependAnchorRef.current = {
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+        firstId: messages[0]?.id,
+      };
+    }
+    onLoadEarlier();
+  }, [onLoadEarlier, loadingEarlier, messages]);
+
   // Stick to bottom smoothly while user is anchored at the bottom (rAF throttled)
   useEffect(() => {
     if (!stickyBottomRef.current) return;
@@ -316,6 +354,20 @@ export const MessageList: React.FC<MessageListProps> = ({
         className="flex-1 overflow-y-auto px-4 md:px-8 py-6 claude-scroll"
       >
         <div className="max-w-[768px] mx-auto w-full">
+          {hasEarlierMessages && onLoadEarlier && (
+            <div className="mb-3 flex justify-center">
+              <button
+                type="button"
+                data-testid="chat-load-earlier"
+                disabled={Boolean(loadingEarlier)}
+                onClick={handleLoadEarlierClick}
+                className="min-h-[44px] sm:min-h-[32px] px-3.5 py-1 rounded-full text-[11.5px] font-mono border border-[var(--cc-border)] bg-[var(--cc-sidebar)] text-[var(--cc-muted)] hover:text-[var(--cc-text)] hover:border-[var(--cc-border-strong)] disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                {loadingEarlier ? 'Loading earlier messages…' : 'Load earlier messages'}
+              </button>
+            </div>
+          )}
+
           {compaction && compactionIndex === -1 && virtualSlice.start === 0 && (
             <div
               data-testid="chat-compaction-divider"

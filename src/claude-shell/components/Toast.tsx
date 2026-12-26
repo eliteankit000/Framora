@@ -21,7 +21,7 @@ export const Toast: React.FC<ToastProps> = ({ toasts, onDismiss }) => {
       role="status"
       aria-live="polite"
       aria-atomic="false"
-      className="fixed bottom-4 right-4 flex flex-col gap-2 max-w-sm w-full select-none pointer-events-none"
+      className="fixed top-14 right-4 left-4 sm:left-auto flex flex-col gap-2 max-w-sm sm:w-full select-none pointer-events-none"
       style={{ zIndex: 'var(--z-toast, 70)' as any }}
     >
       {toasts.map((t) => (
@@ -50,10 +50,12 @@ export const Toast: React.FC<ToastProps> = ({ toasts, onDismiss }) => {
           </div>
 
           <button
+            type="button"
+            aria-label="Dismiss notification"
             onClick={() => onDismiss(t.id)}
-            className="p-1 rounded-sm text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors"
+            className="min-w-[32px] min-h-[32px] flex items-center justify-center p-1 rounded-sm text-[var(--cc-muted)] hover:text-[var(--cc-text)] transition-colors cursor-pointer"
           >
-            <X size={13} />
+            <X size={13} aria-hidden="true" />
           </button>
         </div>
       ))}

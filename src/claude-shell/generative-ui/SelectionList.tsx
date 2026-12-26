@@ -55,7 +55,7 @@ export const SelectionList: React.FC<SelectionListProps> = ({
       aria-activedescendant={activeIndex >= 0 ? `${artifactId}-opt-${itemIds[activeIndex]}` : undefined}
       data-testid={`selection-listbox-${artifactId}`}
       onKeyDown={handleKeyDown}
-      className="space-y-1.5 rounded-[var(--radius-sm,9px)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cc-accent)]"
+      className="space-y-1.5 rounded-[var(--radius-sm,9px)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--cc-accent)]/60 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--cc-card)]"
     >
       {items.map((item, idx) => {
         const isSelected = selectedIds.includes(item.id);

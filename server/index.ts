@@ -108,6 +108,40 @@ for (const prefix of [
   '/api/projects/:id/scripts/generate', '/api/scripts', '/api/dna', '/api/references',
   '/api/projects', '/api/render-jobs', '/api/account/export', '/api/admin', '/api/reverse-engineering',
 ]) app.use(prefix, expensive);
+/** Per-user and per-conversation rate limits for chat writes, approvals, and selections. */
+const chatSendUserLimit = rateLimit('chat-send', 60, 60_000);
+const chatApprovalLimit = rateLimit('chat-approval', 30, 60_000);
+const chatSelectionLimit = rateLimit('chat-selection', 120, 60_000);
+const chatConvSendLimit: express.RequestHandler = async (req, res, next) => {
+  if (req.method !== 'POST') return next();
+  const key = `chat-conv:${req.user?.id ?? req.ip}:${String(req.params.conversationId || '')}`;
+  try {
+    const result = await rateLimiterBackend.check(key, 40, 60_000);
+    if (!result.allowed) {
+      return res.status(429).json({ error: 'Too many messages in this conversation — wait a moment and try again.' });
+    }
+    return next();
+  } catch {
+    if (isProd) return res.status(503).json({ error: 'Rate limiting service unavailable' });
+    return next();
+  }
+};
+app.use('/api/conversations/:conversationId/messages', (req, res, next) =>
+  req.method === 'POST' ? chatSendUserLimit(req, res, next) : next(),
+);
+app.use('/api/conversations/:conversationId/messages', chatConvSendLimit);
+app.use('/api/messages/:id/retry', (req, res, next) =>
+  req.method === 'POST' ? chatSendUserLimit(req, res, next) : next(),
+);
+app.use('/api/messages/:id/edit-resend', (req, res, next) =>
+  req.method === 'POST' ? chatSendUserLimit(req, res, next) : next(),
+);
+app.use('/api/conversations/:conversationId/approvals/:approvalId/decide', (req, res, next) =>
+  req.method === 'POST' ? chatApprovalLimit(req, res, next) : next(),
+);
+app.use('/api/conversations/:conversationId/selections', (req, res, next) =>
+  req.method === 'POST' || req.method === 'DELETE' ? chatSelectionLimit(req, res, next) : next(),
+);
 // Public styles router mounted first so public catalog reads are not intercepted by auth-guarded routers
 app.use('/api', publicStylesRouter);
 app.use('/api', projectsRouter);
