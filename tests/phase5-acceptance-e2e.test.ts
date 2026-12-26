@@ -232,8 +232,8 @@ test('Phase 5 Acceptance Chromium E2E: J-01, J-05 stale lock, J-06 Esc interrupt
     await context.addCookies([{ name: cookieName, value: cookieVal, url: baseUrl, httpOnly: true }]);
 
     const page = await context.newPage();
-    page.on('pageerror', (e) => pageErrors.push(e.message));
-    page.on('console', (m) => {
+    page.on('pageerror', (e: any) => pageErrors.push(e.message));
+    page.on('console', (m: any) => {
       if (m.type() === 'error') {
         const txt = m.text();
         // Ignore expected aborted SSE fetch errors triggered deliberately by J-07 & expected 409 stale approval response
@@ -375,7 +375,7 @@ test('Phase 5 Acceptance Chromium E2E: J-01, J-05 stale lock, J-06 Esc interrupt
 
     // Force first /events SSE request to drop once BEFORE navigating to conv3 so reconnect recovery is truly exercised (J-07)
     let droppedOnce = false;
-    await page.route(`**/api/conversations/${conv3}/events*`, async (route) => {
+    await page.route(`**/api/conversations/${conv3}/events*`, async (route: any) => {
       if (!droppedOnce) {
         droppedOnce = true;
         await route.abort('failed');
@@ -390,7 +390,7 @@ test('Phase 5 Acceptance Chromium E2E: J-01, J-05 stale lock, J-06 Esc interrupt
     // Inject streamPaceMs=100 on the first POST /messages ONLY (real server + CreateModeResponder streams via SSE)
     // Also delay the first chunk delivery ONLY on a real prompt that yields many chunks (10 detailed ideas)
     let pacedOnce = false;
-    await page.route(`**/api/conversations/${conv3}/messages`, async (route) => {
+    await page.route(`**/api/conversations/${conv3}/messages`, async (route: any) => {
       const req = route.request();
       if (req.method() === 'POST' && !pacedOnce) {
         pacedOnce = true;

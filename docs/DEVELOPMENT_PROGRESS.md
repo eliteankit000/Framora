@@ -1726,3 +1726,33 @@ Completed an independent end-to-end 12-phase production readiness audit (`docs/t
   - `DEF-04` / `DEF-05` / `DEF-06`: Switched `server/lib/edit-mode/intelligence-engine.ts` FFmpeg spawn to resolved `FFMPEG` + `buildChildProcessEnv`, added `AND user_id = ?` in `reference-styles.ts:537`, removed dead branches in `orchestrator.ts` & nullability errors in `generative-ui.ts` (`server/` TS errors = `0`), fixed `320px` mobile header hamburger clipping in `LandingHeader.tsx` (`offscreenCount: 0`), and replaced stale SQLite health checks in `scripts/boot.sh`.
 - **Retained Blockers (`NO-GO` Drivers):** Intentional production boot halts (`server/index.ts:153`, `server/worker.ts:31`), `CLOUD_RENDER_WORKER_CONFIGURED=false`, `BILLING_COMMERCIAL_CONFIGURED=false`, `370` `db.prepare()` calls across `13` routes bypassing PG16 RLS (`SEC-PG-01`), unprovisioned external infra (`Docker`/`ClamAV`/`Redis`/`S3`/API keys), and `reverse-engineering/worker/step` E2E failure (`rjob status: 'failed'`).
 
+
+
+### 2026-12-26 — Edit Mode Workspace Removal & Shared Chat Core + Selection-Only Artifact System (Phases 0–5)
+
+Branch `chore/remove-edit-workspace` (backup tag `pre-workspace-removal` @ `2523fa2`; local-only commits, **zero pushes**, **zero `.env` files**, **zero new dependencies**, **zero remote Supabase migrations** — remote project `lhqtouhmnzfjrvqpgmwy` remains untouched at migration `029`).
+
+- **Edit Mode Workspace Removal (`84b8b74`, `d47813f`, `3e27001`, `c33f609`, `217c0de`):**
+  - Removed 32 workspace-only files (`8,930` lines) under `src/claude-shell/edit-workspace/`, the `Open workspace` toggle, view switch, `TopBar` slot, `workspaceMinimal` Composer variant, and `VITE_EDIT_WORKSPACE_ENABLED`.
+  - Preserved `Sidebar.tsx` back/forward arrow removal (`WS-041`), backend/DB/worker services, and added per-file Edit chat media rights confirmation. Updated `docs/EDIT_WORKSPACE_TRACEABILITY.md`.
+- **Phase 1 — Chat Core (`42196d9`, `484c889`, `dbfd169`):**
+  - Added additive migration `030_chat_core_events_and_selections.sql` (local PGlite only), append-only event store, 13-event SSE streaming with `Last-Event-ID`/seq resume & idempotency, context compaction, non-destructive retry & edit-resend branching, `SafeMarkdown`, `ActivityGroup`, `PlanChecklist`, `InlineApprovalCard`, `multiTabSync`, and windowed virtualization.
+- **Phase 2 — Artifact Framework (`be9701a`, `7073593`, `9863714`, `44646bf`):**
+  - Added additive migration `031_artifact_policy_gate_and_selections.sql` (local PGlite only), server-enforced progressive-disclosure policy gate (covering both legacy `artifacts` and `generativeArtifacts`) with audit logging, lifecycle states, keyboard `SelectionList` / `OptionPickerArtifact`, and server-validated persistent selection chips.
+- **Phase 3 — Artifact Migration & Catalog (`23bcb50`, `679e917`, `18a7056`):**
+  - Registered all 12 canonical selection-only catalog types on client + server (`SelectionOnlyCatalog.tsx`), gated `executedResults.*` cards behind `policyApprovedExecutedCards`, consolidated uploads exclusively into the prompt box `+` flow, and converted `ScriptEditorArtifact.tsx` to read-only.
+- **Phase 4 — Orchestration & Approvals (`9200558`, `af7932a`, `6c4e280`):**
+  - Added additive migration `032_approvals_and_tool_traces.sql` (local PGlite only, `ENABLE` + `FORCE ROW LEVEL SECURITY`), hash+revision-bound approvals (`403 AI_SELF_APPROVAL_FORBIDDEN`, `409 APPROVAL_REVISION_MISMATCH`/`EXPIRED`/`STALE`), typed tool bridge with budgets/timeouts/append-only secret-scrubbed traces, prompt-injection delimiter escaping in `context-resolver.ts`, collapsed summary chip in `ApprovalGateArtifactView`, and fail-closed `rightsConfirmed: false` defaults (`edit-mode-studio.ts:129`, `edit-mode/orchestrator.ts`, `useEditWorkspace.ts:139`).
+- **Phase 5 — Hardening & Acceptance (`630a955`, `cbc2693`):**
+  - Moved `Toast.tsx` to `top-14 right-4` (with `aria-label="Dismiss notification"`) clearing the composer; softened `SelectionList.tsx` outer focus ring (`ring-1`); switched `GET /api/conversations/:id/messages` to default newest-window compound keyset reverse-cursor pagination (`<created_at>|<id>`, `hasMore`) with scroll-anchored `Load earlier messages`; added `updateEmbeddedApprovalArtifact` so stale/expired transitions lock embedded message JSON; fixed `ClaudeCodeShell.tsx:4184` so `202 Accepted` streaming runs keep `isStreaming = true` until `message.end` (enabling `Enter` queuing & `Esc` interruption); added per-user/per-conversation chat write rate limits in `server/index.ts` reusing `rateLimiterBackend`.
+  - Follow-up type-safety fixes: `approval-service.ts` (`CreateApprovalInput = z.input<typeof createApprovalSchema>`), `selective-edit.ts` fail-closed guard on missing `manifestId`/`approvalId` (`409`), and typed Playwright listener callbacks in `phase5-acceptance-e2e.test.ts`.
+- **Verification Results (exit codes observed):**
+  - `npx tsc --noEmit -p tsconfig.json` -> `0`; `npm run design:check` -> `0` (`0` violations across `35` active files); `npm run build` -> `0` (`2,403` modules); `npm run test:security` -> `0` (migrations `001`–`032`).
+  - Unit & catalog (`chat-core-unit`, `artifact-framework-unit`, `artifact-catalog-policy`, `generative-ui-unit`, `orchestration-approvals-unit`) -> `0` (`36/36`).
+  - Integration (`chat-core-integration`, `artifact-framework-integration`, `orchestration-approvals-integration`, `phase5-hardening-integration`) -> `0` (`4/4`).
+  - Chromium E2E (`chat-core-e2e`, `artifact-framework-e2e`, `orchestration-approvals-e2e`, `phase5-acceptance-e2e`) -> `0` (`4/4`; `sseDroppedAndReconnected: true`, `0` dupes, `0` page/console errors; `1,050`-msg thread metrics: `domMessages: 17`, typing latency `avg 23.09 ms / max 89.6 ms`, scroll frames `avg 20.57 ms / max 34.6 ms`, `reducedMotion: 0s`).
+- **Remaining `UNVERIFIED` / `BLOCKED` Owner Decisions:**
+  - Remote Supabase migrations `030`–`032` (`BLOCKED` pending explicit owner authorization).
+  - Manual NVDA/VoiceOver/JAWS assistive-technology audit (`UNVERIFIED`).
+  - Live AI provider keys, production Redis (`REDIS_URL`), MinIO/S3, and Docker worker infrastructure (`BLOCKED`).
+  - Decision on converting or retaining the 24 older inline-form Create/Edit/RE workflow artifact components (zero upload controls remain in any of them; `ReverseReferenceUploadControl.tsx` is unmounted outside `useReverseReferenceUpload` type reference).

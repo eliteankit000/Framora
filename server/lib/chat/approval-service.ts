@@ -30,7 +30,7 @@ export const createApprovalSchema = z
   })
   .strict();
 
-export type CreateApprovalInput = z.infer<typeof createApprovalSchema>;
+export type CreateApprovalInput = z.input<typeof createApprovalSchema>;
 
 export interface StoredApprovalRecord {
   id: string;

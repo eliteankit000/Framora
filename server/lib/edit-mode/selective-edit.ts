@@ -665,6 +665,12 @@ export async function applyProposalAndOptionallyRender(params: {
 
   let selectiveRenderResult: any = null;
   if (params.executeSelective) {
+    if (!prep.manifestId || !prep.approvalId) {
+      throw Object.assign(
+        new Error('Selective re-edit requires both a compiled manifest and an approved revision.'),
+        { status: 409 },
+      );
+    }
     selectiveRenderResult = await executeApprovedEditJob({
       userId: params.userId,
       projectId: prep.projectId,
