@@ -4,5 +4,6 @@ members = [
     "crates/framora-core",
     "crates/framora-sandbox",
     "crates/framora-supervisor",
+    "crates/framora-media",
     "src-tauri",
 ]
