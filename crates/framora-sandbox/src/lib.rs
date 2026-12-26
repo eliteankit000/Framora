@@ -1,23 +1,30 @@
+pub mod acl_journal;
+pub mod error;
+pub mod path_safety;
 pub mod policy;
 #[cfg(not(windows))]
 pub mod unix;
 #[cfg(windows)]
 pub mod windows;
 
+pub use error::SandboxError;
 pub use policy::{
     broker_resolve_scratch_path, build_clean_env, ensure_dir_exists, SandboxPolicy, SandboxTier,
 };
 
 #[cfg(not(windows))]
-pub use unix::UnixJobGuard as ProcessTreeGuard;
+pub use unix::{reconcile_stale_grants, SandboxedChild, UnixJobGuard as ProcessTreeGuard};
 #[cfg(windows)]
 pub use windows::{
-    WindowsJobGuard as ProcessTreeGuard, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
+    appcontainer_profile_exists, current_process_handle_count, dacl_contains_sid_str, is_pid_alive,
+    reconcile_stale_grants, SandboxedChild, WindowsJobGuard as ProcessTreeGuard,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path_safety::{canonicalize_verified_sandbox_path, validate_raw_host_path};
 
     #[test]
     fn clean_env_strips_secrets_and_blocks_traversal() {
@@ -31,5 +38,41 @@ mod tests {
             .any(|v| v.contains("sk-test-secret-must-not-leak")));
         assert!(broker_resolve_scratch_path(&policy, "../../etc/passwd").is_err());
         std::env::remove_var("OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn rejects_traversal_unc_device_ads_and_protected_roots() {
+        assert!(validate_raw_host_path(std::path::Path::new("relative\\dir")).is_err());
+        assert!(validate_raw_host_path(std::path::Path::new(r"\\server\share\foo")).is_err());
+        assert!(validate_raw_host_path(std::path::Path::new(r"\\.\PhysicalDrive0")).is_err());
+        assert!(validate_raw_host_path(std::path::Path::new(r"C:\foo\..\bar")).is_err());
+        assert!(validate_raw_host_path(std::path::Path::new(r"C:\foo\file.txt:stream")).is_err());
+        assert!(validate_raw_host_path(std::path::Path::new(r"C:\foo\CON")).is_err());
+
+        assert!(
+            canonicalize_verified_sandbox_path(std::path::Path::new(r"C:\"), true, false).is_err()
+        );
+        assert!(canonicalize_verified_sandbox_path(
+            std::path::Path::new(r"C:\Windows\System32"),
+            true,
+            false
+        )
+        .is_err());
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            assert!(canonicalize_verified_sandbox_path(
+                std::path::Path::new(&profile),
+                true,
+                false
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_network_flag_without_signed_capability() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut policy = SandboxPolicy::default_confined(tmp.path().to_path_buf());
+        policy.allow_network = true;
+        assert!(policy.validate().is_err());
     }
 }

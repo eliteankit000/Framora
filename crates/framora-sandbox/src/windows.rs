@@ -1,28 +1,538 @@
-//! Windows native process-tree containment via Win32 Job Objects.
+//! Windows native process-tree, AppContainer/LPAC, handle-list, and NTFS DACL sandbox.
 //!
-//! Enforces:
-//! - `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (zero orphan child processes on cancel or crash)
-//! - `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (blocks fork bombs)
-//! - `JOB_OBJECT_LIMIT_JOB_MEMORY` (caps committed memory across the entire tree)
-//! - `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`
-//! - NO `BREAKAWAY_OK` / `SILENT_BREAKAWAY_OK`
-//! - `CREATE_NO_WINDOW` (prevents flashing console windows on Windows)
-//! - `BELOW_NORMAL_PRIORITY_CLASS` (keeps desktop UI responsive on low-core CPUs)
+//! Security guarantees (all fail-closed, zero unsandboxed fallback):
+//! 1. Dedicated per-job AppContainer SID (`CreateAppContainerProfile`) with zero capabilities by default,
+//!    plus optional LPAC (`PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY = OPT_OUT`).
+//! 2. Explicit handle allowlist (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) limited strictly to child stdio pipes.
+//! 3. Pre-execution Job Object attachment (`PROC_THREAD_ATTRIBUTE_JOB_LIST` + `CREATE_SUSPENDED` + `IsProcessInJob` check):
+//!    - `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+//!    - `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`
+//!    - `JOB_OBJECT_LIMIT_JOB_MEMORY` & `JOB_OBJECT_LIMIT_PROCESS_MEMORY`
+//!    - `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`
+//!    - `JobObjectCpuRateControlInformation` (`HARD_CAP`)
+//!    - `JobObjectBasicUIRestrictions` (desktop, clipboard, hooks/handles, display/system params)
+//!    - ZERO `BREAKAWAY_OK` / `SILENT_BREAKAWAY_OK`
+//! 4. NTFS persistent-ACL verification (`GetVolumeInformationW`), path safety & reparse/hardlink guards,
+//!    per-SID DACL merge (`GetNamedSecurityInfoW` + `SetEntriesInAclW` + `SetNamedSecurityInfoW`),
+//!    atomic ACL rollback journal before grant, and automatic crash/drop cleanup.
 
-use crate::policy::SandboxPolicy;
-use std::os::windows::io::AsRawHandle;
-use std::process::Child;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
-    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+use crate::acl_journal::{
+    load_all_journals, remove_journal, write_journal_atomic, AclJournalRecord,
 };
+use crate::error::SandboxError;
+use crate::path_safety::{canonicalize_verified_sandbox_path, ensure_not_protected_grant_target};
+use crate::policy::{build_clean_env, SandboxPolicy, SandboxTier};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, SetHandleInformation, BOOL, ERROR_ALREADY_EXISTS,
+    ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW,
+    SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, REVOKE_ACCESS, SE_FILE_OBJECT,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::Isolation::{
+    CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+};
+use windows_sys::Win32::Security::{
+    AclSizeInformation, EqualSid, FreeSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
+    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, NO_INHERITANCE,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_TRAVERSE, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicUIRestrictions,
+    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+    JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+};
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentProcessId,
+    GetExitCodeProcess, GetProcessHandleCount, InitializeProcThreadAttributeList, OpenProcess,
+    ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+};
+use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
+static ACL_MUTEX: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessLevel {
+    ReadOnly,
+    ReadExecute,
+    ReadWriteDelete,
+}
+
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(Some(0)).collect()
+}
+
+fn str_to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn hresult_from_win32(err: u32) -> i32 {
+    if err == 0 {
+        0
+    } else {
+        ((err & 0x0000_FFFF) | 0x8007_0000) as i32
+    }
+}
+
+/// Quotes an argument according to Win32 `CommandLineToArgvW` rules.
+fn quote_win32_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::from('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                if backslashes > 0 {
+                    out.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                }
+                out.push(ch);
+            }
+        }
+    }
+    if backslashes > 0 {
+        out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    }
+    out.push('"');
+    out
+}
+
+fn build_unicode_env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
+    let mut pairs: Vec<(&String, &String)> = env.iter().collect();
+    pairs.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    let mut block = Vec::new();
+    for (k, v) in pairs {
+        let entry = format!("{k}={v}");
+        block.extend(OsStr::new(&entry).encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn sid_to_string(sid: PSID) -> Result<String, SandboxError> {
+    let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe { ConvertSidToStringSidW(sid, &mut wide_ptr) };
+    if ok == 0 || wide_ptr.is_null() {
+        return Err(SandboxError::AppContainerSetup(format!(
+            "ConvertSidToStringSidW failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *wide_ptr.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide_ptr, len) });
+    unsafe { LocalFree(wide_ptr as HLOCAL) };
+    Ok(s)
+}
+
+unsafe fn apply_appcontainer_ace(
+    path: &Path,
+    sid: PSID,
+    level: AccessLevel,
+) -> Result<(), SandboxError> {
+    let _guard = ACL_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let is_dir = std::fs::symlink_metadata(path)
+        .map_err(|e| SandboxError::DaclMutation {
+            path: path.to_path_buf(),
+            detail: format!("metadata failed: {e}"),
+        })?
+        .is_dir();
+
+    let access_mask = match (level, is_dir) {
+        (AccessLevel::ReadOnly, true) => FILE_GENERIC_READ | FILE_TRAVERSE | SYNCHRONIZE,
+        (AccessLevel::ReadOnly, false) => FILE_GENERIC_READ | SYNCHRONIZE,
+        (AccessLevel::ReadExecute, true) => {
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | FILE_TRAVERSE | SYNCHRONIZE
+        }
+        (AccessLevel::ReadExecute, false) => FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | SYNCHRONIZE,
+        (AccessLevel::ReadWriteDelete, true) => {
+            FILE_GENERIC_READ
+                | FILE_GENERIC_WRITE
+                | FILE_GENERIC_EXECUTE
+                | FILE_TRAVERSE
+                | FILE_DELETE_CHILD
+                | DELETE
+                | SYNCHRONIZE
+        }
+        (AccessLevel::ReadWriteDelete, false) => {
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | SYNCHRONIZE
+        }
+    };
+
+    let wide_path = to_wide_null(path.as_os_str());
+    let mut old_dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+
+    let res = GetNamedSecurityInfoW(
+        wide_path.as_ptr(),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        &mut old_dacl,
+        std::ptr::null_mut(),
+        &mut sd,
+    );
+    if res != ERROR_SUCCESS {
+        return Err(SandboxError::DaclMutation {
+            path: path.to_path_buf(),
+            detail: format!("GetNamedSecurityInfoW failed with Win32 error {res}"),
+        });
+    }
+
+    let ea = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: access_mask,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: if is_dir {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
+        },
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: 0,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sid as *mut u16,
+        },
+    };
+
+    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+    let acl_res = SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl);
+    if acl_res != ERROR_SUCCESS {
+        if !sd.is_null() {
+            LocalFree(sd as HLOCAL);
+        }
+        return Err(SandboxError::DaclMutation {
+            path: path.to_path_buf(),
+            detail: format!("SetEntriesInAclW(GRANT) failed with Win32 error {acl_res}"),
+        });
+    }
+
+    let mut mut_path = wide_path;
+    let set_res = SetNamedSecurityInfoW(
+        mut_path.as_mut_ptr(),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        new_dacl,
+        std::ptr::null_mut(),
+    );
+
+    if !new_dacl.is_null() {
+        LocalFree(new_dacl as HLOCAL);
+    }
+    if !sd.is_null() {
+        LocalFree(sd as HLOCAL);
+    }
+    if set_res != ERROR_SUCCESS {
+        return Err(SandboxError::DaclMutation {
+            path: path.to_path_buf(),
+            detail: format!("SetNamedSecurityInfoW(GRANT) failed with Win32 error {set_res}"),
+        });
+    }
+    Ok(())
+}
+
+unsafe fn revoke_appcontainer_ace(path: &Path, sid: PSID) -> Result<(), SandboxError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let _guard = ACL_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let wide_path = to_wide_null(path.as_os_str());
+    let mut old_dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+
+    let res = GetNamedSecurityInfoW(
+        wide_path.as_ptr(),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        &mut old_dacl,
+        std::ptr::null_mut(),
+        &mut sd,
+    );
+    if res != ERROR_SUCCESS {
+        return Err(SandboxError::DaclMutation {
+            path: path.to_path_buf(),
+            detail: format!("GetNamedSecurityInfoW(REVOKE) failed with Win32 error {res}"),
+        });
+    }
+
+    let ea = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: 0,
+        grfAccessMode: REVOKE_ACCESS,
+        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: 0,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sid as *mut u16,
+        },
+    };
+
+    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+    let acl_res = SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl);
+    if acl_res != ERROR_SUCCESS {
+        if !sd.is_null() {
+            LocalFree(sd as HLOCAL);
+        }
+        return Err(SandboxError::DaclMutation {
+            path: path.to_path_buf(),
+            detail: format!("SetEntriesInAclW(REVOKE) failed with Win32 error {acl_res}"),
+        });
+    }
+
+    let mut mut_path = wide_path;
+    let set_res = SetNamedSecurityInfoW(
+        mut_path.as_mut_ptr(),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        new_dacl,
+        std::ptr::null_mut(),
+    );
+    if !new_dacl.is_null() {
+        LocalFree(new_dacl as HLOCAL);
+    }
+    if !sd.is_null() {
+        LocalFree(sd as HLOCAL);
+    }
+    if set_res != ERROR_SUCCESS {
+        return Err(SandboxError::DaclMutation {
+            path: path.to_path_buf(),
+            detail: format!("SetNamedSecurityInfoW(REVOKE) failed with Win32 error {set_res}"),
+        });
+    }
+    Ok(())
+}
+
+/// Checks whether `path`'s current DACL contains any ACE matching `sid_str`.
+pub fn dacl_contains_sid_str(path: &Path, sid_str: &str) -> Result<bool, SandboxError> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let wide_sid = str_to_wide_null(sid_str);
+    let mut sid: PSID = std::ptr::null_mut();
+    let ok = unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut sid) };
+    if ok == 0 || sid.is_null() {
+        return Err(SandboxError::AppContainerSetup(format!(
+            "ConvertStringSidToSidW failed for {sid_str}"
+        )));
+    }
+    let res = unsafe { dacl_contains_sid(path, sid) };
+    unsafe { LocalFree(sid as HLOCAL) };
+    res
+}
+
+unsafe fn dacl_contains_sid(path: &Path, target_sid: PSID) -> Result<bool, SandboxError> {
+    let wide_path = to_wide_null(path.as_os_str());
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+
+    let res = GetNamedSecurityInfoW(
+        wide_path.as_ptr(),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        &mut dacl,
+        std::ptr::null_mut(),
+        &mut sd,
+    );
+    if res != ERROR_SUCCESS {
+        return Err(SandboxError::DaclMutation {
+            path: path.to_path_buf(),
+            detail: format!("GetNamedSecurityInfoW inspect failed: {res}"),
+        });
+    }
+
+    let mut present: BOOL = 0;
+    let mut defaulted: BOOL = 0;
+    let mut sd_dacl: *mut ACL = std::ptr::null_mut();
+    let mut found = false;
+
+    if GetSecurityDescriptorDacl(sd, &mut present, &mut sd_dacl, &mut defaulted) != 0
+        && present != 0
+        && !sd_dacl.is_null()
+    {
+        let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+        if GetAclInformation(
+            sd_dacl,
+            &mut info as *mut _ as *mut _,
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ) != 0
+        {
+            for i in 0..info.AceCount {
+                let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                if GetAce(sd_dacl, i, &mut ace_ptr) != 0 && !ace_ptr.is_null() {
+                    let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                    // Explicit or inherited access-allowed ACE (`ACCESS_ALLOWED_ACE_TYPE == 0`)
+                    if ace.Header.AceType == 0 {
+                        let ace_sid = &ace.SidStart as *const u32 as PSID;
+                        if EqualSid(ace_sid, target_sid) != 0 {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !sd.is_null() {
+        LocalFree(sd as HLOCAL);
+    }
+    Ok(found)
+}
+
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe { CloseHandle(handle) };
+    ok != 0 && code == STILL_ACTIVE as u32
+}
+
+/// Cleans up orphaned ACL grants and AppContainer profiles left behind by crashed supervisors.
+pub fn reconcile_stale_grants(journal_dir: &Path) -> Result<usize, SandboxError> {
+    let records = load_all_journals(journal_dir);
+    let mut cleaned = 0usize;
+    for (jpath, rec) in records {
+        if is_pid_alive(rec.owner_pid) {
+            continue;
+        }
+        let wide_sid = str_to_wide_null(&rec.sid_string);
+        let mut sid: PSID = std::ptr::null_mut();
+        if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut sid) } != 0 && !sid.is_null() {
+            for p in &rec.granted_paths {
+                let _ = unsafe { revoke_appcontainer_ace(p, sid) };
+            }
+            unsafe { LocalFree(sid as HLOCAL) };
+        }
+        let wide_profile = str_to_wide_null(&rec.profile_name);
+        unsafe {
+            let _ = DeleteAppContainerProfile(wide_profile.as_ptr());
+        }
+        remove_journal(&jpath);
+        cleaned += 1;
+    }
+    Ok(cleaned)
+}
+
+/// Checks whether a given AppContainer profile SID still exists in Windows' user AppContainer mappings.
+pub fn appcontainer_profile_exists(profile_name: &str) -> bool {
+    let wide_profile = str_to_wide_null(profile_name);
+    let mut sid: PSID = std::ptr::null_mut();
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(wide_profile.as_ptr(), &mut sid) };
+    if hr < 0 || sid.is_null() {
+        return false;
+    }
+    let sid_str = sid_to_string(sid);
+    unsafe { FreeSid(sid) };
+    let Ok(sid_str) = sid_str else {
+        return false;
+    };
+    let subkey = format!(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\{sid_str}"
+    );
+    let wide_sub = str_to_wide_null(&subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide_sub.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc == ERROR_SUCCESS {
+        unsafe { RegCloseKey(hkey) };
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns the current Win32 open handle count for this supervisor process (for leak verification).
+pub fn current_process_handle_count() -> u32 {
+    let mut count: u32 = 0;
+    unsafe {
+        let _ = GetProcessHandleCount(GetCurrentProcess(), &mut count);
+    }
+    count
+}
+
+/// Kernel Job Object guard enforcing process tree termination, process cap,
+/// job/process memory caps, hard CPU cap, and UI isolation.
 pub struct WindowsJobGuard {
     handle: HANDLE,
 }
@@ -31,33 +541,96 @@ unsafe impl Send for WindowsJobGuard {}
 unsafe impl Sync for WindowsJobGuard {}
 
 impl WindowsJobGuard {
+    pub fn raw_handle(&self) -> HANDLE {
+        self.handle
+    }
+
     pub fn create(policy: &SandboxPolicy) -> Result<Self, String> {
         policy.validate()?;
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {
-            return Err("CreateJobObjectW failed".to_string());
+            return Err(SandboxError::JobObjectSetup(format!(
+                "CreateJobObjectW failed: {}",
+                std::io::Error::last_os_error()
+            ))
+            .into());
         }
 
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
             | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-        info.BasicLimitInformation.ActiveProcessLimit = policy.max_processes;
-        info.JobMemoryLimit = (policy.max_memory_mb as usize) * 1024 * 1024;
+        ext.BasicLimitInformation.ActiveProcessLimit = policy.max_processes;
+        ext.ProcessMemoryLimit = (policy.max_process_memory_mb as usize) * 1024 * 1024;
+        ext.JobMemoryLimit = (policy.max_memory_mb as usize) * 1024 * 1024;
 
-        let ok = unsafe {
+        let ok_ext = unsafe {
             SetInformationJobObject(
                 handle,
                 JobObjectExtendedLimitInformation,
-                &info as *const _ as *const _,
+                &ext as *const _ as *const _,
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
         };
-        if ok == 0 {
+        if ok_ext == 0 {
+            let err = std::io::Error::last_os_error();
             unsafe { CloseHandle(handle) };
-            return Err("SetInformationJobObject failed".to_string());
+            return Err(SandboxError::JobObjectSetup(format!(
+                "SetInformationJobObject(ExtendedLimit) failed: {err}"
+            ))
+            .into());
         }
+
+        let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { std::mem::zeroed() };
+        cpu.ControlFlags =
+            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+        cpu.Anonymous.CpuRate = policy.cpu_rate_percent.clamp(1, 100) * 100;
+        let ok_cpu = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectCpuRateControlInformation,
+                &cpu as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        };
+        if ok_cpu == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { CloseHandle(handle) };
+            return Err(SandboxError::JobObjectSetup(format!(
+                "SetInformationJobObject(CpuRateControl) failed: {err}"
+            ))
+            .into());
+        }
+
+        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                | JOB_OBJECT_UILIMIT_HANDLES
+                | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        };
+        let ok_ui = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectBasicUIRestrictions,
+                &ui as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            )
+        };
+        if ok_ui == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { CloseHandle(handle) };
+            return Err(SandboxError::JobObjectSetup(format!(
+                "SetInformationJobObject(BasicUIRestrictions) failed: {err}"
+            ))
+            .into());
+        }
+
         Ok(Self { handle })
     }
 
@@ -87,4 +660,740 @@ impl Drop for WindowsJobGuard {
             }
         }
     }
+}
+
+struct PipePair {
+    read: HANDLE,
+    write: HANDLE,
+}
+
+unsafe fn create_pipe_uninherited() -> Result<PipePair, SandboxError> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 0,
+    };
+    let mut read: HANDLE = std::ptr::null_mut();
+    let mut write: HANDLE = std::ptr::null_mut();
+    if CreatePipe(&mut read, &mut write, &sa, 0) == 0 {
+        return Err(SandboxError::SpawnFailed(format!(
+            "CreatePipe failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(PipePair { read, write })
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+/// Live isolated Win32 child running inside AppContainer + Job Object + scoped NTFS DACLs.
+/// Dropping `SandboxedChild` terminates any remaining processes in the Job, revokes all ACL ACEs,
+/// deletes the AppContainer profile, and removes the recovery journal entry.
+pub struct SandboxedChild {
+    pid: u32,
+    process_handle: HANDLE,
+    pub stdin: Option<File>,
+    pub stdout: Option<File>,
+    pub stderr: Option<File>,
+    job: Option<WindowsJobGuard>,
+    app_container_sid: PSID,
+    sid_string: String,
+    profile_name: String,
+    granted_paths: Vec<PathBuf>,
+    journal_path: PathBuf,
+    lpac_applied: bool,
+    cleaned: bool,
+}
+
+unsafe impl Send for SandboxedChild {}
+
+impl SandboxedChild {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn sid_string(&self) -> &str {
+        &self.sid_string
+    }
+
+    pub fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+
+    pub fn lpac_applied(&self) -> bool {
+        self.lpac_applied
+    }
+
+    pub fn granted_paths(&self) -> &[PathBuf] {
+        &self.granted_paths
+    }
+
+    pub fn terminate_tree(&self, exit_code: u32) -> Result<(), String> {
+        if let Some(ref job) = self.job {
+            job.terminate_tree(exit_code)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn try_wait(&self) -> Result<Option<i32>, SandboxError> {
+        let wait_res = unsafe { WaitForSingleObject(self.process_handle, 0) };
+        if wait_res == WAIT_OBJECT_0 {
+            let mut code: u32 = 1;
+            if unsafe { GetExitCodeProcess(self.process_handle, &mut code) } == 0 {
+                return Err(SandboxError::SpawnFailed(
+                    "GetExitCodeProcess failed".to_string(),
+                ));
+            }
+            Ok(Some(code as i32))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn wait_timeout(&self, timeout: Duration) -> Result<Option<i32>, SandboxError> {
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let wait_res = unsafe { WaitForSingleObject(self.process_handle, ms) };
+        if wait_res == WAIT_OBJECT_0 {
+            self.try_wait()
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn spawn(
+        executable: &Path,
+        args: &[String],
+        policy: &SandboxPolicy,
+        tool_path_entries: &[PathBuf],
+    ) -> Result<Self, SandboxError> {
+        policy.validate().map_err(SandboxError::InvalidPolicy)?;
+
+        let use_lpac = match policy.tier {
+            SandboxTier::AppContainerZeroCap => false,
+            SandboxTier::AppContainerLpac => true,
+            SandboxTier::RestrictedTokenFallback => {
+                return Err(SandboxError::AppContainerSetup(
+                    "RestrictedTokenFallback is disabled unless explicitly authorized".to_string(),
+                ));
+            }
+            SandboxTier::UnixProcessGroup => {
+                return Err(SandboxError::PlatformUnsupported(
+                    "UnixProcessGroup is invalid on Windows".to_string(),
+                ));
+            }
+        };
+
+        // Ensure scratch_dir parent exists without reparse points, then create & verify scratch_dir.
+        crate::path_safety::validate_raw_host_path(&policy.scratch_dir)?;
+        crate::path_safety::reject_reparse_points_along_path(&policy.scratch_dir)?;
+        std::fs::create_dir_all(&policy.scratch_dir).map_err(|e| SandboxError::UnsafePath {
+            path: policy.scratch_dir.clone(),
+            reason: format!("Failed creating scratch_dir: {e}"),
+        })?;
+        let scratch_canon = canonicalize_verified_sandbox_path(
+            &policy.scratch_dir,
+            true,
+            policy.strict_hardlink_check,
+        )?;
+
+        let output_canon = if let Some(ref out) = policy.output_dir {
+            crate::path_safety::validate_raw_host_path(out)?;
+            crate::path_safety::reject_reparse_points_along_path(out)?;
+            std::fs::create_dir_all(out).map_err(|e| SandboxError::UnsafePath {
+                path: out.clone(),
+                reason: format!("Failed creating output_dir: {e}"),
+            })?;
+            Some(canonicalize_verified_sandbox_path(
+                out,
+                true,
+                policy.strict_hardlink_check,
+            )?)
+        } else {
+            None
+        };
+
+        let exe_canon = canonicalize_verified_sandbox_path(executable, false, false)?;
+        if !exe_canon.is_file() {
+            return Err(SandboxError::UnsafePath {
+                path: exe_canon,
+                reason: "Executable is not a regular file".to_string(),
+            });
+        }
+
+        let mut ro_inputs = Vec::new();
+        for inp in &policy.readonly_input_dirs {
+            let clean =
+                canonicalize_verified_sandbox_path(inp, true, policy.strict_hardlink_check)?;
+            if paths_overlap(&clean, &scratch_canon) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "Read-only input {} cannot overlap writable scratch {}",
+                    clean.display(),
+                    scratch_canon.display()
+                )));
+            }
+            if let Some(ref out) = output_canon {
+                if paths_overlap(&clean, out) {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "Read-only input {} cannot overlap writable output {}",
+                        clean.display(),
+                        out.display()
+                    )));
+                }
+            }
+            ro_inputs.push(clean);
+        }
+
+        let mut rx_tools = Vec::new();
+        for tdir in &policy.readonly_tool_dirs {
+            let clean = canonicalize_verified_sandbox_path(tdir, true, false)?;
+            if paths_overlap(&clean, &scratch_canon) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "Read-only tool dir {} cannot overlap writable scratch {}",
+                    clean.display(),
+                    scratch_canon.display()
+                )));
+            }
+            rx_tools.push(clean);
+        }
+        if policy.grant_executable_parent_rx
+            && ensure_not_protected_grant_target(&exe_canon).is_ok()
+            && !paths_overlap(&exe_canon, &scratch_canon)
+            && output_canon
+                .as_ref()
+                .map(|o| !paths_overlap(&exe_canon, o))
+                .unwrap_or(true)
+            && !rx_tools
+                .iter()
+                .any(|existing| exe_canon.starts_with(existing))
+        {
+            // Grant RX strictly to the executable file itself (least privilege; avoids walking sibling dirs like target/debug).
+            rx_tools.push(exe_canon.clone());
+        }
+
+        // Reconcile any orphaned crash journals before creating new grants
+        let journal_dir = policy.effective_journal_dir();
+        let _ = reconcile_stale_grants(&journal_dir);
+
+        // Create dedicated zero-cap AppContainer profile
+        let job_uuid = Uuid::new_v4().simple().to_string();
+        let profile_name = format!("framora.w.{}", &job_uuid[..16]);
+        let wide_profile = str_to_wide_null(&profile_name);
+        let wide_disp = str_to_wide_null("FRAMORA Worker Sandbox");
+        let wide_desc = str_to_wide_null("Isolated FRAMORA local execution profile");
+
+        let mut app_sid: PSID = std::ptr::null_mut();
+        let mut hr = unsafe {
+            CreateAppContainerProfile(
+                wide_profile.as_ptr(),
+                wide_disp.as_ptr(),
+                wide_desc.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut app_sid,
+            )
+        };
+        if hr == hresult_from_win32(ERROR_ALREADY_EXISTS) {
+            unsafe {
+                let _ = DeleteAppContainerProfile(wide_profile.as_ptr());
+            }
+            hr = unsafe {
+                CreateAppContainerProfile(
+                    wide_profile.as_ptr(),
+                    wide_disp.as_ptr(),
+                    wide_desc.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    &mut app_sid,
+                )
+            };
+        }
+        if hr < 0 || app_sid.is_null() {
+            return Err(SandboxError::AppContainerSetup(format!(
+                "CreateAppContainerProfile failed: HRESULT 0x{:08X}",
+                hr as u32
+            )));
+        }
+
+        let sid_string = match sid_to_string(app_sid) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    let _ = DeleteAppContainerProfile(wide_profile.as_ptr());
+                    FreeSid(app_sid);
+                }
+                return Err(e);
+            }
+        };
+
+        // Windows kernel rewrites child TEMP/TMP/LOCALAPPDATA inside AppContainer to
+        // `<LOCALAPPDATA>\Packages\<profile_name>\AC\Temp`. Pre-create it inside `scratch_canon`
+        // so tools (`node`, `playwright`, `ffmpeg`) always have an existing writable temp dir.
+        let ac_base = scratch_canon
+            .join("Packages")
+            .join(&profile_name)
+            .join("AC");
+        for sub in ["Temp", "LocalAppData"] {
+            if let Err(e) = std::fs::create_dir_all(ac_base.join(sub)) {
+                unsafe {
+                    let _ = DeleteAppContainerProfile(wide_profile.as_ptr());
+                    FreeSid(app_sid);
+                }
+                return Err(SandboxError::UnsafePath {
+                    path: ac_base.join(sub),
+                    reason: format!("Failed creating AppContainer AC subdir: {e}"),
+                });
+            }
+        }
+
+        // Plan all ACL grants & journal BEFORE touching any DACL
+        let mut grants: Vec<(PathBuf, AccessLevel)> = Vec::new();
+        grants.push((scratch_canon.clone(), AccessLevel::ReadWriteDelete));
+        if let Some(ref out) = output_canon {
+            if out != &scratch_canon {
+                grants.push((out.clone(), AccessLevel::ReadWriteDelete));
+            }
+        }
+        for inp in ro_inputs {
+            grants.push((inp, AccessLevel::ReadOnly));
+        }
+        for tool in rx_tools {
+            grants.push((tool, AccessLevel::ReadExecute));
+        }
+
+        let already_granted_mask_ok = |path: &Path, level: AccessLevel| -> bool {
+            if !matches!(level, AccessLevel::ReadOnly | AccessLevel::ReadExecute) {
+                return false;
+            }
+            let has_restricted = dacl_contains_sid_str(path, "S-1-15-2-2").unwrap_or(false);
+            let has_all_pkg =
+                !use_lpac && dacl_contains_sid_str(path, "S-1-15-2-1").unwrap_or(false);
+            has_restricted || has_all_pkg
+        };
+
+        let mut mutating_grants: Vec<(PathBuf, AccessLevel)> = Vec::new();
+        for (p, level) in grants {
+            if already_granted_mask_ok(&p, level) {
+                continue;
+            }
+            mutating_grants.push((p, level));
+        }
+
+        let all_grant_paths: Vec<PathBuf> =
+            mutating_grants.iter().map(|(p, _)| p.clone()).collect();
+        let journal_rec = AclJournalRecord {
+            job_id: job_uuid.clone(),
+            owner_pid: unsafe { GetCurrentProcessId() },
+            profile_name: profile_name.clone(),
+            sid_string: sid_string.clone(),
+            granted_paths: all_grant_paths.clone(),
+        };
+        let journal_path = match write_journal_atomic(&journal_dir, &journal_rec) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    let _ = DeleteAppContainerProfile(wide_profile.as_ptr());
+                    FreeSid(app_sid);
+                }
+                return Err(e);
+            }
+        };
+
+        // Build rollback closure helper if anything below fails
+        let mut applied_paths: Vec<PathBuf> = Vec::new();
+        for (p, level) in &mutating_grants {
+            if let Err(e) = unsafe { apply_appcontainer_ace(p, app_sid, *level) } {
+                for rev in &applied_paths {
+                    let _ = unsafe { revoke_appcontainer_ace(rev, app_sid) };
+                }
+                unsafe {
+                    let _ = DeleteAppContainerProfile(wide_profile.as_ptr());
+                    FreeSid(app_sid);
+                }
+                remove_journal(&journal_path);
+                return Err(e);
+            }
+            applied_paths.push(p.clone());
+        }
+
+        let rollback_all = |applied: &[PathBuf], sid: PSID, jpath: &Path| {
+            for rev in applied {
+                let _ = unsafe { revoke_appcontainer_ace(rev, sid) };
+            }
+            unsafe {
+                let _ = DeleteAppContainerProfile(wide_profile.as_ptr());
+                FreeSid(sid);
+            }
+            remove_journal(jpath);
+        };
+
+        // Create hardened Kernel Job Object BEFORE process spawn
+        let job = match WindowsJobGuard::create(policy) {
+            Ok(j) => j,
+            Err(e) => {
+                rollback_all(&applied_paths, app_sid, &journal_path);
+                return Err(SandboxError::JobObjectSetup(e));
+            }
+        };
+
+        // Create non-inheritable pipes, then allow inheritance STRICTLY on the 3 child ends
+        let (stdin_pipe, stdout_pipe, stderr_pipe) = unsafe {
+            let p_in = match create_pipe_uninherited() {
+                Ok(p) => p,
+                Err(e) => {
+                    drop(job);
+                    rollback_all(&applied_paths, app_sid, &journal_path);
+                    return Err(e);
+                }
+            };
+            let p_out = match create_pipe_uninherited() {
+                Ok(p) => p,
+                Err(e) => {
+                    CloseHandle(p_in.read);
+                    CloseHandle(p_in.write);
+                    drop(job);
+                    rollback_all(&applied_paths, app_sid, &journal_path);
+                    return Err(e);
+                }
+            };
+            let p_err = match create_pipe_uninherited() {
+                Ok(p) => p,
+                Err(e) => {
+                    CloseHandle(p_in.read);
+                    CloseHandle(p_in.write);
+                    CloseHandle(p_out.read);
+                    CloseHandle(p_out.write);
+                    drop(job);
+                    rollback_all(&applied_paths, app_sid, &journal_path);
+                    return Err(e);
+                }
+            };
+            (p_in, p_out, p_err)
+        };
+
+        let child_handles_ok = unsafe {
+            SetHandleInformation(stdin_pipe.read, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) != 0
+                && SetHandleInformation(stdout_pipe.write, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+                    != 0
+                && SetHandleInformation(stderr_pipe.write, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+                    != 0
+        };
+        if !child_handles_ok {
+            unsafe {
+                CloseHandle(stdin_pipe.read);
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stdout_pipe.write);
+                CloseHandle(stderr_pipe.read);
+                CloseHandle(stderr_pipe.write);
+            }
+            drop(job);
+            rollback_all(&applied_paths, app_sid, &journal_path);
+            return Err(SandboxError::SpawnFailed(
+                "SetHandleInformation on child stdio pipes failed".to_string(),
+            ));
+        }
+
+        // Build STARTUPINFOEXW attribute list
+        let attr_count: u32 = if use_lpac { 4 } else { 3 };
+        let mut attr_size: usize = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), attr_count, 0, &mut attr_size);
+        }
+        let mut attr_buf = vec![0u8; attr_size.max(64)];
+        let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        if unsafe { InitializeProcThreadAttributeList(attr_list, attr_count, 0, &mut attr_size) }
+            == 0
+        {
+            unsafe {
+                CloseHandle(stdin_pipe.read);
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stdout_pipe.write);
+                CloseHandle(stderr_pipe.read);
+                CloseHandle(stderr_pipe.write);
+            }
+            drop(job);
+            rollback_all(&applied_paths, app_sid, &journal_path);
+            return Err(SandboxError::SpawnFailed(
+                "InitializeProcThreadAttributeList failed".to_string(),
+            ));
+        }
+
+        let sec_caps = SECURITY_CAPABILITIES {
+            AppContainerSid: app_sid,
+            Capabilities: std::ptr::null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+        let mut handle_list = [stdin_pipe.read, stdout_pipe.write, stderr_pipe.write];
+        let mut job_list = [job.raw_handle()];
+        let lpac_policy: u32 = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+
+        let mut attr_ok = unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                &sec_caps as *const _ as *const _,
+                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ) != 0
+                && UpdateProcThreadAttribute(
+                    attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handle_list.as_mut_ptr() as *const _,
+                    std::mem::size_of_val(&handle_list),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                ) != 0
+                && UpdateProcThreadAttribute(
+                    attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                    job_list.as_mut_ptr() as *const _,
+                    std::mem::size_of_val(&job_list),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                ) != 0
+        };
+        if attr_ok && use_lpac {
+            attr_ok = unsafe {
+                UpdateProcThreadAttribute(
+                    attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY as usize,
+                    &lpac_policy as *const _ as *const _,
+                    std::mem::size_of::<u32>(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                ) != 0
+            };
+        }
+
+        if !attr_ok {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                DeleteProcThreadAttributeList(attr_list);
+                CloseHandle(stdin_pipe.read);
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stdout_pipe.write);
+                CloseHandle(stderr_pipe.read);
+                CloseHandle(stderr_pipe.write);
+            }
+            drop(job);
+            rollback_all(&applied_paths, app_sid, &journal_path);
+            return Err(SandboxError::SpawnFailed(format!(
+                "UpdateProcThreadAttribute failed: {err}"
+            )));
+        }
+
+        let clean_env = build_clean_env(policy, tool_path_entries);
+        let env_block = build_unicode_env_block(&clean_env);
+
+        let exe_wide = to_wide_null(exe_canon.as_os_str());
+        let mut cmd_parts = vec![quote_win32_arg(&exe_canon.to_string_lossy())];
+        for a in args {
+            cmd_parts.push(quote_win32_arg(a));
+        }
+        let cmd_str = cmd_parts.join(" ");
+        let mut cmd_wide = str_to_wide_null(&cmd_str);
+        let cwd_wide = to_wide_null(scratch_canon.as_os_str());
+
+        let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si_ex.StartupInfo.hStdInput = stdin_pipe.read;
+        si_ex.StartupInfo.hStdOutput = stdout_pipe.write;
+        si_ex.StartupInfo.hStdError = stderr_pipe.write;
+        si_ex.lpAttributeList = attr_list;
+
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let creation_flags = EXTENDED_STARTUPINFO_PRESENT
+            | CREATE_UNICODE_ENVIRONMENT
+            | CREATE_NO_WINDOW
+            | BELOW_NORMAL_PRIORITY_CLASS
+            | CREATE_SUSPENDED;
+
+        let spawn_ok = unsafe {
+            CreateProcessW(
+                exe_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // TRUE: inherit strictly handles listed in PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+                creation_flags,
+                env_block.as_ptr() as *const _,
+                cwd_wide.as_ptr(),
+                &si_ex.StartupInfo,
+                &mut pi,
+            )
+        };
+        let spawn_err = if spawn_ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+
+        unsafe {
+            DeleteProcThreadAttributeList(attr_list);
+            // Always close parent's copy of child pipe ends immediately!
+            CloseHandle(stdin_pipe.read);
+            CloseHandle(stdout_pipe.write);
+            CloseHandle(stderr_pipe.write);
+        }
+
+        if let Some(err) = spawn_err {
+            unsafe {
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stderr_pipe.read);
+            }
+            drop(job);
+            rollback_all(&applied_paths, app_sid, &journal_path);
+            return Err(SandboxError::SpawnFailed(format!(
+                "CreateProcessW inside AppContainer failed: {err}"
+            )));
+        }
+
+        // Belt-and-suspenders: confirm process is assigned to Job Object BEFORE resuming thread 0.
+        let mut in_job: BOOL = 0;
+        let check_ok = unsafe { IsProcessInJob(pi.hProcess, job.raw_handle(), &mut in_job) };
+        if (check_ok == 0 || in_job == 0)
+            && unsafe { AssignProcessToJobObject(job.raw_handle(), pi.hProcess) } == 0
+        {
+            unsafe {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 2000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stderr_pipe.read);
+            }
+            drop(job);
+            rollback_all(&applied_paths, app_sid, &journal_path);
+            return Err(SandboxError::JobObjectSetup(
+                "Child was not attached to Job Object prior to resume; terminated fail-closed"
+                    .to_string(),
+            ));
+        }
+
+        if unsafe { ResumeThread(pi.hThread) } == u32::MAX {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 2000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(stdin_pipe.write);
+                CloseHandle(stdout_pipe.read);
+                CloseHandle(stderr_pipe.read);
+            }
+            drop(job);
+            rollback_all(&applied_paths, app_sid, &journal_path);
+            return Err(SandboxError::SpawnFailed(format!(
+                "ResumeThread failed: {err}"
+            )));
+        }
+        unsafe { CloseHandle(pi.hThread) };
+
+        let stdin_file = unsafe { File::from_raw_handle(stdin_pipe.write as _) };
+        let stdout_file = unsafe { File::from_raw_handle(stdout_pipe.read as _) };
+        let stderr_file = unsafe { File::from_raw_handle(stderr_pipe.read as _) };
+
+        Ok(Self {
+            pid: pi.dwProcessId,
+            process_handle: pi.hProcess,
+            stdin: Some(stdin_file),
+            stdout: Some(stdout_file),
+            stderr: Some(stderr_file),
+            job: Some(job),
+            app_container_sid: app_sid,
+            sid_string,
+            profile_name,
+            granted_paths: applied_paths,
+            journal_path,
+            lpac_applied: use_lpac,
+            cleaned: false,
+        })
+    }
+
+    pub fn cleanup(mut self) -> Result<(), SandboxError> {
+        self.cleanup_inner()
+    }
+
+    fn cleanup_inner(&mut self) -> Result<(), SandboxError> {
+        if self.cleaned {
+            return Ok(());
+        }
+        self.cleaned = true;
+
+        drop(self.stdin.take());
+        drop(self.stdout.take());
+        drop(self.stderr.take());
+
+        // Terminate any lingering children in job and wait cleanly until tokens unwind
+        if let Some(ref job) = self.job {
+            let _ = job.terminate_tree(1);
+        }
+        if !self.process_handle.is_null() && self.process_handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                WaitForSingleObject(self.process_handle, 5000);
+                CloseHandle(self.process_handle);
+            }
+            self.process_handle = std::ptr::null_mut();
+        }
+        drop(self.job.take());
+
+        // Give Windows kernel briefly if process handle just closed before deleting AppContainer profile
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let wide_profile = str_to_wide_null(&self.profile_name);
+        loop {
+            let hr = unsafe { DeleteAppContainerProfile(wide_profile.as_ptr()) };
+            if hr >= 0 || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let mut first_err: Option<SandboxError> = None;
+        if !self.app_container_sid.is_null() {
+            for p in &self.granted_paths {
+                if let Err(e) = unsafe { revoke_appcontainer_ace(p, self.app_container_sid) } {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            unsafe {
+                FreeSid(self.app_container_sid);
+            }
+            self.app_container_sid = std::ptr::null_mut();
+        }
+
+        if first_err.is_none() {
+            remove_journal(&self.journal_path);
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for SandboxedChild {
+    fn drop(&mut self) {
+        let _ = self.cleanup_inner();
+    }
+}
+
+pub fn last_os_error_code() -> u32 {
+    unsafe { GetLastError() }
 }
