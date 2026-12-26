@@ -25,7 +25,8 @@ pub fn run() {
     let db_path = data_dir.join("framora_local.sqlite");
 
     let _ = init_logging(&log_dir);
-    let local_db = LocalDatabase::open(&db_path).expect("Could not initialize local SQLite database");
+    let local_db =
+        LocalDatabase::open(&db_path).expect("Could not initialize local SQLite database");
     let initial_settings = load_settings(&settings_path);
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),

@@ -19,21 +19,32 @@ pub fn scrub_secrets(input: &str) -> String {
         "bearer ",
     ];
     for prefix in prefixes {
-        while let Some(idx) = out.find(prefix) {
-            let start = idx + prefix.len();
+        let mut cursor = 0;
+        while cursor < out.len() {
+            let Some(rel) = out[cursor..].find(prefix) else {
+                break;
+            };
+            let start = cursor + rel + prefix.len();
             let end = out[start..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}')
+                })
                 .map(|off| start + off)
                 .unwrap_or(out.len());
             if end > start {
                 out.replace_range(start..end, "[REDACTED]");
+                cursor = start + "[REDACTED]".len();
             } else {
-                break;
+                cursor = start;
             }
         }
     }
     if out.len() > 2000 {
-        out.truncate(2000);
+        let mut cut = 2000;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
         out.push_str("...[truncated]");
     }
     out
@@ -50,7 +61,12 @@ pub fn init_logging(log_dir: &Path) -> std::io::Result<()> {
 
     let _ = tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().json().with_writer(non_blocking).with_ansi(false))
+        .with(
+            fmt::layer()
+                .json()
+                .with_writer(non_blocking)
+                .with_ansi(false),
+        )
         .try_init();
 
     Ok(())

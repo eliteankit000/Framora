@@ -27,7 +27,10 @@ pub fn commit_revision(
     rolled_back_from: Option<String>,
 ) -> Result<RevisionRecord, String> {
     if approved_by_actor_kind != "user" {
-        return Err("AI_SELF_APPROVAL_FORBIDDEN: Only an explicit user approval may commit a revision".to_string());
+        return Err(
+            "AI_SELF_APPROVAL_FORBIDDEN: Only an explicit user approval may commit a revision"
+                .to_string(),
+        );
     }
     let mut manifest: ProjectManifest = load_project(project_root)?;
     let rev_id = format!("rev_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
@@ -54,7 +57,10 @@ pub fn commit_revision(
     manifest.active_revision_id = Some(rev_id);
     manifest.updated_at = now;
     let m_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    write_atomic(&resolve_contained_path(project_root, "project.json")?, &m_bytes)?;
+    write_atomic(
+        &resolve_contained_path(project_root, "project.json")?,
+        &m_bytes,
+    )?;
 
     Ok(rec)
 }
@@ -71,7 +77,8 @@ pub fn rollback_to_revision(
         .map_err(|_| format!("Target revision '{target_revision_id}' not found"))?;
     let target: RevisionRecord =
         serde_json::from_str(&raw).map_err(|e| format!("Corrupt revision file: {e}"))?;
-    let next_hash = sha256_bytes(format!("rollback:{}:{}", target.revision_id, target.content_hash).as_bytes());
+    let next_hash =
+        sha256_bytes(format!("rollback:{}:{}", target.revision_id, target.content_hash).as_bytes());
     commit_revision(
         project_root,
         &format!("Rollback to {}", target.revision_id),
@@ -93,12 +100,37 @@ mod tests {
         let (root, _) = create_project(tmp.path(), "Rev Test", "16:9", 1920, 1080, 30, 1).unwrap();
         assert!(commit_revision(&root, "AI attempt", vec![], "h1", "ai", None).is_err());
 
-        let r1 = commit_revision(&root, "Initial cut", vec!["graph/timeline.json".into()], "hash1", "user", None).unwrap();
-        let r2 = commit_revision(&root, "Second cut", vec!["graph/timeline.json".into()], "hash2", "user", None).unwrap();
-        assert_eq!(r2.parent_revision_id.as_deref(), Some(r1.revision_id.as_str()));
+        let r1 = commit_revision(
+            &root,
+            "Initial cut",
+            vec!["graph/timeline.json".into()],
+            "hash1",
+            "user",
+            None,
+        )
+        .unwrap();
+        let r2 = commit_revision(
+            &root,
+            "Second cut",
+            vec!["graph/timeline.json".into()],
+            "hash2",
+            "user",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            r2.parent_revision_id.as_deref(),
+            Some(r1.revision_id.as_str())
+        );
 
         let r3 = rollback_to_revision(&root, &r1.revision_id, "user").unwrap();
-        assert_eq!(r3.parent_revision_id.as_deref(), Some(r2.revision_id.as_str()));
-        assert_eq!(r3.rolled_back_from.as_deref(), Some(r1.revision_id.as_str()));
+        assert_eq!(
+            r3.parent_revision_id.as_deref(),
+            Some(r2.revision_id.as_str())
+        );
+        assert_eq!(
+            r3.rolled_back_from.as_deref(),
+            Some(r1.revision_id.as_str())
+        );
     }
 }

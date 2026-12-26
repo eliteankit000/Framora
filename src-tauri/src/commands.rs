@@ -58,7 +58,7 @@ pub struct AppInfo {
     pub phase_status: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeepLinkPayload {
     pub kind: String,
@@ -149,7 +149,13 @@ pub fn open_system_browser_signin(
     state: State<'_, AppState>,
     req: SignInRequest,
 ) -> Result<(), String> {
-    if req.state.len() < 16 || req.state.len() > 256 || !req.state.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+    if req.state.len() < 16
+        || req.state.len() > 256
+        || !req
+            .state
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
         return Err("Invalid OAuth state parameter".to_string());
     }
     let origin = state
@@ -190,7 +196,9 @@ pub fn log_frontend_event(level: String, message: String) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub fn export_redacted_diagnostics(state: State<'_, AppState>) -> Result<DiagnosticsBundle, String> {
+pub fn export_redacted_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<DiagnosticsBundle, String> {
     let telemetry_opt_in = state
         .settings
         .lock()
@@ -206,7 +214,10 @@ pub fn export_redacted_diagnostics(state: State<'_, AppState>) -> Result<Diagnos
 
 /// Looks up a registered project's root path strictly by ID from SQLite — never accepts raw filesystem paths from the webview.
 fn lookup_project_root(state: &State<'_, AppState>, project_id: &str) -> Result<PathBuf, String> {
-    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
     db.conn()
         .query_row(
             "SELECT root_path FROM projects_index WHERE id = ?1",
@@ -233,7 +244,10 @@ pub fn project_create(
         req.fps_num,
         req.fps_den,
     )?;
-    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
     db.conn()
         .execute(
             "INSERT INTO projects_index (id, title, root_path, schema_version, aspect_ratio, fps_num, fps_den, width, height, active_revision_id, last_opened_at, created_at, updated_at)
@@ -261,7 +275,10 @@ pub fn project_create(
 
 #[tauri::command]
 pub fn project_list(state: State<'_, AppState>) -> Result<Vec<ProjectSummary>, String> {
-    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
     let mut stmt = db
         .conn()
         .prepare(
@@ -301,14 +318,16 @@ pub fn project_disk_usage(
 }
 
 #[tauri::command]
-pub fn project_purge_cache(
-    state: State<'_, AppState>,
-    project_id: String,
-) -> Result<u64, String> {
+pub fn project_purge_cache(state: State<'_, AppState>, project_id: String) -> Result<u64, String> {
     let root = lookup_project_root(&state, &project_id)?;
     let freed = purge_project_cache(&root)?;
     if let Ok(db) = state.db.lock() {
-        let _ = db.record_audit("user", "project.cache_purge", &project_id, &format!("{{\"freedBytes\":{freed}}}"));
+        let _ = db.record_audit(
+            "user",
+            "project.cache_purge",
+            &project_id,
+            &format!("{{\"freedBytes\":{freed}}}"),
+        );
     }
     Ok(freed)
 }
@@ -341,7 +360,9 @@ pub fn parse_safe_deep_link(raw: &str) -> Option<DeepLinkPayload> {
                 .find(|(k, _)| k == "state")
                 .map(|(_, v)| v.to_string())
                 .filter(|v| v.len() >= 16 && v.len() <= 256);
-            let has_code = parsed.query_pairs().any(|(k, v)| k == "code" && !v.is_empty());
+            let has_code = parsed
+                .query_pairs()
+                .any(|(k, v)| k == "code" && !v.is_empty());
             Some(DeepLinkPayload {
                 kind: "auth_callback".to_string(),
                 state,
@@ -365,7 +386,8 @@ mod tests {
     fn validates_framora_deep_links_only() {
         assert!(parse_safe_deep_link("https://evil.example/auth/callback").is_none());
         assert!(parse_safe_deep_link("framora://unknown/path").is_none());
-        let ok = parse_safe_deep_link("framora://auth/callback?code=abc&state=1234567890abcdef").unwrap();
+        let ok = parse_safe_deep_link("framora://auth/callback?code=abc&state=1234567890abcdef")
+            .unwrap();
         assert_eq!(ok.kind, "auth_callback");
         assert!(ok.has_code);
         assert_eq!(ok.state.as_deref(), Some("1234567890abcdef"));

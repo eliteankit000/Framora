@@ -23,7 +23,9 @@ pub fn validate_relative_path(rel: &str) -> Result<PathBuf, String> {
         return Err(format!("Absolute or UNC path rejected: {rel}"));
     }
     if rel.contains(':') {
-        return Err(format!("Drive prefix or NTFS alternate data stream rejected: {rel}"));
+        return Err(format!(
+            "Drive prefix or NTFS alternate data stream rejected: {rel}"
+        ));
     }
 
     let mut clean = PathBuf::new();

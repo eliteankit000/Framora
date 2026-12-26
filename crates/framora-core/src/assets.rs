@@ -48,8 +48,8 @@ pub fn import_asset_immutable(
     role: &str,
     rights_confirmed: bool,
 ) -> Result<AssetRecord, String> {
-    let meta = std::fs::metadata(source_path)
-        .map_err(|e| format!("Source asset inaccessible: {e}"))?;
+    let meta =
+        std::fs::metadata(source_path).map_err(|e| format!("Source asset inaccessible: {e}"))?;
     if !meta.is_file() || meta.len() == 0 {
         return Err("Source asset must be a non-empty regular file".to_string());
     }
@@ -109,7 +109,11 @@ pub fn import_asset_immutable(
         stored_rel_path: rel,
         role: role.to_string(),
         rights_confirmed,
-        rights_recorded_at: if rights_confirmed { Some(now.clone()) } else { None },
+        rights_recorded_at: if rights_confirmed {
+            Some(now.clone())
+        } else {
+            None
+        },
         imported_at: now,
     };
     index.push(record.clone());
@@ -125,7 +129,8 @@ mod tests {
     #[test]
     fn deduplicates_and_preserves_originals_with_fail_closed_rights() {
         let tmp = tempfile::tempdir().unwrap();
-        let (root, _) = create_project(tmp.path(), "Assets Test", "16:9", 1920, 1080, 30, 1).unwrap();
+        let (root, _) =
+            create_project(tmp.path(), "Assets Test", "16:9", 1920, 1080, 30, 1).unwrap();
         let src = tmp.path().join("clip.txt");
         std::fs::write(&src, b"sample-media-bytes").unwrap();
 
@@ -134,6 +139,9 @@ mod tests {
         let a2 = import_asset_immutable(&root, &src, "source_footage", true).unwrap();
         assert_eq!(a1.sha256, a2.sha256);
         assert_eq!(a1.asset_id, a2.asset_id);
-        assert!(!a2.rights_confirmed, "existing immutable record must not silently flip rights");
+        assert!(
+            !a2.rights_confirmed,
+            "existing immutable record must not silently flip rights"
+        );
     }
 }

@@ -62,7 +62,7 @@ impl WindowsJobGuard {
     }
 
     pub fn assign(&self, child: &Child) -> Result<(), String> {
-        let proc_handle = child.as_raw_handle() as HANDLE;
+        let proc_handle: HANDLE = child.as_raw_handle();
         let ok = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
         if ok == 0 {
             return Err("AssignProcessToJobObject failed".to_string());

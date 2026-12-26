@@ -40,7 +40,9 @@ pub fn validate_settings(next: &DesktopSettings) -> Result<(), String> {
         .map_err(|_| "cloudApiOrigin must be a valid URL".to_string())?;
     let host = parsed.host_str().unwrap_or_default();
     let is_local_dev = matches!(host, "127.0.0.1" | "localhost");
-    if parsed.scheme() != "https" && !(cfg!(debug_assertions) && is_local_dev && parsed.scheme() == "http") {
+    if parsed.scheme() != "https"
+        && !(cfg!(debug_assertions) && is_local_dev && parsed.scheme() == "http")
+    {
         return Err("cloudApiOrigin must use HTTPS in production builds".to_string());
     }
     if !matches!(next.update_channel.as_str(), "stable" | "beta") {
@@ -62,13 +64,15 @@ pub fn load_settings(path: &Path) -> DesktopSettings {
 pub fn save_settings_atomic(path: &Path, settings: &DesktopSettings) -> Result<(), String> {
     validate_settings(settings)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create settings directory: {e}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create settings directory: {e}"))?;
     }
     let tmp = path.with_extension("json.tmp");
     let encoded = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
     std::fs::write(&tmp, encoded).map_err(|e| format!("Failed to write temp settings: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("Failed to commit settings atomically: {e}"))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("Failed to commit settings atomically: {e}"))?;
     Ok(())
 }
 
@@ -78,13 +82,24 @@ mod tests {
 
     #[test]
     fn rejects_non_https_and_bad_channel() {
-        let mut s = DesktopSettings::default();
-        s.cloud_api_origin = "http://evil.example".to_string();
-        assert!(validate_settings(&s).is_err());
-        s.cloud_api_origin = DEFAULT_CLOUD_API_ORIGIN.to_string();
-        s.update_channel = "nightly".to_string();
-        assert!(validate_settings(&s).is_err());
-        s.update_channel = "stable".to_string();
-        assert!(validate_settings(&s).is_ok());
+        let bad_origin = DesktopSettings {
+            cloud_api_origin: "http://evil.example".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_settings(&bad_origin).is_err());
+
+        let bad_channel = DesktopSettings {
+            cloud_api_origin: DEFAULT_CLOUD_API_ORIGIN.to_string(),
+            update_channel: "nightly".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_settings(&bad_channel).is_err());
+
+        let valid = DesktopSettings {
+            cloud_api_origin: DEFAULT_CLOUD_API_ORIGIN.to_string(),
+            update_channel: "stable".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_settings(&valid).is_ok());
     }
 }

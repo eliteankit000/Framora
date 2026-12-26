@@ -77,5 +77,6 @@ pub fn parse_worker_line(line: &str) -> Result<WorkerMessage, String> {
     if line.len() > MAX_PROTOCOL_LINE_BYTES {
         return Err("Worker protocol line exceeded 1 MiB limit".to_string());
     }
-    serde_json::from_str::<WorkerMessage>(line).map_err(|e| format!("Invalid worker JSONL frame: {e}"))
+    serde_json::from_str::<WorkerMessage>(line)
+        .map_err(|e| format!("Invalid worker JSONL frame: {e}"))
 }

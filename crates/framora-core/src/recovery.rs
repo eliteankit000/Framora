@@ -19,7 +19,10 @@ pub fn write_autosave(project_root: &Path, payload: serde_json::Value) -> Result
         payload,
     };
     let encoded = serde_json::to_vec_pretty(&draft).map_err(|e| e.to_string())?;
-    write_atomic(&resolve_contained_path(project_root, "autosave.json")?, &encoded)
+    write_atomic(
+        &resolve_contained_path(project_root, "autosave.json")?,
+        &encoded,
+    )
 }
 
 /// Checks for an uncommitted crash autosave draft and validates its integrity checksum.
@@ -28,7 +31,8 @@ pub fn recover_autosave(project_root: &Path) -> Result<Option<AutosaveDraft>, St
     if !path.exists() {
         return Ok(None);
     }
-    let raw = std::fs::read_to_string(&path).map_err(|e| format!("Failed reading autosave: {e}"))?;
+    let raw =
+        std::fs::read_to_string(&path).map_err(|e| format!("Failed reading autosave: {e}"))?;
     let draft: AutosaveDraft =
         serde_json::from_str(&raw).map_err(|e| format!("Corrupt autosave draft: {e}"))?;
     let payload_bytes = serde_json::to_vec(&draft.payload).map_err(|e| e.to_string())?;
@@ -53,7 +57,11 @@ pub fn create_backup_snapshot(project_root: &Path) -> Result<PathBuf, String> {
     let backup_dir = resolve_contained_path(project_root, &backup_rel)?;
     std::fs::create_dir_all(&backup_dir).map_err(|e| format!("Failed creating backup dir: {e}"))?;
 
-    for file_rel in ["project.json", "graph/timeline.json", "assets/assets_index.json"] {
+    for file_rel in [
+        "project.json",
+        "graph/timeline.json",
+        "assets/assets_index.json",
+    ] {
         let src = resolve_contained_path(project_root, file_rel)?;
         if src.exists() {
             let bytes = std::fs::read(&src).map_err(|e| format!("Backup read failed: {e}"))?;

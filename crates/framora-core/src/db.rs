@@ -30,7 +30,8 @@ impl LocalDatabase {
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
-        let conn = Connection::open_in_memory().map_err(|e| format!("SQLite memory open failed: {e}"))?;
+        let conn =
+            Connection::open_in_memory().map_err(|e| format!("SQLite memory open failed: {e}"))?;
         Self::configure_and_migrate(conn)
     }
 
@@ -145,6 +146,7 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
-        db.record_audit("user", "project.create", "proj_1", "{}").unwrap();
+        db.record_audit("user", "project.create", "proj_1", "{}")
+            .unwrap();
     }
 }

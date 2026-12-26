@@ -53,10 +53,16 @@ pub fn validate_dag_acyclic(nodes: &[JobGraphNode]) -> Result<Vec<String>, Strin
     for n in nodes {
         for dep in &n.dependency_ids {
             if !by_id.contains_key(dep) {
-                return Err(format!("DAG_INVALID_DEPENDENCY: node '{}' references missing '{}'", n.id, dep));
+                return Err(format!(
+                    "DAG_INVALID_DEPENDENCY: node '{}' references missing '{}'",
+                    n.id, dep
+                ));
             }
             *in_degree.entry(n.id.clone()).or_insert(0) += 1;
-            dependents.entry(dep.clone()).or_default().push(n.id.clone());
+            dependents
+                .entry(dep.clone())
+                .or_default()
+                .push(n.id.clone());
         }
     }
 
@@ -102,7 +108,8 @@ mod tests {
             input_fingerprint: "fp".into(),
             requires_gpu: false,
         };
-        let order = validate_dag_acyclic(&[mk("qa", vec!["encode"]), mk("encode", vec![])]).unwrap();
+        let order =
+            validate_dag_acyclic(&[mk("qa", vec!["encode"]), mk("encode", vec![])]).unwrap();
         assert_eq!(order, vec!["encode", "qa"]);
         assert!(validate_dag_acyclic(&[mk("a", vec!["b"]), mk("b", vec!["a"])]).is_err());
     }

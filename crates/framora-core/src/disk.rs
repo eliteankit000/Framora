@@ -68,7 +68,8 @@ pub fn purge_project_cache(project_root: &Path) -> Result<u64, String> {
             let entry = entry.map_err(|e| format!("Cache entry error: {e}"))?;
             let path = entry.path();
             if path.is_dir() {
-                std::fs::remove_dir_all(&path).map_err(|e| format!("Cache dir remove error: {e}"))?;
+                std::fs::remove_dir_all(&path)
+                    .map_err(|e| format!("Cache dir remove error: {e}"))?;
             } else {
                 std::fs::remove_file(&path).map_err(|e| format!("Cache file remove error: {e}"))?;
             }

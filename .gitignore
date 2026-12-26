@@ -15,6 +15,7 @@
 /out/
 /.vite/
 *.tsbuildinfo
+/src-tauri/gen/
 
 # Logs & coverage
 *.log

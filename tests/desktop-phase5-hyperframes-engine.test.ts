@@ -108,8 +108,8 @@ test('Phase 5 HyperFrames engine: static validator blocks unsafe code, real Chro
     assert.equal(rEnc.status, 0, `ffmpeg image_sequence assembly failed: ${rEnc.stderr} ${rEnc.stdout}`);
     const qa = JSON.parse(fs.readFileSync(path.join(scratchA, 'hyperframes_qa.json'), 'utf8'));
     assert.equal(qa.overallPass, true);
-    // Copy one rendered sample frame to artifacts so we can visually inspect it!
-    const shotDir = 'C:\\Users\\LAPTOP WORLD\\.gemini\\antigravity\\brain\\942712bc-d466-492d-8c5f-24a80f86d4ca\\desktop_phase5';
+    // Copy one rendered sample frame to a portable artifact directory so it can be visually inspected
+    const shotDir = process.env.FRAMORA_PHASE5_ARTIFACT_DIR || path.join(os.tmpdir(), 'framora-desktop-phase5');
     fs.mkdirSync(shotDir, { recursive: true });
     fs.copyFileSync(path.join(scratchA, 'frames', 'frame_00010.png'), path.join(shotDir, 'hyperframes-frame-10.png'));
     console.log('PHASE5_HF_RESULT=' + JSON.stringify({

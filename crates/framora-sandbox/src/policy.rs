@@ -81,7 +81,10 @@ const ALLOWED_ENV_KEYS: &[&str] = &[
     "PYTHONIOENCODING",
 ];
 
-pub fn build_clean_env(policy: &SandboxPolicy, tool_path_entries: &[PathBuf]) -> BTreeMap<String, String> {
+pub fn build_clean_env(
+    policy: &SandboxPolicy,
+    tool_path_entries: &[PathBuf],
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for key in ALLOWED_ENV_KEYS {
         if let Ok(val) = std::env::var(key) {

@@ -7,3 +7,10 @@ members = [
     "crates/framora-media",
     "src-tauri",
 ]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

@@ -50,7 +50,9 @@ pub fn export_project_zip(
         count += 1;
     }
 
-    writer.finish().map_err(|e| format!("Zip finish error: {e}"))?;
+    writer
+        .finish()
+        .map_err(|e| format!("Zip finish error: {e}"))?;
     Ok(count)
 }
 
@@ -68,7 +70,9 @@ pub fn import_project_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<usize
     let mut written_files = 0usize;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("Zip entry read error: {e}"))?;
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Zip entry read error: {e}"))?;
         if entry.is_symlink() {
             return Err("Symlink entry inside project archive rejected".to_string());
         }
@@ -80,10 +84,16 @@ pub fn import_project_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<usize
         let size = entry.size();
         let compressed = entry.compressed_size().max(1);
         if size > MAX_SINGLE_ENTRY_BYTES {
-            return Err(format!("Zip entry exceeds single-file cap: {}", entry.name()));
+            return Err(format!(
+                "Zip entry exceeds single-file cap: {}",
+                entry.name()
+            ));
         }
         if size > 1024 * 1024 && size / compressed > MAX_COMPRESSION_RATIO {
-            return Err(format!("Suspicious compression ratio (zip bomb guard): {}", entry.name()));
+            return Err(format!(
+                "Suspicious compression ratio (zip bomb guard): {}",
+                entry.name()
+            ));
         }
         total_unpacked = total_unpacked.saturating_add(size);
         if total_unpacked > MAX_TOTAL_UNPACKED_BYTES {

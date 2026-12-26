@@ -40,7 +40,10 @@ pub struct ProjectManifest {
 impl ProjectManifest {
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version == 0 || self.schema_version > CURRENT_PROJECT_SCHEMA_VERSION {
-            return Err(format!("Unsupported project schema version: {}", self.schema_version));
+            return Err(format!(
+                "Unsupported project schema version: {}",
+                self.schema_version
+            ));
         }
         if self.title.trim().is_empty() || self.title.len() > 200 {
             return Err("Project title must be 1..=200 characters".to_string());

@@ -43,10 +43,14 @@ pub fn run_worker_job(
 
     #[cfg(windows)]
     {
-        cmd.creation_flags(framora_sandbox::CREATE_NO_WINDOW | framora_sandbox::BELOW_NORMAL_PRIORITY_CLASS);
+        cmd.creation_flags(
+            framora_sandbox::CREATE_NO_WINDOW | framora_sandbox::BELOW_NORMAL_PRIORITY_CLASS,
+        );
     }
 
-    let mut child = cmd.spawn().map_err(|e| format!("Failed spawning worker: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning worker: {e}"))?;
     if let Err(err) = guard.assign(&child) {
         let _ = child.kill();
         let _ = child.wait();
@@ -83,9 +87,11 @@ pub fn run_worker_job(
         }
     }
 
-    let status = child.wait().map_err(|e| format!("Worker wait failed: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("Worker wait failed: {e}"))?;
     let mut stderr_tail = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(stderr) = child.stderr.take() {
         use std::io::Read;
         let mut buf = Vec::with_capacity(8192);
         let _ = stderr.take(64 * 1024).read_to_end(&mut buf);

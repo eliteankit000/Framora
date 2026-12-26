@@ -30,7 +30,9 @@ pub fn classify_ffmpeg_license(version_output: &str) -> FfmpegDiscovery {
         .to_string();
     let lower = version_output.to_ascii_lowercase();
     let nonfree = lower.contains("--enable-nonfree");
-    let gpl = lower.contains("--enable-gpl") || lower.contains("--enable-libx264") || lower.contains("--enable-libx265");
+    let gpl = lower.contains("--enable-gpl")
+        || lower.contains("--enable-libx264")
+        || lower.contains("--enable-libx265");
     let license_tier = if nonfree {
         FfmpegLicenseTier::NonFree
     } else if gpl {
