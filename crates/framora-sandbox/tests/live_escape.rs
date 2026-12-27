@@ -283,9 +283,9 @@ fn rejects_traversal_junction_escape_and_protected_paths() {
         run_sandboxed_capture(&["read".into(), trav], &clean_policy, &[]).unwrap();
     assert_ne!(code, Some(0), "traversal read must fail: {out}");
 
-    // Protected paths rejected fail-closed
+    // Protected paths rejected fail-closed (`C:\` exists on all Windows machines including 1-disk VMs)
     assert!(matches!(
-        canonicalize_verified_sandbox_path(Path::new(r"D:\"), true, false),
+        canonicalize_verified_sandbox_path(Path::new(r"C:\"), true, false),
         Err(SandboxError::ProtectedPathForbidden(_))
     ));
 }

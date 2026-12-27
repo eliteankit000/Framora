@@ -1,8 +1,11 @@
 //! Fail-closed client for `framora-netguard` (used by `framora-sandbox`).
 //!
-//! Anti-spoofing: verifies the named pipe server runs as `LOCAL SYSTEM` (`S-1-5-18`)
-//! or holds an enabled `BUILTIN\Administrators` (`S-1-5-32-544`) group SID before trusting any reply.
-//! STATUS: COMPILE-UNVERIFIED (pending VS Build Tools + Win11 SDK + Rust 1.92.0).
+//! Anti-spoofing: verifies the named pipe server runs as `LOCAL SYSTEM` (`S-1-5-18`),
+//! holds an enabled `BUILTIN\Administrators` (`S-1-5-32-544`) group SID, or—when
+//! `OpenProcess`/`OpenProcessToken` fails with `ERROR_ACCESS_DENIED` from a non-admin caller—
+//! proves via Windows SCM (`SERVICE_QUERY_STATUS` + `SERVICE_QUERY_CONFIG`) and a pipe-PID
+//! sandwich check that the open pipe server PID equals the running `LocalSystem` `FramoraNetGuard`
+//! service.
 
 use crate::protocol::{NetGuardError, NetGuardResponse};
 #[cfg(windows)]
@@ -69,13 +72,14 @@ mod win {
     use super::ActiveBlockLease;
     use crate::protocol::{
         NetGuardError, NetGuardRequest, NetGuardResponse, MAX_FRAME_BYTES,
-        NETGUARD_PROTOCOL_VERSION, PIPE_NAME,
+        NETGUARD_PROTOCOL_VERSION, NETGUARD_SERVICE_NAME, PIPE_NAME,
     };
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+        CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
@@ -84,6 +88,12 @@ mod win {
     const SE_GROUP_ENABLED: u32 = 0x0000_0004;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_SHARE_NONE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+        QueryServiceStatusEx, QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
+        SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
+        SERVICE_WIN32_OWN_PROCESS,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -112,6 +122,146 @@ mod win {
         Some(s)
     }
 
+    unsafe fn read_wide_ptr(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+
+    fn verify_pipe_server_matches_scm_localsystem(
+        pipe: HANDLE,
+        expected_pid: u32,
+    ) -> Result<(), NetGuardError> {
+        let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+        if scm.is_null() {
+            return Err(NetGuardError::UntrustedServer(format!(
+                "OpenSCManagerW(CONNECT) failed while verifying server PID {expected_pid}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let svc_w = to_wide(NETGUARD_SERVICE_NAME);
+        let svc = unsafe {
+            OpenServiceW(
+                scm,
+                svc_w.as_ptr(),
+                SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+            )
+        };
+        if svc.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe { CloseServiceHandle(scm) };
+            return Err(NetGuardError::UntrustedServer(format!(
+                "FramoraNetGuard SCM service unavailable for verification: {err}"
+            )));
+        }
+
+        // 1. Verify the registered service runs as LocalSystem (`SERVICE_WIN32_OWN_PROCESS`).
+        let mut cfg_buf = vec![0u8; 4096];
+        let mut cfg_needed: u32 = 0;
+        let mut cfg_ok = unsafe {
+            QueryServiceConfigW(
+                svc,
+                cfg_buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW,
+                cfg_buf.len() as u32,
+                &mut cfg_needed,
+            )
+        };
+        if cfg_ok == 0
+            && std::io::Error::last_os_error().raw_os_error()
+                == Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            && (cfg_needed as usize) >= std::mem::size_of::<QUERY_SERVICE_CONFIGW>()
+            && (cfg_needed as usize) <= 64 * 1024
+        {
+            cfg_buf.resize(cfg_needed as usize, 0);
+            cfg_ok = unsafe {
+                QueryServiceConfigW(
+                    svc,
+                    cfg_buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW,
+                    cfg_buf.len() as u32,
+                    &mut cfg_needed,
+                )
+            };
+        }
+        if cfg_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+            }
+            return Err(NetGuardError::UntrustedServer(format!(
+                "QueryServiceConfigW failed: {err}"
+            )));
+        }
+        let cfg = unsafe { &*(cfg_buf.as_ptr() as *const QUERY_SERVICE_CONFIGW) };
+        let start_name = unsafe { read_wide_ptr(cfg.lpServiceStartName) };
+        if (cfg.dwServiceType & SERVICE_WIN32_OWN_PROCESS) == 0
+            || !(start_name.eq_ignore_ascii_case("LocalSystem")
+                || start_name.eq_ignore_ascii_case(r"NT AUTHORITY\System"))
+        {
+            unsafe {
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+            }
+            return Err(NetGuardError::UntrustedServer(format!(
+                "FramoraNetGuard SCM config untrusted (type={}, start_name='{start_name}')",
+                cfg.dwServiceType
+            )));
+        }
+
+        // 2. Verify SCM reports FramoraNetGuard is currently RUNNING with PID == expected_pid.
+        let mut ssp: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+        let mut ssp_needed: u32 = 0;
+        let st_ok = unsafe {
+            QueryServiceStatusEx(
+                svc,
+                SC_STATUS_PROCESS_INFO,
+                &mut ssp as *mut SERVICE_STATUS_PROCESS as *mut u8,
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut ssp_needed,
+            )
+        };
+        let st_err = if st_ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+        }
+        if let Some(err) = st_err {
+            return Err(NetGuardError::UntrustedServer(format!(
+                "QueryServiceStatusEx failed: {err}"
+            )));
+        }
+        if ssp.dwCurrentState != SERVICE_RUNNING
+            || ssp.dwProcessId == 0
+            || ssp.dwProcessId != expected_pid
+        {
+            return Err(NetGuardError::UntrustedServer(format!(
+                "Pipe server PID {expected_pid} does not match running FramoraNetGuard SCM service (state={}, pid={})",
+                ssp.dwCurrentState, ssp.dwProcessId
+            )));
+        }
+
+        // 3. Sandwich check while still holding the open pipe handle so PID cannot have swapped.
+        let mut pid_after: u32 = 0;
+        if unsafe { GetNamedPipeServerProcessId(pipe, &mut pid_after) } == 0
+            || pid_after != expected_pid
+        {
+            return Err(NetGuardError::UntrustedServer(
+                "Pipe server PID changed during SCM verification".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
     fn verify_pipe_server_privileged(pipe: HANDLE) -> Result<(), NetGuardError> {
         let mut server_pid: u32 = 0;
         if unsafe { GetNamedPipeServerProcessId(pipe, &mut server_pid) } == 0 || server_pid == 0 {
@@ -121,21 +271,25 @@ mod win {
         }
         let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
         if proc_h.is_null() {
-            // Access denied opening a SYSTEM/elevated process from a normal non-admin client is expected
-            // only if the server runs at higher privilege; verify fail-closed by treating inability to inspect
-            // as untrusted unless server grants QUERY_LIMITED. To keep anti-spoofing strict, fail closed!
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                return verify_pipe_server_matches_scm_localsystem(pipe, server_pid);
+            }
             return Err(NetGuardError::UntrustedServer(format!(
-                "Cannot verify NetGuard server PID {server_pid} token: {}",
-                std::io::Error::last_os_error()
+                "Cannot verify NetGuard server PID {server_pid} token: {err}"
             )));
         }
         let mut tok: HANDLE = std::ptr::null_mut();
         let tok_ok = unsafe { OpenProcessToken(proc_h, TOKEN_QUERY, &mut tok) };
+        let tok_err = std::io::Error::last_os_error();
         unsafe { CloseHandle(proc_h) };
         if tok_ok == 0 || tok.is_null() {
-            return Err(NetGuardError::UntrustedServer(
-                "OpenProcessToken on NetGuard server failed".to_string(),
-            ));
+            if tok_err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                return verify_pipe_server_matches_scm_localsystem(pipe, server_pid);
+            }
+            return Err(NetGuardError::UntrustedServer(format!(
+                "OpenProcessToken on NetGuard server failed: {tok_err}"
+            )));
         }
 
         // 1. Check TokenUser == S-1-5-18 (LOCAL SYSTEM)
