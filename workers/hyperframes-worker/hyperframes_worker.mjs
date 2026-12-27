@@ -21,8 +21,20 @@ import { chromium } from 'playwright-core';
 import { validateHyperFramesComposition } from './validate_composition.mjs';
 
 const PROTOCOL_VERSION = 1;
-const DEFAULT_CHROME_PATH =
-  process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+
+function resolveChromePath(configuredPath) {
+  if (configuredPath) return String(configuredPath);
+  if (process.env.CHROME_PATH) return String(process.env.CHROME_PATH);
+  const candidates = [
+    process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    process.env['PROGRAMFILES(X86)'] && path.join(process.env['PROGRAMFILES(X86)'], 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return '';
+}
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -105,9 +117,9 @@ async function main() {
     const durationSec = Math.max(0.2, Math.min(120, Number(config.durationSec || 1.5)));
     const seed = Number(config.seed || 42) >>> 0;
     const totalFrames = Math.max(1, Math.floor(durationSec * fps));
-    const chromePath = String(config.chromePath || DEFAULT_CHROME_PATH);
-    if (!fs.existsSync(chromePath)) {
-      throw new Error(`Chromium executable not found at ${chromePath}`);
+    const chromePath = resolveChromePath(config.chromePath);
+    if (!chromePath || !fs.existsSync(chromePath)) {
+      throw new Error('Chromium executable not found; install Google Chrome or set CHROME_PATH.');
     }
 
     browser = await chromium.launch({

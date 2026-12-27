@@ -141,23 +141,41 @@ fn win_main() {
             .unwrap_or(&repo_root.to_string_lossy()),
     );
 
-    let btbn_bin = PathBuf::from(
-        r"D:\framora-build\scratch\btbn-check\extracted\ffmpeg-n8.1.4-49-gaa9f7a5289-win64-lgpl-shared-8.1\bin",
-    );
+    let env_opt = |key: &str| -> Option<PathBuf> {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let btbn_bin = env_opt("FRAMORA_EVAL_FFMPEG_BIN").unwrap_or_default();
     let ffmpeg_exe = btbn_bin.join("ffmpeg.exe");
-    let node_dir = PathBuf::from(r"D:\framora-build\scratch\eval-node");
+    let node_dir = env_opt("FRAMORA_EVAL_NODE_DIR").unwrap_or_default();
     let node_exe = node_dir.join("node.exe");
-    let py_dir = PathBuf::from(r"C:\Program Files\Python311");
-    let py_venv_scripts = PathBuf::from(r"D:\framora-build\py-venv\Scripts");
+    let py_dir = env_opt("FRAMORA_EVAL_PY_DIR").unwrap_or_default();
+    let py_venv_root = env_opt("FRAMORA_EVAL_PY_VENV").unwrap_or_default();
+    let py_venv_scripts = py_venv_root.join("Scripts");
     let py_exe = py_venv_scripts.join("python.exe");
-    let py_venv_root = PathBuf::from(r"D:\framora-build\py-venv");
-    let chrome_dir = PathBuf::from(r"C:\Program Files\Google\Chrome\Application");
+    let chrome_dir = env_opt("FRAMORA_EVAL_CHROME_DIR").or_else(|| {
+        std::env::var_os("PROGRAMFILES")
+            .map(|p| PathBuf::from(p).join("Google").join("Chrome").join("Application"))
+    }).unwrap_or_default();
     let workers_dir = clean_repo.join("workers");
     let server_py_dir = clean_repo.join("server").join("engine").join("py");
-    let hf_eval_workers = PathBuf::from(r"D:\framora-build\scratch\eval-hf\workers");
+    let hf_eval_workers = env_opt("FRAMORA_EVAL_HF_WORKERS").unwrap_or_else(|| workers_dir.clone());
     let hf_script = hf_eval_workers
         .join("hyperframes-worker")
         .join("hyperframes_worker.mjs");
+    if !ffmpeg_exe.exists() {
+        eprintln!("MISSING_TOOL|ffmpeg|set FRAMORA_EVAL_FFMPEG_BIN");
+    }
+    if !node_exe.exists() {
+        eprintln!("MISSING_TOOL|node|set FRAMORA_EVAL_NODE_DIR");
+    }
+    if !py_exe.exists() || !py_dir.exists() {
+        eprintln!("MISSING_TOOL|python|set FRAMORA_EVAL_PY_DIR and FRAMORA_EVAL_PY_VENV");
+    }
+    if !chrome_dir.join("chrome.exe").exists() {
+        eprintln!("MISSING_TOOL|chrome|set FRAMORA_EVAL_CHROME_DIR");
+    }
 
     for tier in [
         SandboxTier::AppContainerZeroCap,
@@ -507,9 +525,9 @@ fn win_main() {
                 "--preserve-symlinks-main".into(),
                 hf_script.to_string_lossy().into(),
             ],
-            tool_dirs: &[node_dir, chrome_dir, hf_eval_workers],
+            tool_dirs: &[node_dir.clone(), chrome_dir, hf_eval_workers],
             input_dirs: &[],
-            path_entries: &[PathBuf::from(r"D:\framora-build\scratch\eval-node")],
+            path_entries: std::slice::from_ref(&node_dir),
             stdin_payload: Some(&leak_payload),
             allow_gpu: true,
             scratch: &sc_leak,
