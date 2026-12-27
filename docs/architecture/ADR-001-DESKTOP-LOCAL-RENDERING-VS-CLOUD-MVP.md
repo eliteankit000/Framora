@@ -66,3 +66,45 @@ Approve **Option 3 (Dual-Target Separation)**:
 ## Owner Decision
 
 **ACCEPTED — Option 3** (authorized 2026-12-26): FRAMORA Desktop renders locally inside the Windows `framora-sandbox` isolation layer (`AppContainerZeroCap` for FFmpeg/Python/standalone Node/probe; `RestrictedTokenFallback` + Win32 Job Object + Chrome's native `chromiumSandbox: true` for Headless Chromium workers), while the existing Web/Cloud SaaS stack (`src/`, `server/`, BullMQ, PostgreSQL 16 RLS, Docker render worker) remains cloud-only and unchanged. Tracked as `CONF-009` in [SPECIFICATION_CONFLICTS.md](../audit/SPECIFICATION_CONFLICTS.md).
+
+> **Audit Note (2026-12-27, Stage A):** Verification (`PHASE0_VERIFICATION.md` A2.2) found **no named approver, PR, issue, or commit comment** on `a7e848f` / `42d5aae` / `ba3fac0` recording who approved Option 3 or `GAP-01` Chromium `RestrictedTokenFallback`. On 2026-12-27, the desktop master prompt reaffirmed Option 3 as the product direction (still pending owner name sign-off) and separated the Chromium exception, Blender policy, command-mode tool installs, and v1 AI video-generation ban into **Amendment 1** below.
+
+---
+
+## Amendment 1 — Chromium Sandbox Exception, Blender Isolation, Command-Mode Tool Installs & v1 Scope
+
+- **Status:** **`PROPOSED`** *(NOT approved — in the 2026-12-27 prompt, `I approve ADR-001 Amendment 1 (below): [yes / no]` and `Owner name: [your name]` were left unchanged)*
+- **Date Proposed:** 2026-12-27
+- **Approver Name:** *(pending)*
+- **Approval Date:** *(pending)*
+- **Relationship to ADR-001:** Narrowly governs FRAMORA Desktop execution & tool-install rules under Option 3. Does **not** alter Web/Cloud SaaS (`server/`, `src/`).
+
+### Proposed Terms
+1. **Chromium `RestrictedTokenFallback` Exception (HyperFrames & Three.js Only):**
+   - `RestrictedTokenFallback` is permitted **only** for Headless Chromium workers (`hyperframes-worker`, future `threejs-worker`).
+   - It ships **only** if tests on real Windows (inside a disposable Windows 11 VM) prove that **network** (internet, LAN, loopback) and **unauthorized file access** are blocked. Otherwise these engines stay **disabled**.
+   - **Important Technical Fact (Observed in Code, `crates/framora-sandbox/src/windows.rs:1397-1727` & `policy.rs:259-269`):** A Windows restricted token (`CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)`) **alone does NOT block network access or user-SID file reads**. It currently uses only application-layer Chromium flags (`--host-resolver-rules=MAP * ~NOTFOUND`, `--disable-background-networking`), Playwright `page.route` abort, and static regex checks (`validate_composition.mjs`), while omitting all 8 `JobObjectBasicUIRestrictions` flags on GPU jobs (`windows.rs:612`) and keeping host `USERPROFILE` (`policy.rs:262-265`). True OS-level outbound network blocking on Windows (WFP / Defender Firewall rule) requires **Administrator rights** (or a one-time admin-installed helper service), unless a non-admin local proxy/isolation design is proved.
+   - **No worker runs unsandboxed.**
+2. **Blender Isolation:**
+   - Blender runs inside **`AppContainer` (`AppContainerZeroCap`)**. If it cannot run cleanly inside AppContainer, Blender stays **disabled** until a new ADR amendment is explicitly approved.
+3. **Command-Mode Tool Installs (Advanced Mode):**
+   - Users may install tools by command in **Advanced mode**.
+   - Each install displays the **exact command** and requires **explicit user approval**. AI cannot approve its own tool proposals or installs; text from videos, web pages, or projects can never trigger an install.
+   - **Administrator installs are blocked.**
+   - Installed tools run sandboxed with **network off by default** (internet permitted only during installation, isolated from user files).
+4. **No AI Video-Generation in Version 1:**
+   - Version 1 uses **no** AI video-generation or text-to-video services.
+
+### Consequences While `PROPOSED`
+- HyperFrames and Three.js **cannot** be treated as approved for shipping under `RestrictedTokenFallback` until the owner explicitly approves Amendment 1 **and** real Windows VM escape/network tests pass.
+- Command-mode arbitrary/user-entered tool installs remain **unapproved** for implementation.
+- Work may proceed only on items independent of Amendment 1 (e.g., `AppContainerZeroCap` hardening, path/domain decoupling, licence audit, setup instructions, non-browser tool registry design).
+
+### Related Product Decisions Recorded (2026-12-27)
+- Simple screen by default; Advanced mode for developers.
+- Windows 11 first; Windows 10 only after testing.
+- Hardware floor: 8 GB RAM minimum, 16 GB recommended; heavy 3D requires a capable GPU.
+- Initial tool set: FFmpeg, Python with Pillow, Node.js, HyperFrames, Three.js, Blender, `faster-whisper`, `PySceneDetect`, `OpenCV`, `Kokoro` (download large tools only when needed).
+- Reverse engineering accepts **user-supplied video files only**; no YouTube/Instagram downloader.
+- Payment, subscription, Cashfree, and domain purchase/hosting are **postponed** (do not build).
+- Old VISTOON 30-day plan is **reference only**; missing `FRAMORA_PRODUCTION_READINESS_MASTER_PLAN.txt` and original planning source are **waived**. `ADR-001` and approved amendments are authoritative.

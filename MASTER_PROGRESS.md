@@ -1,8 +1,8 @@
 # FRAMORA — Master Progress Ledger (`MASTER_PROGRESS.md`)
 
-**Active Branch:** `docs/stage-a-phase0-verification` (branched from `main` @ `a7e848fb696d914011f122d7fe32b3395283d980`; NOT pushed, NOT merged)  
+**Active Branch:** `feat/desktop-step0-prep` (branched from `docs/stage-a-phase0-verification` @ `cf8c653`; `main` @ `a7e848fb`; NOT pushed, NOT merged)  
 **Last Updated:** 2026-12-27  
-**Current Stage:** **Stage A Complete — STOPPED Awaiting Owner Approval** (Stage B and Stage C NOT started)
+**Current Stage:** **Step 0 Complete — STOPPED Awaiting Owner Input (`ADR-001` Amendment 1 `PROPOSED`, Setup & VM Approval)**
 
 ---
 
@@ -10,10 +10,22 @@
 
 | Stage | Status | Result | Summary |
 |---|---|---|---|
-| **START** | `DONE` | OK | Recorded branch, commit, clean tree, Win11 Home host specs, tool versions, drives, and read governing docs (`ADR-001`, `STATUS.md`, `IMPLEMENTATION_PLAN.md`, `SANDBOX_WINDOWS_GAPS.md`, `FEATURE_COMPLETION_MATRIX.md`, `PRODUCTION_READINESS_SCORECARD.md`, `PRODUCTION_AUDIT_REPORT.md`, `W2_SUPABASE_ADVISOR_PROPOSAL.md`, and related `docs/audit/*`). |
-| **Stage A: Verification (A1–A7)** | `DONE` (STOPPED for approval) | **`NOT PASSED`** | Zero source code changes. Full clean-checkout JS/TS/desktop-Node/security runs executed on `D:\framora-stage-a-verify`. Live read-only GitHub API & Supabase MCP checks executed. Written to [`PHASE0_VERIFICATION.md`](PHASE0_VERIFICATION.md). Several items remain `FAILED` or `UNVERIFIABLE` (listed below). |
-| **Stage B: Phase 1 Windows Desktop Security** | `NOT_STARTED` | — | Blocked pending owner approval of Stage A findings, disposable Windows VM + Rust toolchain, and resolution of `ADR-001` / `GAP-01` Chromium conflict (`RestrictedTokenFallback` vs strict AppContainer-no-capabilities). |
-| **Stage C: Phase 2 Desktop Rendering Runtime** | `NOT_STARTED` | — | Blocked pending Gate B `PASSED`. |
+| **START / Stage A: Verification (A1–A7)** | `DONE` | **`NOT PASSED`** | Clean-checkout JS/TS/desktop-Node/security runs on `D:\framora-stage-a-verify` (kept until Gate 1 passes), live read-only GitHub API & Supabase MCP checks, written to [`PHASE0_VERIFICATION.md`](PHASE0_VERIFICATION.md) (`cf8c653`). |
+| **Desktop Step 0 (Start, ADR Amendment 1, Conflicts, Licences, Domain Scan, Inventory, Plan)** | `DONE` (STOPPED for approval) | **READY FOR OWNER INPUT** | Recorded Win11 Home machine specs (`AMD Athlon Silver 3050U 2C/2T`, `9.88 GB RAM`, `2.7 GB` free RAM, Radeon `2 GB VRAM`, `VirtFirmware=True`), read all sandbox/supervisor/worker/media code, added **Amendment 1 (`PROPOSED` — `[yes / no]` & `[your name]` unchanged)** to [`ADR-001`](docs/architecture/ADR-001-DESKTOP-LOCAL-RENDERING-VS-CLOUD-MVP.md), added `CONF-010`..`CONF-015` to [`SPECIFICATION_CONFLICTS.md`](docs/audit/SPECIFICATION_CONFLICTS.md), audited all hardcoded `framora.app`/`framora.ai` refs and licences for all 10 tools + `ffmpeg-static`. Zero installs, zero source code changes. |
+| **Phase 1: Windows Security (Gate 1)** | `NOT_STARTED` | — | Blocked on: (1) Rust `1.92.0` + VS2022 BT + Win11 SDK setup approval, (2) disposable VirtualBox Win11 trial VM (escape tests), (3) owner decision on **ADR-001 Amendment 1** (`RestrictedTokenFallback` vs strict AppContainer-only, noting OS-level network block needs Admin WFP/Firewall). |
+| **Phase 2: Desktop Rendering (Gate 2)** | `NOT_STARTED` | — | Blocked on Gate 1 `PASSED`. |
+| **Phase 3: Tool Installer (Gate 3)** | `NOT_STARTED` | — | Blocked on Gate 2 `PASSED` + Amendment 1 §3 decision (for Advanced command mode). |
+
+---
+
+## Completed Work & Evidence (Step 0)
+
+- **Branch & Commit:** `feat/desktop-step0-prep` off `cf8c653`; `D:\framora-stage-a-verify` retained intact (`Test-Path` → `True`).
+- **ADR-001 & Conflicts:** Added `Amendment 1` (`Status: PROPOSED`) to [`ADR-001`](docs/architecture/ADR-001-DESKTOP-LOCAL-RENDERING-VS-CLOUD-MVP.md) and logged `CONF-009` caveat + `CONF-010`–`CONF-015` in [`SPECIFICATION_CONFLICTS.md`](docs/audit/SPECIFICATION_CONFLICTS.md).
+- **Hardcoded Domain Audit:** Located `src-tauri/src/settings.rs:5`, `src-tauri/tauri.conf.json:28-29` (`api.framora.app`), `schemas/*.schema.json:3` (`framora.app`), `server/lib/create-mode/brand.ts:146`, `docs/BACKEND.md:617`, `docs/OPERATIONS.md:362-363`, `docs/audit/INFRASTRUCTURE_AND_OPERATIONS_AUDIT.md:111` & `REMAINING_WORK_AND_EXECUTION_ROADMAP.md:94` (`framora.ai`), `.env.example:119` (`app.framora.example.com`). Confirmed zero updater plugin/endpoint in `src-tauri/Cargo.toml` / `tauri.conf.json` (`auto_check_updates: true` in `settings.rs:15` is currently inert).
+- **Licence Audit:** Checked `ffmpeg-static@5.3.0` (`GPL-3.0-or-later`), host WinGet FFmpeg `9.0.2` (GPL), `playwright-core@1.65.0` (`Apache-2.0`), Pillow `13.0.0` (`MIT-CMU`), plus licensing flags for all 10 initial desktop tools (incl. Blender GPL, FFmpeg LGPLv3 shared DLLs, and Cisco `libopenh264` patent-fee caveat when statically linked by third-party BtbN builds).
+- **Host Python Package Probe:** `PIL` (`True`), `numpy` (`True`), `faster_whisper` (`True`), `kokoro_onnx` (`True`), `torch` (`True`), `onnxruntime` (`True`); `cv2` (`False`), `scenedetect` (`False`), `kokoro` (`False`).
+- **Reverse Engineering Downloader Check:** `yt-dlp` already disabled in `server/lib/reverse-engineering/capabilities.ts:164-168`; zero downloader code in desktop crates/workers.
 
 ---
 
@@ -43,7 +55,7 @@
 
 ## Next Step
 
-**STOP and wait for owner decisions & approval** (see report §5). Resume Stage B only after:
-1. Owner explicitly confirms `ADR-001` and resolves the `B1` vs `GAP-01` (Chromium `RestrictedTokenFallback`) policy.
-2. Disposable Windows 10/11 VM with Rust `1.92.0` + MSVC + Win11 SDK (or CI runner) is available for `cargo test` and `live_escape`.
-3. Owner approves proceeding to Stage B.
+**STOP and wait for owner input.** Resume Phase 1 after:
+1. Owner supplies explicit `yes`/`no` and `Owner name` for **ADR-001 Amendment 1** (currently **`PROPOSED`** — `[yes / no]` and `[your name]` were unchanged).
+2. Owner confirms whether to install **Rust `1.92.0` + VS2022 Build Tools + Windows 11 SDK** on this main laptop (and/or inside a disposable **VirtualBox Windows 11 trial VM** — note host has `2C/2T` CPU and `9.88 GB` RAM / `2.7 GB` free right now, so warn before heavy VM runs).
+3. Owner confirms disposition of `api.framora.app` in `src-tauri/` (`disable` vs `empty/configurable` default).
