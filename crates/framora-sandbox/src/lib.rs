@@ -75,4 +75,25 @@ mod tests {
         policy.allow_network = true;
         assert!(policy.validate().is_err());
     }
+
+    #[test]
+    fn rejects_restricted_token_for_non_chromium_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        for tool in ["ffmpeg", "ffprobe", "python", "node", "blender"] {
+            let mut policy = SandboxPolicy::for_tool(tool, tmp.path().to_path_buf());
+            policy.tier = SandboxTier::RestrictedTokenFallback;
+            assert!(
+                policy.validate().is_err(),
+                "ADR-001 Amendment 1 forbids RestrictedTokenFallback for {tool}"
+            );
+        }
+        for tool in ["hyperframes", "threejs", "vm_test_probe"] {
+            let mut policy = SandboxPolicy::for_tool(tool, tmp.path().to_path_buf());
+            policy.tier = SandboxTier::RestrictedTokenFallback;
+            assert!(
+                policy.validate().is_ok(),
+                "expected RestrictedTokenFallback allowed by policy for {tool}"
+            );
+        }
+    }
 }

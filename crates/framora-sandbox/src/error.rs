@@ -15,6 +15,7 @@ pub enum SandboxError {
     AppContainerSetup(String),
     DaclMutation { path: PathBuf, detail: String },
     JobObjectSetup(String),
+    NetworkHelperUnavailable(String),
     SpawnFailed(String),
     QuotaExceeded { kind: String, detail: String },
     PlatformUnsupported(String),
@@ -54,6 +55,9 @@ impl fmt::Display for SandboxError {
                 write!(f, "SANDBOX_DACL_ERROR ({}): {detail}", path.display())
             }
             Self::JobObjectSetup(msg) => write!(f, "SANDBOX_JOB_OBJECT_ERROR: {msg}"),
+            Self::NetworkHelperUnavailable(msg) => {
+                write!(f, "SANDBOX_NETGUARD_UNAVAILABLE: {msg}")
+            }
             Self::SpawnFailed(msg) => write!(f, "SANDBOX_SPAWN_FAILED: {msg}"),
             Self::QuotaExceeded { kind, detail } => {
                 write!(f, "SANDBOX_QUOTA_EXCEEDED ({kind}): {detail}")

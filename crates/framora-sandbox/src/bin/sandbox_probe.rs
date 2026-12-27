@@ -104,6 +104,28 @@ fn win_main() {
                 }
             }
         }
+        "udp" => {
+            let target = &args[2];
+            let addr: SocketAddr = match target.parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    println!("ERR:PARSE:{e}");
+                    std::process::exit(1);
+                }
+            };
+            match std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|u| u.send_to(b"framora-udp-probe", addr))
+            {
+                Ok(n) => {
+                    println!("OK:{n}");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    println!("ERR:{:?}:{}:{e}", e.kind(), e.raw_os_error().unwrap_or(-1));
+                    std::process::exit(1);
+                }
+            }
+        }
         "dns" => {
             let host = &args[2];
             match format!("{host}:80").to_socket_addrs() {

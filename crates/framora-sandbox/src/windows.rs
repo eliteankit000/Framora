@@ -711,6 +711,7 @@ pub struct SandboxedChild {
     granted_paths: Vec<PathBuf>,
     journal_path: PathBuf,
     lpac_applied: bool,
+    netguard_lease: Option<framora_netguard::ActiveBlockLease>,
     cleaned: bool,
 }
 
@@ -1325,6 +1326,7 @@ impl SandboxedChild {
             granted_paths: applied_paths,
             journal_path,
             lpac_applied: use_lpac,
+            netguard_lease: None,
             cleaned: false,
         })
     }
@@ -1388,6 +1390,11 @@ impl SandboxedChild {
             remove_journal(&self.journal_path);
         }
 
+        // Release WFP dynamic block lease ONLY AFTER child Job Object tree has been terminated and waited on.
+        if let Some(lease) = self.netguard_lease.take() {
+            let _ = lease.release();
+        }
+
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1444,7 +1451,33 @@ impl SandboxedChild {
             let _ = canonicalize_verified_sandbox_path(tdir, true, false)?;
         }
 
-        let job = WindowsJobGuard::create(policy).map_err(SandboxError::JobObjectSetup)?;
+        // ADR-001 Amendment 1 §1 (Option A): RestrictedTokenFallback MUST hold an active,
+        // verified kernel WFP block lease from the privileged `framora-netguard` service
+        // BEFORE spawning any child process. If helper is missing, untrusted, or fails -> fail closed!
+        let mut block_targets: Vec<PathBuf> = vec![exe_canon.clone()];
+        for extra in &policy.extra_netguard_blocked_exes {
+            let clean_extra = canonicalize_verified_sandbox_path(extra, false, false)?;
+            if !block_targets.iter().any(|p| p == &clean_extra) {
+                block_targets.push(clean_extra);
+            }
+        }
+        let block_refs: Vec<&Path> = block_targets.iter().map(PathBuf::as_path).collect();
+        let netguard_job_id = format!("ng_{}", Uuid::new_v4().simple());
+        let lease_ttl_secs = (policy.timeout_ms / 1000).saturating_add(60).clamp(60, 1800);
+        let netguard_lease = framora_netguard::NetGuardClient::register_block(
+            &netguard_job_id,
+            &block_refs,
+            lease_ttl_secs,
+        )
+        .map_err(|e| SandboxError::NetworkHelperUnavailable(e.to_string()))?;
+
+        let job = match WindowsJobGuard::create(policy).map_err(SandboxError::JobObjectSetup) {
+            Ok(j) => j,
+            Err(e) => {
+                let _ = netguard_lease.release();
+                return Err(e);
+            }
+        };
 
         let mut cur_tok: HANDLE = std::ptr::null_mut();
         if unsafe {
@@ -1711,6 +1744,7 @@ impl SandboxedChild {
             granted_paths: Vec::new(),
             journal_path: PathBuf::new(),
             lpac_applied: false,
+            netguard_lease: Some(netguard_lease),
             cleaned: false,
         })
     }

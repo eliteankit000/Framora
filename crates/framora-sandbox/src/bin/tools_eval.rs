@@ -46,6 +46,15 @@ fn win_main() {
         policy.readonly_tool_dirs = case.tool_dirs.to_vec();
         policy.readonly_input_dirs = case.input_dirs.to_vec();
         policy.tier = case.tier;
+        if case.tier == SandboxTier::RestrictedTokenFallback {
+            policy.tool_id = Some("hyperframes".to_string());
+            for td in case.tool_dirs {
+                let candidate = td.join("chrome.exe");
+                if candidate.is_file() {
+                    policy.extra_netguard_blocked_exes.push(candidate);
+                }
+            }
+        }
         policy.allow_gpu = case.allow_gpu;
         policy.max_memory_mb = 2048;
         policy.max_process_memory_mb = 1536;

@@ -66,6 +66,14 @@ pub struct SandboxPolicy {
     pub grant_executable_parent_rx: bool,
     #[serde(default = "default_true")]
     pub strict_hardlink_check: bool,
+    /// Additional executable paths (e.g. FRAMORA-managed Chromium binary spawned by Node)
+    /// that `framora-netguard` must block via kernel WFP before launching a `RestrictedTokenFallback` worker.
+    #[serde(default)]
+    pub extra_netguard_blocked_exes: Vec<PathBuf>,
+    /// Explicit tool class enforcing ADR-001 Amendment 1: `RestrictedTokenFallback` is restricted
+    /// strictly to `"hyperframes"`, `"threejs"`, or `"vm_test_probe"`.
+    #[serde(default)]
+    pub tool_id: Option<String>,
     pub tier: SandboxTier,
 }
 
@@ -89,6 +97,8 @@ impl SandboxPolicy {
             max_scratch_bytes: 1024 * 1024 * 1024,
             grant_executable_parent_rx: true,
             strict_hardlink_check: true,
+            extra_netguard_blocked_exes: Vec::new(),
+            tool_id: None,
             tier: if cfg!(windows) {
                 SandboxTier::AppContainerZeroCap
             } else {
@@ -100,6 +110,7 @@ impl SandboxPolicy {
     /// Per-tool safe baseline resource limits.
     pub fn for_tool(tool_id: &str, scratch_dir: PathBuf) -> Self {
         let mut policy = Self::default_confined(scratch_dir);
+        policy.tool_id = Some(tool_id.to_string());
         match tool_id {
             "probe" => {
                 policy.max_memory_mb = 256;
@@ -206,6 +217,21 @@ impl SandboxPolicy {
                 "allowNetwork=true rejected: network egress is denied by default without explicit signed capability approval"
                     .to_string(),
             );
+        }
+        // ADR-001 Amendment 1 §1 & §2: RestrictedTokenFallback is strictly limited to
+        // Headless Chromium workers (`hyperframes`, `threejs`) or disposable VM probe tests.
+        // Blender, FFmpeg, FFprobe, Python, and standalone Node MUST remain in AppContainerZeroCap.
+        if self.tier == SandboxTier::RestrictedTokenFallback {
+            let allowed = matches!(
+                self.tool_id.as_deref(),
+                Some("hyperframes") | Some("threejs") | Some("vm_test_probe")
+            );
+            if !allowed {
+                return Err(format!(
+                    "RestrictedTokenFallback denied for tool_id={:?}: ADR-001 Amendment 1 permits it only for hyperframes, threejs, or vm_test_probe",
+                    self.tool_id
+                ));
+            }
         }
         Ok(())
     }

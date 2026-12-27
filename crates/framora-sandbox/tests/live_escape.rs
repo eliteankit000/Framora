@@ -925,13 +925,14 @@ fn restricted_token_fallback_enforces_job_limits_handle_strip_and_tree_kill() {
     let journal = base.path().join("rt_journal");
     std::fs::create_dir_all(&scratch).unwrap();
 
-    // 1. Clean env strips parent secret
+    // 1. Clean env strips parent secret (requires FramoraNetGuard running inside disposable VM!)
     std::env::set_var("FRAMORA_TEST_SECRET", "rt-secret-no-leak");
     let mut pol = base_policy(
         scratch.clone(),
         journal.clone(),
         SandboxTier::RestrictedTokenFallback,
     );
+    pol.tool_id = Some("vm_test_probe".to_string());
     pol.allow_gpu = true;
     let (code, out, _, _, _) = run_sandboxed_capture(&["env-secret".into()], &pol, &[]).unwrap();
     std::env::remove_var("FRAMORA_TEST_SECRET");
@@ -987,5 +988,146 @@ fn restricted_token_fallback_enforces_job_limits_handle_strip_and_tree_kill() {
     std::thread::sleep(Duration::from_millis(80));
     for p in pids {
         assert!(!is_pid_alive(p), "RT child {p} survived tree termination");
+    }
+}
+
+#[test]
+fn restricted_token_rejected_for_non_chromium_tools() {
+    let base = TempDir::new().unwrap();
+    let scratch = base.path().join("non_chrome_scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    for tool in ["ffmpeg", "ffprobe", "python", "node", "blender"] {
+        let mut pol = SandboxPolicy::for_tool(tool, scratch.clone());
+        pol.tier = SandboxTier::RestrictedTokenFallback;
+        let err = pol
+            .validate()
+            .expect_err("ADR-001 Amendment 1 forbids RestrictedTokenFallback for non-Chromium tools");
+        assert!(err.contains("Amendment 1"), "unexpected error: {err}");
+    }
+}
+
+#[test]
+fn restricted_token_fails_closed_when_netguard_missing() {
+    // Run this test inside the disposable VM while FramoraNetGuard service is STOPPED/uninstalled.
+    let base = TempDir::new().unwrap();
+    let scratch = base.path().join("ng_missing_scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut pol = base_policy(
+        scratch,
+        base.path().join("journal"),
+        SandboxTier::RestrictedTokenFallback,
+    );
+    pol.tool_id = Some("vm_test_probe".to_string());
+    pol.allow_gpu = true;
+    let err = SandboxedChild::spawn(&probe_path(), &["sleep".into(), "10".into()], &pol, &[])
+        .err()
+        .expect("RestrictedTokenFallback MUST fail closed when NetGuard helper is absent");
+    assert!(
+        matches!(err, SandboxError::NetworkHelperUnavailable(_)),
+        "expected NetworkHelperUnavailable, got {err}"
+    );
+}
+
+#[test]
+fn restricted_token_blocks_controlled_internet_lan_loopback_and_udp_via_netguard() {
+    // Controlled network test (VM ONLY, network ENABLED, FramoraNetGuard installed with --allow-test-probe).
+    // Optionally pass FRAMORA_NET_TEST_URL_IP (e.g. "93.184.216.34:80" or a controlled host test server IP:port)
+    // and FRAMORA_NET_TEST_DNS (default "example.com").
+    let base = TempDir::new().unwrap();
+    let scratch = base.path().join("ng_net_scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut pol = base_policy(
+        scratch,
+        base.path().join("journal"),
+        SandboxTier::RestrictedTokenFallback,
+    );
+    pol.tool_id = Some("vm_test_probe".to_string());
+    pol.allow_gpu = true;
+
+    let lo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let lo_addr = lo_listener.local_addr().unwrap();
+    std::thread::spawn(move || while let Ok((_s, _)) = lo_listener.accept() {});
+
+    let all_listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let lan_port = all_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || while let Ok((_s, _)) = all_listener.accept() {});
+
+    // 1. Positive control: unsandboxed MUST connect to loopback
+    let (b_lo, out_lo, _) = run_unsandboxed(&["net", &lo_addr.to_string()], &[]);
+    assert_eq!(b_lo, Some(0), "baseline loopback connect failed: {out_lo}");
+    let (s_lo, s_out_lo, _, _, _) =
+        run_sandboxed_capture(&["net".into(), lo_addr.to_string()], &pol, &[]).unwrap();
+    assert_ne!(s_lo, Some(0), "NetGuard failed to block loopback: {s_out_lo}");
+
+    // 2. Positive control: unsandboxed UDP send to loopback
+    let (b_udp, out_udp, _) = run_unsandboxed(&["udp", &format!("127.0.0.1:{lan_port}")], &[]);
+    assert_eq!(b_udp, Some(0), "baseline UDP failed: {out_udp}");
+    let (s_udp, s_out_udp, _, _, _) =
+        run_sandboxed_capture(&["udp".into(), format!("127.0.0.1:{lan_port}")], &pol, &[]).unwrap();
+    assert_ne!(s_udp, Some(0), "NetGuard failed to block UDP: {s_out_udp}");
+
+    // 3. Controlled LAN / interface IP check
+    let lan_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|u| {
+            u.connect("192.0.2.1:80")?;
+            u.local_addr()
+        })
+        .map(|a| a.ip().to_string())
+        .ok()
+        .filter(|ip| ip != "127.0.0.1" && !ip.starts_with("0."));
+    if let Some(ip) = lan_ip {
+        let lan_target = format!("{ip}:{lan_port}");
+        let (b_lan, out_lan, _) = run_unsandboxed(&["net", &lan_target], &[]);
+        assert_eq!(b_lan, Some(0), "baseline LAN connect failed: {out_lan}");
+        let (s_lan, s_out_lan, _, _, _) =
+            run_sandboxed_capture(&["net".into(), lan_target], &pol, &[]).unwrap();
+        assert_ne!(s_lan, Some(0), "NetGuard failed to block LAN: {s_out_lan}");
+    }
+
+    // 4. Controlled external/internet test server & DNS (MUST pass unsandboxed first!)
+    let ext_target = std::env::var("FRAMORA_NET_TEST_URL_IP")
+        .unwrap_or_else(|_| "1.1.1.1:80".to_string());
+    let (b_ext, out_ext, _) = run_unsandboxed(&["net", &ext_target], &[]);
+    assert_eq!(
+        b_ext,
+        Some(0),
+        "controlled external test failed outside sandbox ({ext_target}) — network must be ON: {out_ext}"
+    );
+    let (s_ext, s_out_ext, _, _, _) =
+        run_sandboxed_capture(&["net".into(), ext_target], &pol, &[]).unwrap();
+    assert_ne!(s_ext, Some(0), "NetGuard failed to block external TCP: {s_out_ext}");
+
+    let dns_host = std::env::var("FRAMORA_NET_TEST_DNS").unwrap_or_else(|_| "example.com".to_string());
+    let (b_dns, out_dns, _) = run_unsandboxed(&["dns", &dns_host], &[]);
+    assert_eq!(b_dns, Some(0), "baseline DNS failed outside sandbox: {out_dns}");
+    let (s_dns, s_out_dns, _, _, _) =
+        run_sandboxed_capture(&["dns".into(), dns_host], &pol, &[]).unwrap();
+    assert_ne!(s_dns, Some(0), "NetGuard failed to block DNS: {s_out_dns}");
+}
+
+#[test]
+fn netguard_rejects_misuse_and_arbitrary_commands() {
+    // Run inside the disposable VM while FramoraNetGuard service is RUNNING.
+    use framora_netguard::NetGuardClient;
+    let payloads = [
+        r#"{"op":"exec","cmd":"whoami"}"#,
+        r#"{"op":"status","protocol_version":1,"extra":"injected"}"#,
+        r#"{"op":"register_job_block","protocol_version":1,"job_id":"bad1","exe_paths":["C:\\Windows\\System32\\cmd.exe"],"ttl_secs":60}"#,
+        r#"{"op":"register_job_block","protocol_version":1,"job_id":"bad2","exe_paths":["\\\\server\\share\\x.exe"],"ttl_secs":60}"#,
+        r#"{"op":"register_job_block","protocol_version":1,"job_id":"bad3","exe_paths":["C:\\FRAMORA\\..\\Windows\\System32\\notepad.exe"],"ttl_secs":60}"#,
+        r#"{"op":"register_job_block","protocol_version":1,"job_id":"bad4","exe_paths":["C:\\Users\\Public\\not_allowed.exe"],"ttl_secs":60}"#,
+        r#"{"op":"release_job_block","protocol_version":1,"job_id":"missing","lease_token":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+    ];
+    for p in payloads {
+        let reply = NetGuardClient::send_raw_for_test(p)
+            .expect("helper must reply with structured error");
+        assert!(
+            reply.contains("\"status\":\"error\""),
+            "helper failed to reject misuse payload {p}: {reply}"
+        );
+    }
+    let big = "x".repeat(70 * 1024);
+    if let Ok(reply) = NetGuardClient::send_raw_for_test(&big) {
+        assert!(reply.contains("\"status\":\"error\""));
     }
 }
