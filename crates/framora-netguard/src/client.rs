@@ -453,7 +453,7 @@ mod win {
                 lease_token,
                 filter_count,
                 ..
-            } if filter_count >= exe_paths.len() * 4 => Ok(ActiveBlockLease {
+            } if filter_count >= exe_paths.len() * 6 => Ok(ActiveBlockLease {
                 job_id,
                 lease_token,
                 filter_count,

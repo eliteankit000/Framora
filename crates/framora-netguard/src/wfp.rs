@@ -3,10 +3,9 @@
 //! Uses `FWPM_SESSION_FLAG_DYNAMIC` so the Base Filtering Engine (BFE) automatically removes
 //! every provider, sublayer, and filter if the helper service stops or crashes.
 //! Uses `FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT` + sublayer weight `0xFFFF` across IPv4/IPv6
-//! `ALE_AUTH_CONNECT` (outbound TCP/UDP/DNS incl. loopback/LAN/internet) and `ALE_AUTH_RECV_ACCEPT`
-//! (inbound/accept) keyed by canonical executable path (`FWPM_CONDITION_ALE_APP_ID`).
-//!
-//! STATUS: COMPILE-UNVERIFIED (pending VS Build Tools + Win11 SDK + Rust 1.92.0).
+//! `ALE_RESOURCE_ASSIGNMENT` (synchronous TCP/UDP socket bind/port-allocation block),
+//! `ALE_AUTH_CONNECT` (outbound TCP/UDP/DNS incl. loopback/LAN/internet), and
+//! `ALE_AUTH_RECV_ACCEPT` (inbound/accept) keyed by canonical executable path (`FWPM_CONDITION_ALE_APP_ID`).
 
 use crate::protocol::NetGuardError;
 use std::ffi::{c_void, OsStr};
@@ -57,6 +56,18 @@ impl Guid {
 }
 
 // Official Microsoft WFP GUIDs (fwpmu.h / fwpmtypes.h)
+const FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4: Guid = Guid {
+    data1: 0x1247_d66d,
+    data2: 0x0b60,
+    data3: 0x4a15,
+    data4: [0x8d, 0x44, 0x71, 0x55, 0xd0, 0xf5, 0x3a, 0x0c],
+};
+const FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6: Guid = Guid {
+    data1: 0x55a6_50e1,
+    data2: 0x5f0a,
+    data3: 0x4eca,
+    data4: [0xa6, 0x53, 0x88, 0xf5, 0x3b, 0x26, 0xaa, 0x8c],
+};
 const FWPM_LAYER_ALE_AUTH_CONNECT_V4: Guid = Guid {
     data1: 0xc38d_57d1,
     data2: 0x05a7,
@@ -332,6 +343,8 @@ impl WfpDynamicSession {
     ) -> Result<Vec<u64>, NetGuardError> {
         let mut filter_ids: Vec<u64> = Vec::new();
         let layers = [
+            ("bind_v4", FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4),
+            ("bind_v6", FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6),
             ("connect_v4", FWPM_LAYER_ALE_AUTH_CONNECT_V4),
             ("connect_v6", FWPM_LAYER_ALE_AUTH_CONNECT_V6),
             ("recv_v4", FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4),

@@ -6,8 +6,6 @@
 //! - Rejects reparse points, UNC, traversal, OS dirs, non-NTFS volumes, and paths outside `AllowedRoot`
 //! - Tracks owning client PID (`GetNamedPipeClientProcessId`) and automatically reaps dead/expired leases
 //! - On service stop/uninstall, closing the dynamic WFP session removes all kernel filters cleanly
-//!
-//! STATUS: COMPILE-UNVERIFIED (pending VS Build Tools + Win11 SDK + Rust 1.92.0).
 
 use crate::policy::{LeaseEntry, LeaseTable};
 use crate::protocol::{
@@ -117,6 +115,7 @@ extern "system" {
         service_arg_vectors: *const *const u16,
     ) -> i32;
     fn ControlService(service: HANDLE, control: u32, service_status: *mut ServiceStatus) -> i32;
+    fn QueryServiceStatus(service: HANDLE, service_status: *mut ServiceStatus) -> i32;
     fn DeleteService(service: HANDLE) -> i32;
     fn CloseServiceHandle(sc_object: HANDLE) -> i32;
     fn StartServiceCtrlDispatcherW(service_start_table: *const ServiceTableEntryW) -> i32;
@@ -432,7 +431,15 @@ pub fn uninstall_service() -> Result<(), NetGuardError> {
         unsafe {
             let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
         }
-        std::thread::sleep(Duration::from_millis(300));
+        for _ in 0..50 {
+            if st.current_state == SERVICE_STOPPED {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            if unsafe { QueryServiceStatus(svc, &mut st) } == 0 {
+                break;
+            }
+        }
         let _ = unsafe { DeleteService(svc) };
         unsafe { CloseServiceHandle(svc) };
     }
@@ -689,7 +696,15 @@ pub fn run_server_loop() -> Result<(), NetGuardError> {
     let reaper_shared = Arc::clone(&shared);
     let reaper = std::thread::spawn(move || {
         while !STOP_FLAG.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_secs(2));
+            for _ in 0..8 {
+                if STOP_FLAG.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if STOP_FLAG.load(Ordering::Relaxed) {
+                break;
+            }
             if let Ok(mut st) = reaper_shared.lock() {
                 let stale = st.leases.reap_stale(Instant::now(), is_pid_alive);
                 for entry in stale {
@@ -703,8 +718,12 @@ pub fn run_server_loop() -> Result<(), NetGuardError> {
     // to eliminate TOCTOU pipe-squatting windows between client requests.
     let pipe = create_secure_pipe()?;
 
-    while !STOP_FLAG.load(Ordering::Relaxed) {
+    while !STOP_FLAG.load(Ordering::SeqCst) {
         let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+        if STOP_FLAG.load(Ordering::SeqCst) {
+            unsafe { DisconnectNamedPipe(pipe) };
+            break;
+        }
         let ok = connected != 0
             || std::io::Error::last_os_error().raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32);
         if !ok {
@@ -802,8 +821,10 @@ unsafe extern "system" fn ctrl_handler(
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             STOP_FLAG.store(true, Ordering::SeqCst);
             report_status(SERVICE_STOP_PENDING, 0);
-            // Unblock ConnectNamedPipe by briefly touching the pipe if waiting.
-            let _ = crate::client::NetGuardClient::status();
+            // Unblock ConnectNamedPipe on a helper thread without stalling SCM's control dispatcher.
+            let _ = std::thread::spawn(|| {
+                let _ = crate::client::NetGuardClient::status();
+            });
             0
         }
         _ => 0,
