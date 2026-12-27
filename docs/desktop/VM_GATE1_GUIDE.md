@@ -42,7 +42,7 @@ Create a non-admin local test user (`framora_tester`, `IsAdmin=False`) to prove 
 ### Step A — Verify Missing-Helper Fail-Closed Behavior (Before Installing Helper)
 As **`framora_tester`** (non-admin):
 ```powershell
-$env:CARGO_BIN_EXE_sandbox_probe = "C:\FRAMORA_TEST\bin\sandbox_probe.exe"
+$env:FRAMORA_SANDBOX_PROBE_EXE = "C:\FRAMORA_TEST\bin\sandbox_probe.exe"
 C:\FRAMORA_TEST\bin\live_escape.exe restricted_token_fails_closed_when_netguard_missing --exact --nocapture
 C:\FRAMORA_TEST\bin\live_escape.exe restricted_token_rejected_for_non_chromium_tools --exact --nocapture
 ```

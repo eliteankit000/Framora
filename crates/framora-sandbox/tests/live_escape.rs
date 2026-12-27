@@ -25,10 +25,28 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
-const PROBE_EXE: &str = env!("CARGO_BIN_EXE_sandbox_probe");
+fn probe_exe() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        if let Ok(explicit) = std::env::var("FRAMORA_SANDBOX_PROBE_EXE") {
+            if !explicit.trim().is_empty() {
+                return explicit;
+            }
+        }
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                let sibling = dir.join("sandbox_probe.exe");
+                if sibling.is_file() {
+                    return sibling.to_string_lossy().to_string();
+                }
+            }
+        }
+        env!("CARGO_BIN_EXE_sandbox_probe").to_string()
+    })
+}
 
 fn probe_path() -> PathBuf {
-    PathBuf::from(PROBE_EXE)
+    PathBuf::from(probe_exe())
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -39,7 +57,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 fn run_unsandboxed(args: &[&str], env_extra: &[(&str, &str)]) -> (Option<i32>, String, String) {
-    let mut cmd = Command::new(PROBE_EXE);
+    let mut cmd = Command::new(probe_exe());
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in env_extra {
         cmd.env(k, v);
@@ -358,7 +376,7 @@ fn process_open_kill_and_host_registry_write_blocked() {
     );
 
     // Spawn an outside victim process
-    let mut victim = Command::new(PROBE_EXE)
+    let mut victim = Command::new(probe_exe())
         .args(["sleep", "30000"])
         .spawn()
         .unwrap();
@@ -541,7 +559,7 @@ fn breakaway_fork_bomb_oom_cpu_cap_and_quota_enforced() {
     let (s_break, s_break_out, _, _, _) = run_sandboxed_capture(
         &[
             "breakaway".into(),
-            PROBE_EXE.into(),
+            probe_exe().into(),
             break_pid_file.to_string_lossy().into(),
         ],
         &break_policy,
@@ -566,7 +584,7 @@ fn breakaway_fork_bomb_oom_cpu_cap_and_quota_enforced() {
     let (s_fork, s_fork_out, _, _, _) = run_sandboxed_capture(
         &[
             "fork-bomb".into(),
-            PROBE_EXE.into(),
+            probe_exe().into(),
             pids_file.to_string_lossy().into(),
             "16".into(),
         ],
@@ -672,7 +690,7 @@ fn timeout_cancel_crash_recovery_parallel_isolation_and_20_run_cleanup() {
             &probe_path(),
             &[
                 "spawn-tree".into(),
-                PROBE_EXE.into(),
+                probe_exe().into(),
                 pid_file.to_string_lossy().into(),
                 "30000".into(),
             ],
@@ -720,10 +738,10 @@ fn timeout_cancel_crash_recovery_parallel_isolation_and_20_run_cleanup() {
         std::fs::create_dir_all(&scratch).unwrap();
         let pid_file = scratch.join("crashed_tree.txt");
 
-        let mut sup = Command::new(PROBE_EXE)
+        let mut sup = Command::new(probe_exe())
             .args([
                 "supervisor-crash-child",
-                PROBE_EXE,
+                probe_exe(),
                 &scratch.to_string_lossy(),
                 &crash_journal.to_string_lossy(),
                 &pid_file.to_string_lossy(),
@@ -945,7 +963,7 @@ fn restricted_token_fallback_enforces_job_limits_handle_strip_and_tree_kill() {
     let (bc, bout, _, _, _) = run_sandboxed_capture(
         &[
             "breakaway".into(),
-            PROBE_EXE.into(),
+            probe_exe().into(),
             bpid.to_string_lossy().into(),
         ],
         &pol,
@@ -965,7 +983,7 @@ fn restricted_token_fallback_enforces_job_limits_handle_strip_and_tree_kill() {
         &probe_path(),
         &[
             "spawn-tree".into(),
-            PROBE_EXE.into(),
+            probe_exe().into(),
             tpid.to_string_lossy().into(),
             "30000".into(),
         ],
@@ -999,9 +1017,9 @@ fn restricted_token_rejected_for_non_chromium_tools() {
     for tool in ["ffmpeg", "ffprobe", "python", "node", "blender"] {
         let mut pol = SandboxPolicy::for_tool(tool, scratch.clone());
         pol.tier = SandboxTier::RestrictedTokenFallback;
-        let err = pol
-            .validate()
-            .expect_err("ADR-001 Amendment 1 forbids RestrictedTokenFallback for non-Chromium tools");
+        let err = pol.validate().expect_err(
+            "ADR-001 Amendment 1 forbids RestrictedTokenFallback for non-Chromium tools",
+        );
         assert!(err.contains("Amendment 1"), "unexpected error: {err}");
     }
 }
@@ -1057,7 +1075,11 @@ fn restricted_token_blocks_controlled_internet_lan_loopback_and_udp_via_netguard
     assert_eq!(b_lo, Some(0), "baseline loopback connect failed: {out_lo}");
     let (s_lo, s_out_lo, _, _, _) =
         run_sandboxed_capture(&["net".into(), lo_addr.to_string()], &pol, &[]).unwrap();
-    assert_ne!(s_lo, Some(0), "NetGuard failed to block loopback: {s_out_lo}");
+    assert_ne!(
+        s_lo,
+        Some(0),
+        "NetGuard failed to block loopback: {s_out_lo}"
+    );
 
     // 2. Positive control: unsandboxed UDP send to loopback
     let (b_udp, out_udp, _) = run_unsandboxed(&["udp", &format!("127.0.0.1:{lan_port}")], &[]);
@@ -1085,8 +1107,8 @@ fn restricted_token_blocks_controlled_internet_lan_loopback_and_udp_via_netguard
     }
 
     // 4. Controlled external/internet test server & DNS (MUST pass unsandboxed first!)
-    let ext_target = std::env::var("FRAMORA_NET_TEST_URL_IP")
-        .unwrap_or_else(|_| "1.1.1.1:80".to_string());
+    let ext_target =
+        std::env::var("FRAMORA_NET_TEST_URL_IP").unwrap_or_else(|_| "1.1.1.1:80".to_string());
     let (b_ext, out_ext, _) = run_unsandboxed(&["net", &ext_target], &[]);
     assert_eq!(
         b_ext,
@@ -1095,11 +1117,20 @@ fn restricted_token_blocks_controlled_internet_lan_loopback_and_udp_via_netguard
     );
     let (s_ext, s_out_ext, _, _, _) =
         run_sandboxed_capture(&["net".into(), ext_target], &pol, &[]).unwrap();
-    assert_ne!(s_ext, Some(0), "NetGuard failed to block external TCP: {s_out_ext}");
+    assert_ne!(
+        s_ext,
+        Some(0),
+        "NetGuard failed to block external TCP: {s_out_ext}"
+    );
 
-    let dns_host = std::env::var("FRAMORA_NET_TEST_DNS").unwrap_or_else(|_| "example.com".to_string());
+    let dns_host =
+        std::env::var("FRAMORA_NET_TEST_DNS").unwrap_or_else(|_| "example.com".to_string());
     let (b_dns, out_dns, _) = run_unsandboxed(&["dns", &dns_host], &[]);
-    assert_eq!(b_dns, Some(0), "baseline DNS failed outside sandbox: {out_dns}");
+    assert_eq!(
+        b_dns,
+        Some(0),
+        "baseline DNS failed outside sandbox: {out_dns}"
+    );
     let (s_dns, s_out_dns, _, _, _) =
         run_sandboxed_capture(&["dns".into(), dns_host], &pol, &[]).unwrap();
     assert_ne!(s_dns, Some(0), "NetGuard failed to block DNS: {s_out_dns}");
@@ -1119,8 +1150,8 @@ fn netguard_rejects_misuse_and_arbitrary_commands() {
         r#"{"op":"release_job_block","protocol_version":1,"job_id":"missing","lease_token":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
     ];
     for p in payloads {
-        let reply = NetGuardClient::send_raw_for_test(p)
-            .expect("helper must reply with structured error");
+        let reply =
+            NetGuardClient::send_raw_for_test(p).expect("helper must reply with structured error");
         assert!(
             reply.contains("\"status\":\"error\""),
             "helper failed to reject misuse payload {p}: {reply}"

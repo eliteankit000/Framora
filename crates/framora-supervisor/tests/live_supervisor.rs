@@ -16,7 +16,13 @@ fn supervisor_enforces_timeout_cancel_and_disk_quota_over_sandbox_tree() {
     let cur_exe = std::env::current_exe().unwrap();
     let deps_dir = cur_exe.parent().unwrap();
     let debug_dir = deps_dir.parent().unwrap();
-    let probe_exe = debug_dir.join("sandbox_probe.exe");
+    let sibling_probe = deps_dir.join("sandbox_probe.exe");
+    let probe_exe = std::env::var_os("FRAMORA_SANDBOX_PROBE_EXE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| sibling_probe.exists().then_some(sibling_probe))
+        .unwrap_or_else(|| debug_dir.join("sandbox_probe.exe"));
     if !probe_exe.exists() {
         let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
         let st = std::process::Command::new(cargo_bin)
