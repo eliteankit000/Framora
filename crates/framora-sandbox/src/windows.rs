@@ -1463,7 +1463,9 @@ impl SandboxedChild {
         }
         let block_refs: Vec<&Path> = block_targets.iter().map(PathBuf::as_path).collect();
         let netguard_job_id = format!("ng_{}", Uuid::new_v4().simple());
-        let lease_ttl_secs = (policy.timeout_ms / 1000).saturating_add(60).clamp(60, 1800);
+        let lease_ttl_secs = (policy.timeout_ms / 1000)
+            .saturating_add(60)
+            .clamp(60, 1800);
         let netguard_lease = framora_netguard::NetGuardClient::register_block(
             &netguard_job_id,
             &block_refs,

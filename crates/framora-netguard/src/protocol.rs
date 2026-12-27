@@ -227,7 +227,11 @@ pub fn is_path_under_allowed_root(candidate: &Path, allowed_root: &Path) -> bool
         return false;
     }
     // Explicitly block critical OS dirs regardless of configuration mis-setup.
-    for blocked in [r":\windows\", r":\program files\", r":\program files (x86)\"] {
+    for blocked in [
+        r":\windows\",
+        r":\program files\",
+        r":\program files (x86)\",
+    ] {
         if c.contains(blocked) {
             return false;
         }

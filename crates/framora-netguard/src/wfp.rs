@@ -396,7 +396,8 @@ impl WfpDynamicSession {
                     },
                 };
                 let mut id: u64 = 0;
-                let frc = unsafe { FwpmFilterAdd0(self.engine, &filter, std::ptr::null(), &mut id) };
+                let frc =
+                    unsafe { FwpmFilterAdd0(self.engine, &filter, std::ptr::null(), &mut id) };
                 if frc != ERROR_SUCCESS || id == 0 {
                     unsafe {
                         let mut p = app_id as *mut c_void;

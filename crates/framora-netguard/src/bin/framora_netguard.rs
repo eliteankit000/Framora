@@ -21,7 +21,10 @@ fn main() {
     let res = match args.get(1).map(String::as_str) {
         Some("--status") if args.len() == 2 => match NetGuardClient::status() {
             Ok(resp) => {
-                println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).unwrap_or_default()
+                );
                 Ok(())
             }
             Err(e) => Err(e),
@@ -49,7 +52,9 @@ fn main() {
         _ => {
             eprintln!("Usage:");
             eprintln!("  framora-netguard --status");
-            eprintln!("  framora-netguard --install --allowed-root <abs-ntfs-dir> [--allow-test-probe]");
+            eprintln!(
+                "  framora-netguard --install --allowed-root <abs-ntfs-dir> [--allow-test-probe]"
+            );
             eprintln!("  framora-netguard --uninstall");
             eprintln!("  framora-netguard --run-service");
             std::process::exit(2);

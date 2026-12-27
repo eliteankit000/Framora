@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -110,7 +111,11 @@ extern "system" {
         password: *const u16,
     ) -> HANDLE;
     fn OpenServiceW(sc_manager: HANDLE, service_name: *const u16, desired_access: u32) -> HANDLE;
-    fn StartServiceW(service: HANDLE, num_service_args: u32, service_arg_vectors: *const *const u16) -> i32;
+    fn StartServiceW(
+        service: HANDLE,
+        num_service_args: u32,
+        service_arg_vectors: *const *const u16,
+    ) -> i32;
     fn ControlService(service: HANDLE, control: u32, service_status: *mut ServiceStatus) -> i32;
     fn DeleteService(service: HANDLE) -> i32;
     fn CloseServiceHandle(sc_object: HANDLE) -> i32;
@@ -120,7 +125,8 @@ extern "system" {
         handler_proc: unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32,
         context: *mut c_void,
     ) -> HANDLE;
-    fn SetServiceStatus(service_status_handle: HANDLE, service_status: *const ServiceStatus) -> i32;
+    fn SetServiceStatus(service_status_handle: HANDLE, service_status: *const ServiceStatus)
+        -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -155,7 +161,7 @@ fn is_pid_alive(pid: u32) -> bool {
     let mut code: u32 = 0;
     let ok = unsafe { GetExitCodeProcess(h, &mut code) };
     unsafe { CloseHandle(h) };
-    ok != 0 && code == STILL_ACTIVE
+    ok != 0 && code == STILL_ACTIVE as u32
 }
 
 fn verify_ntfs_and_no_reparse(path: &Path) -> Result<PathBuf, NetGuardError> {
@@ -437,7 +443,11 @@ pub fn uninstall_service() -> Result<(), NetGuardError> {
     Ok(())
 }
 
-fn handle_request(shared: &Arc<Mutex<SharedState>>, line: &str, client_pid: u32) -> NetGuardResponse {
+fn handle_request(
+    shared: &Arc<Mutex<SharedState>>,
+    line: &str,
+    client_pid: u32,
+) -> NetGuardResponse {
     let req = match decode_request_line(line) {
         Ok(r) => r,
         Err(e) => {
@@ -599,7 +609,10 @@ fn handle_request(shared: &Arc<Mutex<SharedState>>, line: &str, client_pid: u32)
                     message: "Unsupported protocol version".to_string(),
                 };
             }
-            match st.leases.take_for_release(&job_id, &lease_token, client_pid) {
+            match st
+                .leases
+                .take_for_release(&job_id, &lease_token, client_pid)
+            {
                 Ok(entry) => {
                     st.wfp.remove_filters(&entry.filter_ids);
                     NetGuardResponse::Released {

@@ -1152,10 +1152,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "framora-netguard"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "framora-sandbox"
 version = "0.1.0"
 dependencies = [
  "framora-core",
+ "framora-netguard",
  "serde",
  "serde_json",
  "tempfile",

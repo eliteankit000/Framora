@@ -4,9 +4,9 @@
 //! or holds an enabled `BUILTIN\Administrators` (`S-1-5-32-544`) group SID before trusting any reply.
 //! STATUS: COMPILE-UNVERIFIED (pending VS Build Tools + Win11 SDK + Rust 1.92.0).
 
+use crate::protocol::{NetGuardError, NetGuardResponse};
 #[cfg(windows)]
 use crate::protocol::{NetGuardRequest, DEFAULT_TTL_SECS, NETGUARD_PROTOCOL_VERSION};
-use crate::protocol::{NetGuardError, NetGuardResponse};
 use std::path::Path;
 
 /// RAII handle representing an active kernel WFP egress block lease for a Chromium worker job.
@@ -79,13 +79,15 @@ mod win {
     };
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenGroups, TokenUser, PSID, SE_GROUP_ENABLED, TOKEN_GROUPS,
-        TOKEN_QUERY, TOKEN_USER,
+        GetTokenInformation, TokenGroups, TokenUser, PSID, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
     };
+    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_SHARE_NONE, OPEN_EXISTING,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
     #[link(name = "kernel32")]
     extern "system" {

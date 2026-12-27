@@ -163,10 +163,16 @@ fn win_main() {
     let py_venv_root = env_opt("FRAMORA_EVAL_PY_VENV").unwrap_or_default();
     let py_venv_scripts = py_venv_root.join("Scripts");
     let py_exe = py_venv_scripts.join("python.exe");
-    let chrome_dir = env_opt("FRAMORA_EVAL_CHROME_DIR").or_else(|| {
-        std::env::var_os("PROGRAMFILES")
-            .map(|p| PathBuf::from(p).join("Google").join("Chrome").join("Application"))
-    }).unwrap_or_default();
+    let chrome_dir = env_opt("FRAMORA_EVAL_CHROME_DIR")
+        .or_else(|| {
+            std::env::var_os("PROGRAMFILES").map(|p| {
+                PathBuf::from(p)
+                    .join("Google")
+                    .join("Chrome")
+                    .join("Application")
+            })
+        })
+        .unwrap_or_default();
     let workers_dir = clean_repo.join("workers");
     let server_py_dir = clean_repo.join("server").join("engine").join("py");
     let hf_eval_workers = env_opt("FRAMORA_EVAL_HF_WORKERS").unwrap_or_else(|| workers_dir.clone());
