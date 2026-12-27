@@ -12,7 +12,8 @@
 |---|---|---|---|
 | **START / Stage A: Verification (A1–A7)** | `DONE` | **`NOT PASSED`** | Clean-checkout JS/TS/desktop-Node/security runs on `D:\framora-stage-a-verify` (kept until Gate 1 passes), live read-only GitHub API & Supabase MCP checks, written to [`PHASE0_VERIFICATION.md`](PHASE0_VERIFICATION.md) (`cf8c653`). |
 | **Desktop Step 0 (Start, ADR Amendment 1, Conflicts, Licences, Domain Scan, Inventory, Plan)** | `DONE` (STOPPED for approval) | **READY FOR OWNER INPUT** | Recorded Win11 Home machine specs (`AMD Athlon Silver 3050U 2C/2T`, `9.88 GB RAM`, `2.7 GB` free RAM, Radeon `2 GB VRAM`, `VirtFirmware=True`), read all sandbox/supervisor/worker/media code, added **Amendment 1 (`PROPOSED` — `[yes / no]` & `[your name]` unchanged)** to [`ADR-001`](docs/architecture/ADR-001-DESKTOP-LOCAL-RENDERING-VS-CLOUD-MVP.md), added `CONF-010`..`CONF-015` to [`SPECIFICATION_CONFLICTS.md`](docs/audit/SPECIFICATION_CONFLICTS.md), audited all hardcoded `framora.app`/`framora.ai` refs and licences for all 10 tools + `ffmpeg-static`. Zero installs, zero source code changes. |
-| **Phase 1: Windows Security (Gate 1)** | `NOT_STARTED` | — | Blocked on: (1) Rust `1.92.0` + VS2022 BT + Win11 SDK setup approval, (2) disposable VirtualBox Win11 trial VM (escape tests), (3) owner decision on **ADR-001 Amendment 1** (`RestrictedTokenFallback` vs strict AppContainer-only, noting OS-level network block needs Admin WFP/Firewall). |
+| **Desktop Phase 1/2 Prep (Amendment-independent)** | `PARTIAL` *(JS/TS verified; Rust compile pending)* | **IN PROGRESS** | Removed hardcoded `https://api.framora.app` default & CSP entry, defaulted `auto_check_updates: false`, guarded desktop sign-in when `cloudApiOrigin` is `None`; replaced hardcoded `D:\framora-build\*` / `C:\Program Files\Python311` / single Chrome path in `tools_eval.rs` and `hyperframes_worker.mjs`. JS/TS/schema/HyperFrames checks exited `0`; Rust edits (`settings.rs`, `commands.rs`, `tools_eval.rs`) await `rustc 1.92.0` + VS2022 Build Tools install for `cargo fmt`/`clippy`/`test`. |
+| **Phase 1: Windows Security (Gate 1)** | `NOT_STARTED` | — | Blocked on: (1) **Owner name** + Chromium OS-level network blocking choice to finalize **ADR-001 Amendment 1** (still `PROPOSED` — `YES APPROVE` omitted owner name!), (2) Rust `1.92.0` + VS2022 BT + Win11 SDK install (Admin UAC needed for VS2022 BT), (3) disposable VirtualBox Win11 trial VM for escape tests. |
 | **Phase 2: Desktop Rendering (Gate 2)** | `NOT_STARTED` | — | Blocked on Gate 1 `PASSED`. |
 | **Phase 3: Tool Installer (Gate 3)** | `NOT_STARTED` | — | Blocked on Gate 2 `PASSED` + Amendment 1 §3 decision (for Advanced command mode). |
 
@@ -55,7 +56,7 @@
 
 ## Next Step
 
-**STOP and wait for owner input.** Resume Phase 1 after:
-1. Owner supplies explicit `yes`/`no` and `Owner name` for **ADR-001 Amendment 1** (currently **`PROPOSED`** — `[yes / no]` and `[your name]` were unchanged).
-2. Owner confirms whether to install **Rust `1.92.0` + VS2022 Build Tools + Windows 11 SDK** on this main laptop (and/or inside a disposable **VirtualBox Windows 11 trial VM** — note host has `2C/2T` CPU and `9.88 GB` RAM / `2.7 GB` free right now, so warn before heavy VM runs).
-3. Owner confirms disposition of `api.framora.app` in `src-tauri/` (`disable` vs `empty/configurable` default).
+**STOP and wait for 3 specific owner inputs (do NOT mark Amendment 1 approved or run escape tests yet):**
+1. **Owner name + explicit Amendment 1 approval** (e.g., `I approve ADR-001 Amendment 1: yes` / `Owner name: <full name>`) — plus choice for Chromium OS-level network blocking (`Admin WFP helper`, or `keep HyperFrames/Three.js disabled` until solved).
+2. **Toolchain install:** Run the elevated VS2022 Build Tools + Windows 11 SDK command to `D:\VSBuildTools` (requires Admin UAC), and confirm whether to install non-admin `rustup` `1.92.0` into `D:\framora-build\`.
+3. **Disposable Windows 11 VirtualBox VM:** Confirm whether it will be set up on this `2C/2T` / `9.88 GB` laptop or a stronger PC so Phase 1 Gate 1 escape tests can run safely.
