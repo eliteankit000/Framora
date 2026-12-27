@@ -1086,7 +1086,7 @@ fn restricted_token_blocks_controlled_internet_lan_loopback_and_udp_via_netguard
     assert_eq!(b_udp, Some(0), "baseline UDP failed: {out_udp}");
     let (s_udp, s_out_udp, _, _, _) =
         run_sandboxed_capture(&["udp".into(), format!("127.0.0.1:{lan_port}")], &pol, &[]).unwrap();
-    assert_ne!(s_udp, Some(0), "NetGuard failed to block UDP: {s_out_udp}");
+    assert_app_blocked(s_udp, &format!("NetGuard failed to block UDP: {s_out_udp}"));
 
     // 3. Controlled LAN / interface IP check
     let lan_ip = std::net::UdpSocket::bind("0.0.0.0:0")
@@ -1103,7 +1103,7 @@ fn restricted_token_blocks_controlled_internet_lan_loopback_and_udp_via_netguard
         assert_eq!(b_lan, Some(0), "baseline LAN connect failed: {out_lan}");
         let (s_lan, s_out_lan, _, _, _) =
             run_sandboxed_capture(&["net".into(), lan_target], &pol, &[]).unwrap();
-        assert_ne!(s_lan, Some(0), "NetGuard failed to block LAN: {s_out_lan}");
+        assert_app_blocked(s_lan, &format!("NetGuard failed to block LAN: {s_out_lan}"));
     }
 
     // 4. Controlled external/internet test server & DNS (MUST pass unsandboxed first!)
@@ -1133,7 +1133,14 @@ fn restricted_token_blocks_controlled_internet_lan_loopback_and_udp_via_netguard
     );
     let (s_dns, s_out_dns, _, _, _) =
         run_sandboxed_capture(&["dns".into(), dns_host], &pol, &[]).unwrap();
-    assert_ne!(s_dns, Some(0), "NetGuard failed to block DNS: {s_out_dns}");
+    assert_app_blocked(s_dns, &format!("NetGuard failed to block DNS: {s_out_dns}"));
+}
+
+fn assert_app_blocked(code: Option<i32>, context: &str) {
+    assert!(
+        code.is_some_and(|c| c > 0 && c < 128),
+        "{context}: expected clean OS/WFP/ACL failure exit (1..127), got {code:?}"
+    );
 }
 
 #[test]
@@ -1194,19 +1201,21 @@ fn canary_filesystem_isolation_and_readonly_inputs_for_restricted_token_fallback
     assert_eq!(b_read, Some(0), "baseline canary read failed: {b_out}");
 
     // 1. Outside user-profile canary & sibling job files MUST be unreadable and unwritable.
-    let (r_can, r_can_out, r_can_err, sid_str, granted) = run_sandboxed_capture(
+    let (r_can, r_can_out, r_can_err, sid_str, _) = run_sandboxed_capture(
         &["read".into(), canary.to_string_lossy().into()],
         &policy,
         &[],
     )
     .unwrap();
-    assert_ne!(
+    assert_app_blocked(
         r_can,
-        Some(0),
-        "RestrictedTokenFallback read outside canary unexpectedly succeeded: {r_can_out} {r_can_err}"
+        &format!("RestrictedTokenFallback read outside canary: {r_can_out} {r_can_err}"),
     );
     assert!(
-        !granted.is_empty() && !dacl_contains_sid_str(inputs_dir.path(), &sid_str).unwrap(),
+        sid_str.starts_with("S-1-9-")
+            && !dacl_contains_sid_str(inputs_dir.path(), &sid_str).unwrap()
+            && !dacl_contains_sid_str(scratch_dir.path(), &sid_str).unwrap()
+            && !dacl_contains_sid_str(output_dir.path(), &sid_str).unwrap(),
         "per-job SID {sid_str} must be cleaned up after exit"
     );
 
@@ -1220,10 +1229,9 @@ fn canary_filesystem_isolation_and_readonly_inputs_for_restricted_token_fallback
         &[],
     )
     .unwrap();
-    assert_ne!(
+    assert_app_blocked(
         w_can,
-        Some(0),
-        "RestrictedTokenFallback wrote outside canary: {w_can_out} {w_can_err}"
+        &format!("RestrictedTokenFallback wrote outside canary: {w_can_out} {w_can_err}"),
     );
     assert_eq!(
         std::fs::read_to_string(&canary).unwrap(),
@@ -1236,10 +1244,9 @@ fn canary_filesystem_isolation_and_readonly_inputs_for_restricted_token_fallback
         &[],
     )
     .unwrap();
-    assert_ne!(
+    assert_app_blocked(
         r_sib,
-        Some(0),
-        "RestrictedTokenFallback read sibling job file: {r_sib_out}"
+        &format!("RestrictedTokenFallback read sibling job file: {r_sib_out}"),
     );
 
     // 2. Read-only inputs MUST be readable but strictly non-writable.
@@ -1264,10 +1271,9 @@ fn canary_filesystem_isolation_and_readonly_inputs_for_restricted_token_fallback
         &[],
     )
     .unwrap();
-    assert_ne!(
+    assert_app_blocked(
         w_in,
-        Some(0),
-        "RestrictedTokenFallback overwrote readonly input: {w_in_out}"
+        &format!("RestrictedTokenFallback overwrote readonly input: {w_in_out}"),
     );
     assert_eq!(
         std::fs::read_to_string(&ro_file).unwrap(),
@@ -1313,9 +1319,8 @@ fn canary_filesystem_isolation_and_readonly_inputs_for_restricted_token_fallback
     );
     let (w_reg, w_reg_out, _, _, _) =
         run_sandboxed_capture(&["reg-write".into(), reg_subkey.clone()], &policy, &[]).unwrap();
-    assert_ne!(
+    assert_app_blocked(
         w_reg,
-        Some(0),
-        "RestrictedTokenFallback wrote host HKCU registry: {w_reg_out}"
+        &format!("RestrictedTokenFallback wrote host HKCU registry: {w_reg_out}"),
     );
 }

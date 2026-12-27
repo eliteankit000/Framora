@@ -49,12 +49,13 @@ use windows_sys::Win32::Security::Isolation::{
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, CreateRestrictedToken, EqualSid, FreeSid, GetAce, GetAclInformation,
-    GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, IsValidSid, SetTokenInformation,
-    TokenIntegrityLevel, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-    DISABLE_MAX_PRIVILEGE, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, GetTokenInformation, IsValidSid,
+    SetTokenInformation, TokenGroups, TokenIntegrityLevel, ACCESS_ALLOWED_ACE, ACL,
+    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
+    LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -426,6 +427,47 @@ impl OwnedLocalSid {
         self.0 = std::ptr::null_mut();
         raw
     }
+}
+
+fn extract_logon_sid(token: HANDLE) -> Result<OwnedLocalSid, SandboxError> {
+    const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
+    let mut needed: u32 = 0;
+    unsafe {
+        let _ = GetTokenInformation(token, TokenGroups, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(SandboxError::SpawnFailed(format!(
+            "GetTokenInformation(TokenGroups) size query failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenGroups,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(SandboxError::SpawnFailed(format!(
+            "GetTokenInformation(TokenGroups) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let tg = unsafe { &*(buf.as_ptr() as *const TOKEN_GROUPS) };
+    let groups = unsafe { std::slice::from_raw_parts(tg.Groups.as_ptr(), tg.GroupCount as usize) };
+    for grp in groups {
+        if (grp.Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID && !grp.Sid.is_null() {
+            let s = sid_to_string(grp.Sid)?;
+            return OwnedLocalSid::from_str(&s);
+        }
+    }
+    Err(SandboxError::SpawnFailed(
+        "Current token has no SE_GROUP_LOGON_ID Logon SID".to_string(),
+    ))
 }
 
 impl Drop for OwnedLocalSid {
@@ -1713,6 +1755,7 @@ impl SandboxedChild {
         let job_sid_str = format!("S-1-9-1179795794-1380861266-2-{w1}-{w2}-{w3}");
 
         let users_sid = OwnedLocalSid::from_str("S-1-5-32-545")?;
+        let world_sid = OwnedLocalSid::from_str("S-1-1-0")?;
         let restricted_sid = OwnedLocalSid::from_str("S-1-5-12")?;
         let marker_sid =
             OwnedLocalSid::from_str(framora_netguard::protocol::FRAMORA_RESTRICTED_WORKER_SID)?;
@@ -1733,6 +1776,13 @@ impl SandboxedChild {
                 std::io::Error::last_os_error()
             )));
         }
+        let logon_sid = match extract_logon_sid(cur_tok) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { CloseHandle(cur_tok) };
+                return Err(e);
+            }
+        };
 
         let restrict_sids = [
             SID_AND_ATTRIBUTES {
@@ -1740,7 +1790,15 @@ impl SandboxedChild {
                 Attributes: 0,
             },
             SID_AND_ATTRIBUTES {
+                Sid: world_sid.as_raw(),
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
                 Sid: restricted_sid.as_raw(),
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: logon_sid.as_raw(),
                 Attributes: 0,
             },
             SID_AND_ATTRIBUTES {
