@@ -547,7 +547,11 @@ impl Drop for SidAclGuard {
     }
 }
 
-unsafe fn dacl_contains_sid(path: &Path, target_sid: PSID) -> Result<bool, SandboxError> {
+unsafe fn dacl_check_sid(
+    path: &Path,
+    target_sid: PSID,
+    require_rx: bool,
+) -> Result<bool, SandboxError> {
     let wide_path = to_wide_null(path.as_os_str());
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -574,6 +578,13 @@ unsafe fn dacl_contains_sid(path: &Path, target_sid: PSID) -> Result<bool, Sandb
     let mut sd_dacl: *mut ACL = std::ptr::null_mut();
     let mut found = false;
 
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
+    const GENERIC_ALL_MASK: u32 = 0x1000_0000;
+    const GENERIC_READ_EXEC_MASK: u32 = 0xA000_0000;
+    let specific_rx = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+
     if GetSecurityDescriptorDacl(sd, &mut present, &mut sd_dacl, &mut defaulted) != 0
         && present != 0
         && !sd_dacl.is_null()
@@ -590,10 +601,27 @@ unsafe fn dacl_contains_sid(path: &Path, target_sid: PSID) -> Result<bool, Sandb
                 let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
                 if GetAce(sd_dacl, i, &mut ace_ptr) != 0 && !ace_ptr.is_null() {
                     let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
-                    // Explicit or inherited access-allowed ACE (`ACCESS_ALLOWED_ACE_TYPE == 0`)
-                    if ace.Header.AceType == 0 {
-                        let ace_sid = &ace.SidStart as *const u32 as PSID;
-                        if EqualSid(ace_sid, target_sid) != 0 {
+                    if (ace.Header.AceFlags & INHERIT_ONLY_ACE_FLAG) != 0 {
+                        continue;
+                    }
+                    let ace_sid = &ace.SidStart as *const u32 as PSID;
+                    if EqualSid(ace_sid, target_sid) == 0 {
+                        continue;
+                    }
+                    if ace.Header.AceType == ACCESS_DENIED_ACE_TYPE {
+                        found = false;
+                        break;
+                    }
+                    if ace.Header.AceType == ACCESS_ALLOWED_ACE_TYPE {
+                        if !require_rx {
+                            found = true;
+                            break;
+                        }
+                        let mask = ace.Mask;
+                        let has_rx = (mask & specific_rx) == specific_rx
+                            || (mask & GENERIC_READ_EXEC_MASK) == GENERIC_READ_EXEC_MASK
+                            || (mask & GENERIC_ALL_MASK) != 0;
+                        if has_rx {
                             found = true;
                             break;
                         }
@@ -607,6 +635,10 @@ unsafe fn dacl_contains_sid(path: &Path, target_sid: PSID) -> Result<bool, Sandb
         LocalFree(sd as HLOCAL);
     }
     Ok(found)
+}
+
+unsafe fn dacl_contains_sid(path: &Path, target_sid: PSID) -> Result<bool, SandboxError> {
+    dacl_check_sid(path, target_sid, false)
 }
 
 pub fn is_pid_alive(pid: u32) -> bool {
@@ -1781,14 +1813,26 @@ impl SandboxedChild {
         }
         for tdir in &ro_tools {
             if !grant_plan.iter().any(|(p, _, _)| p == tdir) {
-                grant_plan.push((tdir.clone(), AccessLevel::ReadExecute, false));
+                let users_already_ok =
+                    unsafe { dacl_check_sid(tdir, users_sid.as_raw(), true) }.unwrap_or(false);
+                if !users_already_ok {
+                    grant_plan.push((tdir.clone(), AccessLevel::ReadExecute, false));
+                }
             }
         }
         if policy.grant_executable_parent_rx {
             if let Some(exe_dir) = exe_canon.parent() {
                 let exe_dir_buf = exe_dir.to_path_buf();
                 if !grant_plan.iter().any(|(p, _, _)| p == &exe_dir_buf) {
-                    grant_plan.push((exe_dir_buf, AccessLevel::ReadExecute, false));
+                    let users_dir_ok =
+                        unsafe { dacl_check_sid(&exe_dir_buf, users_sid.as_raw(), true) }
+                            .unwrap_or(false);
+                    let users_exe_ok =
+                        unsafe { dacl_check_sid(&exe_canon, users_sid.as_raw(), true) }
+                            .unwrap_or(false);
+                    if !(users_dir_ok && users_exe_ok) {
+                        grant_plan.push((exe_dir_buf, AccessLevel::ReadExecute, false));
+                    }
                 }
             }
         }
