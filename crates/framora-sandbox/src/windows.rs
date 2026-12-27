@@ -50,12 +50,13 @@ use windows_sys::Win32::Security::Isolation::{
 use windows_sys::Win32::Security::{
     AclSizeInformation, CreateRestrictedToken, EqualSid, FreeSid, GetAce, GetAclInformation,
     GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, GetTokenInformation, IsValidSid,
-    SetTokenInformation, TokenGroups, TokenIntegrityLevel, ACCESS_ALLOWED_ACE, ACL,
-    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
-    LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenUser,
+    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    DISABLE_MAX_PRIVILEGE, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -468,6 +469,93 @@ fn extract_logon_sid(token: HANDLE) -> Result<OwnedLocalSid, SandboxError> {
     Err(SandboxError::SpawnFailed(
         "Current token has no SE_GROUP_LOGON_ID Logon SID".to_string(),
     ))
+}
+
+fn extract_user_sid(token: HANDLE) -> Result<String, SandboxError> {
+    let mut needed: u32 = 0;
+    unsafe {
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(SandboxError::SpawnFailed(format!(
+            "GetTokenInformation(TokenUser) size query failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(SandboxError::SpawnFailed(format!(
+            "GetTokenInformation(TokenUser) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let tu = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    sid_to_string(tu.User.Sid)
+}
+
+fn apply_restricted_default_dacl(
+    token: HANDLE,
+    user_sid_str: &str,
+    job_sid_str: &str,
+) -> Result<(), SandboxError> {
+    let sddl = format!("D:(A;;GA;;;SY)(A;;GA;;;{user_sid_str})(A;;GA;;;{job_sid_str})");
+    let wide_sddl = str_to_wide_null(&sddl);
+    let mut sd_raw: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            1,
+            &mut sd_raw,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || sd_raw.is_null()
+    {
+        return Err(SandboxError::SpawnFailed(format!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW(DefaultDacl) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut present: BOOL = 0;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut defaulted: BOOL = 0;
+    let ok = unsafe {
+        GetSecurityDescriptorDacl(sd_raw, &mut present, &mut dacl, &mut defaulted) != 0
+            && present != 0
+            && !dacl.is_null()
+    };
+    if !ok {
+        unsafe { LocalFree(sd_raw as HLOCAL) };
+        return Err(SandboxError::SpawnFailed(
+            "GetSecurityDescriptorDacl(DefaultDacl) failed".to_string(),
+        ));
+    }
+    let td = TOKEN_DEFAULT_DACL { DefaultDacl: dacl };
+    let set_ok = unsafe {
+        SetTokenInformation(
+            token,
+            TokenDefaultDacl,
+            &td as *const _ as *const _,
+            std::mem::size_of::<TOKEN_DEFAULT_DACL>() as u32,
+        )
+    };
+    unsafe { LocalFree(sd_raw as HLOCAL) };
+    if set_ok == 0 {
+        return Err(SandboxError::SpawnFailed(format!(
+            "SetTokenInformation(TokenDefaultDacl) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
 }
 
 impl Drop for OwnedLocalSid {
@@ -1449,10 +1537,11 @@ impl SandboxedChild {
         si_ex.StartupInfo.hStdError = stderr_pipe.write;
         si_ex.lpAttributeList = attr_list;
 
+        const DETACHED_PROCESS_FLAG: u32 = 0x0000_0008;
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let creation_flags = EXTENDED_STARTUPINFO_PRESENT
             | CREATE_UNICODE_ENVIRONMENT
-            | CREATE_NO_WINDOW
+            | DETACHED_PROCESS_FLAG
             | BELOW_NORMAL_PRIORITY_CLASS
             | CREATE_SUSPENDED;
 
@@ -1783,6 +1872,13 @@ impl SandboxedChild {
                 return Err(e);
             }
         };
+        let user_sid_str = match extract_user_sid(cur_tok) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { CloseHandle(cur_tok) };
+                return Err(e);
+            }
+        };
 
         let restrict_sids = [
             SID_AND_ATTRIBUTES {
@@ -1854,6 +1950,10 @@ impl SandboxedChild {
             return Err(SandboxError::SpawnFailed(format!(
                 "SetTokenInformation(TokenIntegrityLevel=Low) failed: {err}"
             )));
+        }
+        if let Err(e) = apply_restricted_default_dacl(restricted_tok, &user_sid_str, &job_sid_str) {
+            unsafe { CloseHandle(restricted_tok) };
+            return Err(e);
         }
 
         // Build per-job NTFS DACL grants and Low Mandatory Labels before spawning child.
@@ -2077,10 +2177,11 @@ impl SandboxedChild {
         si_ex.StartupInfo.hStdError = stderr_pipe.write;
         si_ex.lpAttributeList = attr_list;
 
+        const DETACHED_PROCESS_FLAG: u32 = 0x0000_0008;
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let creation_flags = EXTENDED_STARTUPINFO_PRESENT
             | CREATE_UNICODE_ENVIRONMENT
-            | CREATE_NO_WINDOW
+            | DETACHED_PROCESS_FLAG
             | BELOW_NORMAL_PRIORITY_CLASS
             | CREATE_SUSPENDED;
 
