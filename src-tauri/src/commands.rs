@@ -163,7 +163,13 @@ pub fn open_system_browser_signin(
         .lock()
         .map_err(|_| "Settings lock poisoned".to_string())?
         .cloud_api_origin
-        .clone();
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Cloud API origin is not configured; desktop sign-in is disabled until a domain is configured."
+                .to_string()
+        })?;
 
     let mut url = Url::parse(&origin).map_err(|_| "Configured origin is invalid".to_string())?;
     let safe_path = match req.path.as_deref() {

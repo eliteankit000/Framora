@@ -25,8 +25,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: framora-asset: https:; media-src 'self' blob: framora-asset:; font-src 'self' data:; connect-src 'self' https://*.supabase.co https://api.framora.app; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
-      "devCsp": "default-src 'self' http://127.0.0.1:3000; script-src 'self' 'unsafe-inline' http://127.0.0.1:3000; style-src 'self' 'unsafe-inline' http://127.0.0.1:3000; img-src 'self' data: blob: http://127.0.0.1:3000 https:; media-src 'self' blob: http://127.0.0.1:3000; font-src 'self' data:; connect-src 'self' http://127.0.0.1:3000 ws://127.0.0.1:3000 https://*.supabase.co https://api.framora.app; frame-src 'none'; object-src 'none'; base-uri 'self'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: framora-asset: https:; media-src 'self' blob: framora-asset:; font-src 'self' data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+      "devCsp": "default-src 'self' http://127.0.0.1:3000; script-src 'self' 'unsafe-inline' http://127.0.0.1:3000; style-src 'self' 'unsafe-inline' http://127.0.0.1:3000; img-src 'self' data: blob: http://127.0.0.1:3000 https:; media-src 'self' blob: http://127.0.0.1:3000; font-src 'self' data:; connect-src 'self' http://127.0.0.1:3000 ws://127.0.0.1:3000; frame-src 'none'; object-src 'none'; base-uri 'self'"
     }
   },
   "plugins": {

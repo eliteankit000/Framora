@@ -15,7 +15,7 @@ export interface DesktopAppInfo {
 
 export interface DesktopSettings {
   schemaVersion: 1;
-  cloudApiOrigin: string;
+  cloudApiOrigin: string | null;
   telemetryOptIn: boolean;
   crashReportsOptIn: boolean;
   byokEnabled: boolean;
