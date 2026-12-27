@@ -24,16 +24,22 @@
 
 ---
 
-## 2. Copy Pre-Built Test Binaries From Laptop (No Compilers in VM)
-Once Rust `1.92.0` + VS2022 Build Tools + Win11 SDK are installed on the main laptop, we will build:
-- `framora_netguard.exe` (`cargo build -p framora-netguard --bin framora_netguard`)
-- `sandbox_probe.exe` (`cargo build -p framora-sandbox --bin sandbox_probe`)
-- `live_escape-*.exe` (`cargo test -p framora-sandbox --test live_escape --no-run`)
-- `live_supervisor-*.exe` (`cargo test -p framora-supervisor --test live_supervisor --no-run`)
+## 2. Copy Pre-Built Test Binaries From Laptop (No Compilers or VC++ Redist Required in VM)
+All 4 Gate 1 executables are pre-built on the main laptop with static CRT (`+crt-static`), so clean Windows 11 needs **no Rust, no VS Build Tools, and no Visual C++ Redistributable**:
+- `framora_netguard.exe`
+- `sandbox_probe.exe`
+- `live_escape.exe`
+- `live_supervisor.exe`
 
-Copy those `.exe` files into a dedicated NTFS folder inside the VM: **`C:\FRAMORA_TEST\bin\`** (via temporary ISO image attached in VirtualBox — safer than shared folders! Eject the ISO before running escape tests).
-
-Create a non-admin local test user (`framora_tester`, `IsAdmin=False`) to prove non-admin containment matches real user privilege!
+1. Attach `D:\framora-build\framora-vm-gate1.iso` as the VM optical drive in VirtualBox.
+2. Inside the VM as **VM Administrator**, create `C:\FRAMORA_TEST\bin\`, copy all 4 `.exe` files from the ISO (`D:\*.exe`) into `C:\FRAMORA_TEST\bin\`, and grant standard users + AppContainer/LPAC Read & Execute (while keeping write locked to Admin):
+```powershell
+New-Item -ItemType Directory -Force C:\FRAMORA_TEST\bin | Out-Null
+Copy-Item D:\*.exe C:\FRAMORA_TEST\bin\ -Force
+icacls C:\FRAMORA_TEST\bin /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)" "Users:(OI)(CI)(RX)"
+```
+3. **Eject the ISO** from VirtualBox before running escape tests.
+4. Create a non-admin local test user (`framora_tester`, `IsAdmin=False`) to prove non-admin containment matches real user privilege!
 
 ---
 
