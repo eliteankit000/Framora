@@ -1,9 +1,15 @@
 # Windows Process Sandbox — Verified Controls, Evaluations & Honest Security Gaps (`M1.1–M1.2`)
 
-**Last Verified:** 2026-12-26 (Windows 10 Pro `10.0.19045` Build `19045`, non-admin `REST\admin`, `IsAdmin=False`)  
+**Last Updated:** 2026-12-27 (`ADR-001` Amendment 1 `APPROVED` by Ankit Rathor, Option A; `framora-netguard` WFP helper coded — **`COMPILE-UNVERIFIED`** pending VS Build Tools + Win11 SDK + Rust `1.92.0` and **disposable Win11 VM Gate 1 run**)  
 **Threat Model:** [WINDOWS_SANDBOX_THREAT_MODEL.md](../security/WINDOWS_SANDBOX_THREAT_MODEL.md)  
-**Implementation:** `crates/framora-sandbox/src/{lib,error,policy,path_safety,acl_journal,windows}.rs`, `crates/framora-supervisor/src/supervisor.rs`  
+**Implementation:** `crates/framora-netguard/src/{lib,protocol,policy,wfp,pipe_server,client}.rs`, `crates/framora-sandbox/src/{lib,error,policy,path_safety,acl_journal,windows}.rs`, `crates/framora-supervisor/src/supervisor.rs`  
 **Live Probe & Suites:** `crates/framora-sandbox/src/bin/sandbox_probe.rs`, `crates/framora-sandbox/tests/live_escape.rs`, `crates/framora-supervisor/tests/live_supervisor.rs`
+**VM Test Guide:** [VM_GATE1_GUIDE.md](VM_GATE1_GUIDE.md)
+
+> **2026-12-27 Phase 1 Honest Security Status Update:**
+> - **Implemented (`COMPILE-UNVERIFIED`):** Added single-purpose `framora-netguard` Windows Filtering Platform (WFP) dynamic-session service (`FWPM_SESSION_FLAG_DYNAMIC`, IPv4/IPv6 `ALE_AUTH_CONNECT` + `ALE_AUTH_RECV_ACCEPT`, `FWP_ACTION_BLOCK`, `FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT`, sublayer weight `0xFFFF`, `PIPE_REJECT_REMOTE_CLIENTS`, persistent `FILE_FLAG_FIRST_PIPE_INSTANCE` pipe with SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)`, closed-set JSON schema with `deny_unknown_fields`, constant-time lease tokens, client-PID ownership + dead-PID reaper, `AllowedRoot` NTFS/reparse check). Wired fail-closed into `framora-sandbox/src/windows.rs` (`spawn_restricted_token` refuses to launch with `SandboxError::NetworkHelperUnavailable` if helper is missing, untrusted, or fails; lease released only after child Job Object tree exits).
+> - **Remaining Critical Gate 1 Gap (`GAP-02` below):** While `framora-netguard` closes **kernel-level network egress** for Chromium workers (pending VM proof!), the outer `RestrictedTokenFallback` browser/Node coordinator still runs at **Medium Integrity under the user's SID** (`CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)`), omitting all 8 `JobObjectBasicUIRestrictions` on GPU jobs (`windows.rs:612`) and keeping host `USERPROFILE` (`policy.rs:262-265`). Therefore **unauthorized file reads by a compromised outer Node/Chromium broker process are NOT yet blocked by an OS SID boundary** — only untrusted HTML/JS/WebGL inside Chromium's inner AppContainer renderers is isolated from user files. Under **ADR-001 Amendment 1 §1**, HyperFrames & Three.js **MUST remain disabled** until Gate 1 tests on real Windows 11 prove both network AND unauthorized file access are blocked (or an explicit follow-up decision addresses the outer coordinator).
+> - **Prior 2026-12-26 verification note:** Historical `REST\admin` Windows 10 Pro `19045` results below were recorded before `framora-netguard` existed and have **NOT** yet been re-verified on Windows 11 in the disposable VirtualBox VM.
 
 ---
 
