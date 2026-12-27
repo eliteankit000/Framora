@@ -39,19 +39,22 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW,
-    SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, REVOKE_ACCESS, SE_FILE_OBJECT,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, CreateRestrictedToken, EqualSid, FreeSid, GetAce, GetAclInformation,
-    GetSecurityDescriptorDacl, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, IsValidSid, SetTokenInformation,
+    TokenIntegrityLevel, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    DISABLE_MAX_PRIVILEGE, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -395,6 +398,155 @@ pub fn dacl_contains_sid_str(path: &Path, sid_str: &str) -> Result<bool, Sandbox
     res
 }
 
+struct OwnedLocalSid(PSID);
+
+impl OwnedLocalSid {
+    fn from_str(sid_str: &str) -> Result<Self, SandboxError> {
+        let wide_sid = str_to_wide_null(sid_str);
+        let mut sid: PSID = std::ptr::null_mut();
+        let ok = unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut sid) };
+        if ok == 0 || sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            if !sid.is_null() {
+                unsafe { LocalFree(sid as HLOCAL) };
+            }
+            return Err(SandboxError::SpawnFailed(format!(
+                "ConvertStringSidToSidW failed for {sid_str}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(Self(sid))
+    }
+
+    fn as_raw(&self) -> PSID {
+        self.0
+    }
+
+    fn into_raw(mut self) -> PSID {
+        let raw = self.0;
+        self.0 = std::ptr::null_mut();
+        raw
+    }
+}
+
+impl Drop for OwnedLocalSid {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0 as HLOCAL);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn set_path_mandatory_label(
+    path: &Path,
+    sddl_label: Option<&str>,
+) -> Result<(), SandboxError> {
+    let _guard = ACL_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut wide_path = to_wide_null(path.as_os_str());
+    let (sd, sacl): (PSECURITY_DESCRIPTOR, *mut ACL) = if let Some(sddl) = sddl_label {
+        let wide_sddl = str_to_wide_null(sddl);
+        let mut sd_raw: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            1,
+            &mut sd_raw,
+            std::ptr::null_mut(),
+        ) == 0
+            || sd_raw.is_null()
+        {
+            return Err(SandboxError::DaclMutation {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW({sddl}) failed: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        let mut sacl_present: BOOL = 0;
+        let mut sacl_ptr: *mut ACL = std::ptr::null_mut();
+        let mut sacl_defaulted: BOOL = 0;
+        if GetSecurityDescriptorSacl(
+            sd_raw,
+            &mut sacl_present,
+            &mut sacl_ptr,
+            &mut sacl_defaulted,
+        ) == 0
+        {
+            LocalFree(sd_raw as HLOCAL);
+            return Err(SandboxError::DaclMutation {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "GetSecurityDescriptorSacl failed: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        (sd_raw, sacl_ptr)
+    } else {
+        (std::ptr::null_mut(), std::ptr::null_mut())
+    };
+
+    let set_res = SetNamedSecurityInfoW(
+        wide_path.as_mut_ptr(),
+        SE_FILE_OBJECT,
+        LABEL_SECURITY_INFORMATION,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        sacl,
+    );
+    if !sd.is_null() {
+        LocalFree(sd as HLOCAL);
+    }
+    if set_res != ERROR_SUCCESS {
+        return Err(SandboxError::DaclMutation {
+            path: path.to_path_buf(),
+            detail: format!("SetNamedSecurityInfoW(LABEL_SECURITY_INFORMATION) failed with Win32 error {set_res}"),
+        });
+    }
+    Ok(())
+}
+
+struct SidAclGuard {
+    sid: PSID,
+    applied: Vec<PathBuf>,
+    low_integrity_paths: Vec<PathBuf>,
+    journal_path: PathBuf,
+    armed: bool,
+}
+
+impl SidAclGuard {
+    fn disarm(mut self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        self.armed = false;
+        let applied = std::mem::take(&mut self.applied);
+        let integrity = std::mem::take(&mut self.low_integrity_paths);
+        (applied, integrity)
+    }
+}
+
+impl Drop for SidAclGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for p in &self.low_integrity_paths {
+            let _ = unsafe { set_path_mandatory_label(p, None) };
+        }
+        if !self.sid.is_null() {
+            for p in &self.applied {
+                let _ = unsafe { revoke_appcontainer_ace(p, self.sid) };
+            }
+        }
+        if !self.journal_path.as_os_str().is_empty() {
+            remove_journal(&self.journal_path);
+        }
+    }
+}
+
 unsafe fn dacl_contains_sid(path: &Path, target_sid: PSID) -> Result<bool, SandboxError> {
     let wide_path = to_wide_null(path.as_os_str());
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -488,8 +640,10 @@ pub fn reconcile_stale_grants(journal_dir: &Path) -> Result<usize, SandboxError>
             unsafe { LocalFree(sid as HLOCAL) };
         }
         let wide_profile = str_to_wide_null(&rec.profile_name);
-        unsafe {
-            let _ = DeleteAppContainerProfile(wide_profile.as_ptr());
+        if !rec.profile_name.is_empty() {
+            unsafe {
+                let _ = DeleteAppContainerProfile(wide_profile.as_ptr());
+            }
         }
         remove_journal(&jpath);
         cleaned += 1;
@@ -706,9 +860,11 @@ pub struct SandboxedChild {
     pub stderr: Option<File>,
     job: Option<WindowsJobGuard>,
     app_container_sid: PSID,
+    sid_is_local_alloc: bool,
     sid_string: String,
     profile_name: String,
     granted_paths: Vec<PathBuf>,
+    low_integrity_paths: Vec<PathBuf>,
     journal_path: PathBuf,
     lpac_applied: bool,
     netguard_lease: Option<framora_netguard::ActiveBlockLease>,
@@ -1321,9 +1477,11 @@ impl SandboxedChild {
             stderr: Some(stderr_file),
             job: Some(job),
             app_container_sid: app_sid,
+            sid_is_local_alloc: false,
             sid_string,
             profile_name,
             granted_paths: applied_paths,
+            low_integrity_paths: Vec::new(),
             journal_path,
             lpac_applied: use_lpac,
             netguard_lease: None,
@@ -1372,6 +1530,11 @@ impl SandboxedChild {
         }
 
         let mut first_err: Option<SandboxError> = None;
+        for p in &self.low_integrity_paths {
+            if p.exists() {
+                let _ = unsafe { set_path_mandatory_label(p, None) };
+            }
+        }
         if !self.app_container_sid.is_null() {
             for p in &self.granted_paths {
                 if let Err(e) = unsafe { revoke_appcontainer_ace(p, self.app_container_sid) } {
@@ -1381,7 +1544,11 @@ impl SandboxedChild {
                 }
             }
             unsafe {
-                FreeSid(self.app_container_sid);
+                if self.sid_is_local_alloc {
+                    LocalFree(self.app_container_sid as HLOCAL);
+                } else {
+                    FreeSid(self.app_container_sid);
+                }
             }
             self.app_container_sid = std::ptr::null_mut();
         }
@@ -1419,15 +1586,21 @@ impl SandboxedChild {
             policy.strict_hardlink_check,
         )?;
 
-        if let Some(ref out) = policy.output_dir {
+        let output_canon = if let Some(ref out) = policy.output_dir {
             crate::path_safety::validate_raw_host_path(out)?;
             crate::path_safety::reject_reparse_points_along_path(out)?;
             std::fs::create_dir_all(out).map_err(|e| SandboxError::UnsafePath {
                 path: out.clone(),
                 reason: format!("Failed creating output_dir: {e}"),
             })?;
-            let _ = canonicalize_verified_sandbox_path(out, true, policy.strict_hardlink_check)?;
-        }
+            Some(canonicalize_verified_sandbox_path(
+                out,
+                true,
+                policy.strict_hardlink_check,
+            )?)
+        } else {
+            None
+        };
 
         let exe_canon = canonicalize_verified_sandbox_path(executable, false, false)?;
         if !exe_canon.is_file() {
@@ -1436,6 +1609,7 @@ impl SandboxedChild {
                 reason: "Executable is not a regular file".to_string(),
             });
         }
+        let mut ro_inputs = Vec::new();
         for inp in &policy.readonly_input_dirs {
             let clean =
                 canonicalize_verified_sandbox_path(inp, true, policy.strict_hardlink_check)?;
@@ -1446,9 +1620,21 @@ impl SandboxedChild {
                     scratch_canon.display()
                 )));
             }
+            if let Some(ref out) = output_canon {
+                if paths_overlap(&clean, out) {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "Read-only input {} cannot overlap writable output {}",
+                        clean.display(),
+                        out.display()
+                    )));
+                }
+            }
+            ro_inputs.push(clean);
         }
+        let mut ro_tools = Vec::new();
         for tdir in &policy.readonly_tool_dirs {
-            let _ = canonicalize_verified_sandbox_path(tdir, true, false)?;
+            let clean = canonicalize_verified_sandbox_path(tdir, true, false)?;
+            ro_tools.push(clean);
         }
 
         // ADR-001 Amendment 1 §1 (Option A): RestrictedTokenFallback MUST hold an active,
@@ -1481,11 +1667,31 @@ impl SandboxedChild {
             }
         };
 
+        // Synthesize per-job restricting SID + FRAMORA marker SID + minimal OS SIDs so:
+        // 1. User profile directories (`%USERPROFILE%`, Desktop, Documents, `%TEMP%`) and sibling
+        //    jobs are unreadable & unwritable (User SID / Authenticated Users absent from RestrictingSids).
+        // 2. Low Mandatory Integrity (`S-1-16-4096`) blocks writes to host files, registry, & processes.
+        // 3. `FRAMORA_RESTRICTED_WORKER_SID` is matched by `FramoraNetGuard` `FWPM_LAYER_RPC_UM`
+        //    to block out-of-process `Dnscache` resolution strictly for FRAMORA workers.
+        let sid_uid = Uuid::new_v4();
+        let b = sid_uid.as_bytes();
+        let w1 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let w2 = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let w3 = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        let job_sid_str = format!("S-1-9-1179795794-1380861266-2-{w1}-{w2}-{w3}");
+
+        let users_sid = OwnedLocalSid::from_str("S-1-5-32-545")?;
+        let restricted_sid = OwnedLocalSid::from_str("S-1-5-12")?;
+        let marker_sid =
+            OwnedLocalSid::from_str(framora_netguard::protocol::FRAMORA_RESTRICTED_WORKER_SID)?;
+        let low_il_sid = OwnedLocalSid::from_str("S-1-16-4096")?;
+        let job_sid = OwnedLocalSid::from_str(&job_sid_str)?;
+
         let mut cur_tok: HANDLE = std::ptr::null_mut();
         if unsafe {
             OpenProcessToken(
                 GetCurrentProcess(),
-                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
                 &mut cur_tok,
             )
         } == 0
@@ -1496,6 +1702,25 @@ impl SandboxedChild {
             )));
         }
 
+        let restrict_sids = [
+            SID_AND_ATTRIBUTES {
+                Sid: users_sid.as_raw(),
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: restricted_sid.as_raw(),
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: marker_sid.as_raw(),
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: job_sid.as_raw(),
+                Attributes: 0,
+            },
+        ];
+
         let mut restricted_tok: HANDLE = std::ptr::null_mut();
         let rt_ok = unsafe {
             CreateRestrictedToken(
@@ -1505,17 +1730,117 @@ impl SandboxedChild {
                 std::ptr::null(),
                 0,
                 std::ptr::null(),
-                0,
-                std::ptr::null(),
+                restrict_sids.len() as u32,
+                restrict_sids.as_ptr(),
                 &mut restricted_tok,
             )
         };
         unsafe { CloseHandle(cur_tok) };
         if rt_ok == 0 || restricted_tok.is_null() {
             return Err(SandboxError::SpawnFailed(format!(
-                "CreateRestrictedToken(DISABLE_MAX_PRIVILEGE) failed: {}",
+                "CreateRestrictedToken(DISABLE_MAX_PRIVILEGE+SidsToRestrict) failed: {}",
                 std::io::Error::last_os_error()
             )));
+        }
+
+        const SE_GROUP_INTEGRITY: u32 = 0x0000_0020; // winnt.h
+        let tml = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: low_il_sid.as_raw(),
+                Attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        let il_ok = unsafe {
+            SetTokenInformation(
+                restricted_tok,
+                TokenIntegrityLevel,
+                &tml as *const _ as *const _,
+                std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32,
+            )
+        };
+        if il_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { CloseHandle(restricted_tok) };
+            return Err(SandboxError::SpawnFailed(format!(
+                "SetTokenInformation(TokenIntegrityLevel=Low) failed: {err}"
+            )));
+        }
+
+        // Build per-job NTFS DACL grants and Low Mandatory Labels before spawning child.
+        let mut grant_plan: Vec<(PathBuf, AccessLevel, bool)> =
+            vec![(scratch_canon.clone(), AccessLevel::ReadWriteDelete, true)];
+        if let Some(ref out) = output_canon {
+            if !grant_plan.iter().any(|(p, _, _)| p == out) {
+                grant_plan.push((out.clone(), AccessLevel::ReadWriteDelete, true));
+            }
+        }
+        for inp in &ro_inputs {
+            if !grant_plan.iter().any(|(p, _, _)| p == inp) {
+                grant_plan.push((inp.clone(), AccessLevel::ReadOnly, false));
+            }
+        }
+        for tdir in &ro_tools {
+            if !grant_plan.iter().any(|(p, _, _)| p == tdir) {
+                grant_plan.push((tdir.clone(), AccessLevel::ReadExecute, false));
+            }
+        }
+        if policy.grant_executable_parent_rx {
+            if let Some(exe_dir) = exe_canon.parent() {
+                let exe_dir_buf = exe_dir.to_path_buf();
+                if !grant_plan.iter().any(|(p, _, _)| p == &exe_dir_buf) {
+                    grant_plan.push((exe_dir_buf, AccessLevel::ReadExecute, false));
+                }
+            }
+        }
+
+        for (p, _, _) in &grant_plan {
+            if let Err(e) = ensure_not_protected_grant_target(p) {
+                unsafe { CloseHandle(restricted_tok) };
+                return Err(e);
+            }
+        }
+
+        let journal_dir = policy.effective_journal_dir();
+        let all_grant_paths: Vec<PathBuf> = grant_plan.iter().map(|(p, _, _)| p.clone()).collect();
+        let journal_path = match write_journal_atomic(
+            &journal_dir,
+            &AclJournalRecord {
+                job_id: netguard_job_id,
+                owner_pid: unsafe { GetCurrentProcessId() },
+                profile_name: String::new(),
+                sid_string: job_sid_str.clone(),
+                granted_paths: all_grant_paths,
+            },
+        ) {
+            Ok(jp) => jp,
+            Err(e) => {
+                unsafe { CloseHandle(restricted_tok) };
+                return Err(e);
+            }
+        };
+
+        let mut acl_guard = SidAclGuard {
+            sid: job_sid.as_raw(),
+            applied: Vec::new(),
+            low_integrity_paths: Vec::new(),
+            journal_path: journal_path.clone(),
+            armed: true,
+        };
+
+        for (p, level, set_low_il) in &grant_plan {
+            if let Err(e) = unsafe { apply_appcontainer_ace(p, job_sid.as_raw(), *level) } {
+                unsafe { CloseHandle(restricted_tok) };
+                return Err(e);
+            }
+            acl_guard.applied.push(p.clone());
+            if *set_low_il {
+                if let Err(e) = unsafe { set_path_mandatory_label(p, Some("S:(ML;OICI;NW;;;LW)")) }
+                {
+                    unsafe { CloseHandle(restricted_tok) };
+                    return Err(e);
+                }
+                acl_guard.low_integrity_paths.push(p.clone());
+            }
         }
 
         let (stdin_pipe, stdout_pipe, stderr_pipe) = unsafe {
@@ -1733,6 +2058,7 @@ impl SandboxedChild {
         }
         unsafe { CloseHandle(pi.hThread) };
 
+        let (granted_paths, low_integrity_paths) = acl_guard.disarm();
         Ok(Self {
             pid: pi.dwProcessId,
             process_handle: pi.hProcess,
@@ -1740,11 +2066,13 @@ impl SandboxedChild {
             stdout: Some(unsafe { File::from_raw_handle(stdout_pipe.read as _) }),
             stderr: Some(unsafe { File::from_raw_handle(stderr_pipe.read as _) }),
             job: Some(job),
-            app_container_sid: std::ptr::null_mut(),
-            sid_string: "restricted-token:disable-max-privilege".to_string(),
+            app_container_sid: job_sid.into_raw(),
+            sid_is_local_alloc: true,
+            sid_string: job_sid_str,
             profile_name: String::new(),
-            granted_paths: Vec::new(),
-            journal_path: PathBuf::new(),
+            granted_paths,
+            low_integrity_paths,
+            journal_path,
             lpac_applied: false,
             netguard_lease: Some(netguard_lease),
             cleaned: false,

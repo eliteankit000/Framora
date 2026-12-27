@@ -18,10 +18,15 @@ const RPC_C_AUTHN_DEFAULT: u32 = 0xFFFF_FFFF;
 const FWPM_SESSION_FLAG_DYNAMIC: u32 = 0x0000_0001;
 const FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT: u32 = 0x0000_0008;
 const FWP_ACTION_BLOCK: u32 = 0x0000_1001;
+const FWP_ACTION_PERMIT: u32 = 0x0000_1002;
 const FWP_EMPTY: u32 = 0;
 const FWP_UINT8: u32 = 1;
+const FWP_BYTE_ARRAY16_TYPE: u32 = 11;
 const FWP_BYTE_BLOB_TYPE: u32 = 12;
+const FWP_SECURITY_DESCRIPTOR_TYPE: u32 = 14;
 const FWP_MATCH_EQUAL: u32 = 0;
+const SDDL_REVISION_1: u32 = 1;
+const SE_SELF_RELATIVE: u16 = 0x8000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -97,6 +102,33 @@ const FWPM_CONDITION_ALE_APP_ID: Guid = Guid {
     data2: 0x8644,
     data3: 0x4ea5,
     data4: [0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71],
+};
+// User-mode RPC layer & conditions (fwpmu.h) for blocking out-of-process DNS Client (`Dnscache`)
+// LRPC calls from FRAMORA RestrictedTokenFallback workers without affecting any other apps.
+const FWPM_LAYER_RPC_UM: Guid = Guid {
+    data1: 0x75a8_9dda,
+    data2: 0x95e4,
+    data3: 0x40f3,
+    data4: [0xad, 0xc7, 0x76, 0x88, 0xa9, 0xc8, 0x47, 0xe1],
+};
+const FWPM_CONDITION_REMOTE_USER_TOKEN: Guid = Guid {
+    data1: 0x9bf0_ee66,
+    data2: 0x06c9,
+    data3: 0x41b9,
+    data4: [0x84, 0xda, 0x28, 0x8c, 0xb4, 0x3a, 0xf5, 0x1f],
+};
+const FWPM_CONDITION_RPC_IF_UUID: Guid = Guid {
+    data1: 0x7c9c_7d9f,
+    data2: 0x0075,
+    data3: 0x4d35,
+    data4: [0xa0, 0xd1, 0x83, 0x11, 0xc4, 0xcf, 0x6a, 0xf1],
+};
+// Windows DNS Client Service (`Dnscache` / `dnsrslvr.dll`) `DNSResolver` RPC interface UUID v2.0.
+const DNS_RESOLVER_RPC_IF_UUID: Guid = Guid {
+    data1: 0x4577_6b01,
+    data2: 0x5956,
+    data3: 0x4485,
+    data4: [0x9f, 0x80, 0xf4, 0x28, 0xf7, 0xd6, 0x01, 0x29],
 };
 
 // Fixed deterministic GUIDs owned by FRAMORA NetGuard
@@ -236,6 +268,107 @@ extern "system" {
     fn FwpmFreeMemory0(p: *mut *mut c_void);
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_sd: *const u16,
+        string_sd_revision: u32,
+        sd: *mut *mut c_void,
+        sd_size: *mut u32,
+    ) -> i32;
+    fn GetSecurityDescriptorControl(
+        sd: *const c_void,
+        control: *mut u16,
+        revision: *mut u32,
+    ) -> i32;
+    fn MakeSelfRelativeSD(abs_sd: *const c_void, rel_sd: *mut c_void, buf_len: *mut u32) -> i32;
+    fn IsValidSecurityDescriptor(sd: *const c_void) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+}
+
+struct LocalPtrGuard(*mut c_void);
+impl Drop for LocalPtrGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = LocalFree(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Builds a self-relative Windows Security Descriptor matching every caller EXCEPT tokens
+/// carrying `FRAMORA_RESTRICTED_WORKER_SID` (whose `AccessCheck` fails on the explicit DENY ACE).
+fn build_non_framora_rpc_token_sd() -> Result<Vec<u8>, NetGuardError> {
+    let sddl = format!(
+        "O:SYG:SYD:(D;;0x1;;;{})(A;;0x1;;;WD)(A;;0x1;;;AC)(A;;0x1;;;SY)(A;;0x1;;;LS)(A;;0x1;;;NS)(A;;0x1;;;AN)",
+        crate::protocol::FRAMORA_RESTRICTED_WORKER_SID
+    );
+    let sddl_w = to_wide_null(&sddl);
+    let mut raw_sd: *mut c_void = std::ptr::null_mut();
+    let mut raw_len: u32 = 0;
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut raw_sd,
+            &mut raw_len,
+        )
+    };
+    if ok == 0 || raw_sd.is_null() {
+        return Err(NetGuardError::WfpError(format!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let _guard = LocalPtrGuard(raw_sd);
+
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    if unsafe { GetSecurityDescriptorControl(raw_sd, &mut control, &mut revision) } == 0 {
+        return Err(NetGuardError::WfpError(format!(
+            "GetSecurityDescriptorControl failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    let bytes = if (control & SE_SELF_RELATIVE) != 0 && raw_len > 0 {
+        unsafe { std::slice::from_raw_parts(raw_sd as *const u8, raw_len as usize).to_vec() }
+    } else {
+        let mut rel_len: u32 = 0;
+        unsafe {
+            let _ = MakeSelfRelativeSD(raw_sd, std::ptr::null_mut(), &mut rel_len);
+        }
+        if rel_len == 0 {
+            return Err(NetGuardError::WfpError(
+                "MakeSelfRelativeSD size query returned 0".to_string(),
+            ));
+        }
+        let mut rel_buf = vec![0u8; rel_len as usize];
+        if unsafe { MakeSelfRelativeSD(raw_sd, rel_buf.as_mut_ptr() as *mut c_void, &mut rel_len) }
+            == 0
+        {
+            return Err(NetGuardError::WfpError(format!(
+                "MakeSelfRelativeSD failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        rel_buf
+    };
+
+    if unsafe { IsValidSecurityDescriptor(bytes.as_ptr() as *const c_void) } == 0 {
+        return Err(NetGuardError::WfpError(
+            "Constructed RPC token security descriptor is invalid".to_string(),
+        ));
+    }
+    Ok(bytes)
+}
+
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
@@ -334,7 +467,35 @@ impl WfpDynamicSession {
         Ok(Self { engine })
     }
 
-    /// Blocks outbound & inbound IPv4/IPv6 (TCP, UDP, DNS, loopback, LAN, internet) for `exe_paths`.
+    fn add_and_verify_filter(
+        &self,
+        filter: &FwpmFilter0,
+        label: &str,
+    ) -> Result<u64, NetGuardError> {
+        let mut id: u64 = 0;
+        let frc = unsafe { FwpmFilterAdd0(self.engine, filter, std::ptr::null(), &mut id) };
+        if frc != ERROR_SUCCESS || id == 0 {
+            return Err(NetGuardError::WfpError(format!(
+                "FwpmFilterAdd0({label}) failed: 0x{frc:08X}"
+            )));
+        }
+        let mut verified: *mut FwpmFilter0 = std::ptr::null_mut();
+        let vrc = unsafe { FwpmFilterGetById0(self.engine, id, &mut verified) };
+        if vrc != ERROR_SUCCESS || verified.is_null() {
+            let _ = unsafe { FwpmFilterDeleteById0(self.engine, id) };
+            return Err(NetGuardError::WfpError(format!(
+                "FwpmFilterGetById0({label}) verify failed: 0x{vrc:08X}"
+            )));
+        }
+        unsafe {
+            let mut p = verified as *mut c_void;
+            FwpmFreeMemory0(&mut p);
+        }
+        Ok(id)
+    }
+
+    /// Blocks outbound & inbound IPv4/IPv6 (TCP, UDP, loopback, LAN, internet) for `exe_paths`
+    /// plus `Dnscache` (`DNSResolver` LRPC) calls for FRAMORA restricted workers at `FWPM_LAYER_RPC_UM`.
     /// Verifies each filter via `FwpmFilterGetById0` and rolls back all added filters on any error.
     pub fn block_executables(
         &self,
@@ -408,44 +569,149 @@ impl WfpDynamicSession {
                         payload: 0,
                     },
                 };
-                let mut id: u64 = 0;
-                let frc =
-                    unsafe { FwpmFilterAdd0(self.engine, &filter, std::ptr::null(), &mut id) };
-                if frc != ERROR_SUCCESS || id == 0 {
-                    unsafe {
-                        let mut p = app_id as *mut c_void;
-                        FwpmFreeMemory0(&mut p);
+                match self.add_and_verify_filter(&filter, label) {
+                    Ok(id) => filter_ids.push(id),
+                    Err(e) => {
+                        unsafe {
+                            let mut p = app_id as *mut c_void;
+                            FwpmFreeMemory0(&mut p);
+                        }
+                        self.remove_filters(&filter_ids);
+                        return Err(e);
                     }
-                    self.remove_filters(&filter_ids);
-                    return Err(NetGuardError::WfpError(format!(
-                        "FwpmFilterAdd0({label}) failed: 0x{frc:08X}"
-                    )));
                 }
-
-                // Verify kernel actually holds the filter before returning success.
-                let mut verified: *mut FwpmFilter0 = std::ptr::null_mut();
-                let vrc = unsafe { FwpmFilterGetById0(self.engine, id, &mut verified) };
-                if vrc != ERROR_SUCCESS || verified.is_null() {
-                    let _ = unsafe { FwpmFilterDeleteById0(self.engine, id) };
-                    unsafe {
-                        let mut p = app_id as *mut c_void;
-                        FwpmFreeMemory0(&mut p);
-                    }
-                    self.remove_filters(&filter_ids);
-                    return Err(NetGuardError::WfpError(format!(
-                        "FwpmFilterGetById0({label}) verify failed: 0x{vrc:08X}"
-                    )));
-                }
-                unsafe {
-                    let mut p = verified as *mut c_void;
-                    FwpmFreeMemory0(&mut p);
-                }
-                filter_ids.push(id);
             }
 
             unsafe {
                 let mut p = app_id as *mut c_void;
                 FwpmFreeMemory0(&mut p);
+            }
+        }
+
+        // Block out-of-process Dnscache (`DNSResolver` RPC) strictly for tokens bearing FRAMORA_RESTRICTED_WORKER_SID.
+        // Weight 15 in FRAMORA_SUBLAYER_GUID permits normal callers (matching AccessCheck); weight 10 blocks the rest.
+        let mut sd_bytes = match build_non_framora_rpc_token_sd() {
+            Ok(b) => b,
+            Err(e) => {
+                self.remove_filters(&filter_ids);
+                return Err(e);
+            }
+        };
+        let mut dns_if_uuid = DNS_RESOLVER_RPC_IF_UUID;
+        let mut sd_blob = FwpByteBlob {
+            size: sd_bytes.len() as u32,
+            data: sd_bytes.as_mut_ptr(),
+        };
+
+        let mut permit_name = to_wide_null(&format!("FRAMORA RPC DNS Permit NonWorker {job_id}"));
+        let mut permit_desc = to_wide_null("Allow Dnscache RPC for non-FRAMORA callers");
+        let mut prov_key1 = FRAMORA_PROVIDER_GUID;
+        let mut permit_conds = [
+            FwpmFilterCondition0 {
+                field_key: FWPM_CONDITION_RPC_IF_UUID,
+                match_type: FWP_MATCH_EQUAL,
+                condition_value: FwpConditionValue0 {
+                    value_type: FWP_BYTE_ARRAY16_TYPE,
+                    payload: (&mut dns_if_uuid as *mut Guid) as u64,
+                },
+            },
+            FwpmFilterCondition0 {
+                field_key: FWPM_CONDITION_REMOTE_USER_TOKEN,
+                match_type: FWP_MATCH_EQUAL,
+                condition_value: FwpConditionValue0 {
+                    value_type: FWP_SECURITY_DESCRIPTOR_TYPE,
+                    payload: (&mut sd_blob as *mut FwpByteBlob) as u64,
+                },
+            },
+        ];
+        let permit_filter = FwpmFilter0 {
+            filter_key: Guid::random(),
+            display_data: FwpmDisplayData0 {
+                name: permit_name.as_mut_ptr(),
+                description: permit_desc.as_mut_ptr(),
+            },
+            flags: 0,
+            provider_key: &mut prov_key1,
+            provider_data: FwpByteBlob {
+                size: 0,
+                data: std::ptr::null_mut(),
+            },
+            layer_key: FWPM_LAYER_RPC_UM,
+            sub_layer_key: FRAMORA_SUBLAYER_GUID,
+            weight: FwpValue0 {
+                value_type: FWP_UINT8,
+                payload: 15,
+            },
+            num_filter_conditions: permit_conds.len() as u32,
+            filter_condition: permit_conds.as_mut_ptr(),
+            action: FwpmAction0 {
+                action_type: FWP_ACTION_PERMIT,
+                filter_type: Guid::ZERO,
+            },
+            raw_context_or_provider_context: Guid::ZERO,
+            reserved: std::ptr::null_mut(),
+            filter_id: 0,
+            effective_weight: FwpValue0 {
+                value_type: FWP_EMPTY,
+                payload: 0,
+            },
+        };
+        match self.add_and_verify_filter(&permit_filter, "rpc_dns_permit_non_framora") {
+            Ok(id) => filter_ids.push(id),
+            Err(e) => {
+                self.remove_filters(&filter_ids);
+                return Err(e);
+            }
+        }
+
+        let mut block_name = to_wide_null(&format!("FRAMORA RPC DNS Block Worker {job_id}"));
+        let mut block_desc = to_wide_null("Block Dnscache RPC for FRAMORA restricted workers");
+        let mut prov_key2 = FRAMORA_PROVIDER_GUID;
+        let mut block_cond = FwpmFilterCondition0 {
+            field_key: FWPM_CONDITION_RPC_IF_UUID,
+            match_type: FWP_MATCH_EQUAL,
+            condition_value: FwpConditionValue0 {
+                value_type: FWP_BYTE_ARRAY16_TYPE,
+                payload: (&mut dns_if_uuid as *mut Guid) as u64,
+            },
+        };
+        let block_filter = FwpmFilter0 {
+            filter_key: Guid::random(),
+            display_data: FwpmDisplayData0 {
+                name: block_name.as_mut_ptr(),
+                description: block_desc.as_mut_ptr(),
+            },
+            flags: FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+            provider_key: &mut prov_key2,
+            provider_data: FwpByteBlob {
+                size: 0,
+                data: std::ptr::null_mut(),
+            },
+            layer_key: FWPM_LAYER_RPC_UM,
+            sub_layer_key: FRAMORA_SUBLAYER_GUID,
+            weight: FwpValue0 {
+                value_type: FWP_UINT8,
+                payload: 10,
+            },
+            num_filter_conditions: 1,
+            filter_condition: &mut block_cond,
+            action: FwpmAction0 {
+                action_type: FWP_ACTION_BLOCK,
+                filter_type: Guid::ZERO,
+            },
+            raw_context_or_provider_context: Guid::ZERO,
+            reserved: std::ptr::null_mut(),
+            filter_id: 0,
+            effective_weight: FwpValue0 {
+                value_type: FWP_EMPTY,
+                payload: 0,
+            },
+        };
+        match self.add_and_verify_filter(&block_filter, "rpc_dns_block_framora") {
+            Ok(id) => filter_ids.push(id),
+            Err(e) => {
+                self.remove_filters(&filter_ids);
+                return Err(e);
             }
         }
 

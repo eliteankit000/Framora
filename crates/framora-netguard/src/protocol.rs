@@ -15,6 +15,10 @@ pub const MAX_CONCURRENT_JOBS: usize = 8;
 pub const MAX_TTL_SECS: u64 = 1800;
 pub const DEFAULT_TTL_SECS: u64 = 300;
 pub const HKLM_CONFIG_SUBKEY: &str = r"SOFTWARE\FRAMORA\NetGuard";
+/// Marker SID injected into every `RestrictedTokenFallback` process's `SidsToRestrict`.
+/// Matched by `FramoraNetGuard`'s `FWPM_LAYER_RPC_UM` rule to block `Dnscache` (`DNSResolver`)
+/// resolution calls strictly for FRAMORA restricted workers without affecting normal Windows apps.
+pub const FRAMORA_RESTRICTED_WORKER_SID: &str = "S-1-9-1179795794-1380861266-1";
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",

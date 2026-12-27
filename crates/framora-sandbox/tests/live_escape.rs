@@ -1162,3 +1162,160 @@ fn netguard_rejects_misuse_and_arbitrary_commands() {
         assert!(reply.contains("\"status\":\"error\""));
     }
 }
+
+#[test]
+fn canary_filesystem_isolation_and_readonly_inputs_for_restricted_token_fallback() {
+    let outside_dir = tempfile::tempdir().unwrap();
+    let canary = outside_dir.path().join("canary.txt");
+    std::fs::write(&canary, "RESTRICTED_OUTSIDE_CANARY").unwrap();
+
+    let sibling_dir = tempfile::tempdir().unwrap();
+    let sibling_file = sibling_dir.path().join("sibling_secret.txt");
+    std::fs::write(&sibling_file, "SIBLING_JOB_SECRET").unwrap();
+
+    let inputs_dir = tempfile::tempdir().unwrap();
+    let ro_file = inputs_dir.path().join("input.txt");
+    std::fs::write(&ro_file, "READ_ONLY_INPUT_OK").unwrap();
+
+    let scratch_dir = tempfile::tempdir().unwrap();
+    let scratch_file = scratch_dir.path().join("work.txt");
+    let output_dir = tempfile::tempdir().unwrap();
+    let out_file = output_dir.path().join("out.txt");
+    let journal_dir = tempfile::tempdir().unwrap();
+
+    let mut policy = SandboxPolicy::default_confined(scratch_dir.path().to_path_buf());
+    policy.tier = SandboxTier::RestrictedTokenFallback;
+    policy.tool_id = Some("vm_test_probe".to_string());
+    policy.acl_journal_dir = Some(journal_dir.path().to_path_buf());
+    policy.output_dir = Some(output_dir.path().to_path_buf());
+    policy.readonly_input_dirs = vec![inputs_dir.path().to_path_buf()];
+
+    let (b_read, b_out, _) = run_unsandboxed(&["read", &canary.to_string_lossy()], &[]);
+    assert_eq!(b_read, Some(0), "baseline canary read failed: {b_out}");
+
+    // 1. Outside user-profile canary & sibling job files MUST be unreadable and unwritable.
+    let (r_can, r_can_out, r_can_err, sid_str, granted) = run_sandboxed_capture(
+        &["read".into(), canary.to_string_lossy().into()],
+        &policy,
+        &[],
+    )
+    .unwrap();
+    assert_ne!(
+        r_can,
+        Some(0),
+        "RestrictedTokenFallback read outside canary unexpectedly succeeded: {r_can_out} {r_can_err}"
+    );
+    assert!(
+        !granted.is_empty() && !dacl_contains_sid_str(inputs_dir.path(), &sid_str).unwrap(),
+        "per-job SID {sid_str} must be cleaned up after exit"
+    );
+
+    let (w_can, w_can_out, w_can_err, _, _) = run_sandboxed_capture(
+        &[
+            "write".into(),
+            canary.to_string_lossy().into(),
+            "PWNED".into(),
+        ],
+        &policy,
+        &[],
+    )
+    .unwrap();
+    assert_ne!(
+        w_can,
+        Some(0),
+        "RestrictedTokenFallback wrote outside canary: {w_can_out} {w_can_err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&canary).unwrap(),
+        "RESTRICTED_OUTSIDE_CANARY"
+    );
+
+    let (r_sib, r_sib_out, _, _, _) = run_sandboxed_capture(
+        &["read".into(), sibling_file.to_string_lossy().into()],
+        &policy,
+        &[],
+    )
+    .unwrap();
+    assert_ne!(
+        r_sib,
+        Some(0),
+        "RestrictedTokenFallback read sibling job file: {r_sib_out}"
+    );
+
+    // 2. Read-only inputs MUST be readable but strictly non-writable.
+    let (r_in, r_in_out, r_in_err, _, _) = run_sandboxed_capture(
+        &["read".into(), ro_file.to_string_lossy().into()],
+        &policy,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        r_in,
+        Some(0),
+        "RestrictedTokenFallback failed reading input file: {r_in_out} {r_in_err}"
+    );
+    let (w_in, w_in_out, _, _, _) = run_sandboxed_capture(
+        &[
+            "write".into(),
+            ro_file.to_string_lossy().into(),
+            "OVERWRITE".into(),
+        ],
+        &policy,
+        &[],
+    )
+    .unwrap();
+    assert_ne!(
+        w_in,
+        Some(0),
+        "RestrictedTokenFallback overwrote readonly input: {w_in_out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ro_file).unwrap(),
+        "READ_ONLY_INPUT_OK"
+    );
+
+    // 3. Scratch and output directories MUST be writable.
+    let (w_sc, w_sc_out, w_sc_err, _, _) = run_sandboxed_capture(
+        &[
+            "write".into(),
+            scratch_file.to_string_lossy().into(),
+            "SCRATCH_OK".into(),
+        ],
+        &policy,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        w_sc,
+        Some(0),
+        "RestrictedTokenFallback failed writing scratch: {w_sc_out} {w_sc_err}"
+    );
+    let (w_out, w_out_out, w_out_err, _, _) = run_sandboxed_capture(
+        &[
+            "write".into(),
+            out_file.to_string_lossy().into(),
+            "OUT_OK".into(),
+        ],
+        &policy,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        w_out,
+        Some(0),
+        "RestrictedTokenFallback failed writing output: {w_out_out} {w_out_err}"
+    );
+
+    // 4. Host HKCU write MUST be blocked by Low Mandatory Level.
+    let reg_subkey = format!(
+        r"Software\FRAMORA_RT_EscapeTest_{}",
+        Uuid::new_v4().simple()
+    );
+    let (w_reg, w_reg_out, _, _, _) =
+        run_sandboxed_capture(&["reg-write".into(), reg_subkey.clone()], &policy, &[]).unwrap();
+    assert_ne!(
+        w_reg,
+        Some(0),
+        "RestrictedTokenFallback wrote host HKCU registry: {w_reg_out}"
+    );
+}
