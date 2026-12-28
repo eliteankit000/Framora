@@ -62,10 +62,16 @@ use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_TRAVERSE, SYNCHRONIZE,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicUIRestrictions,
-    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectBasicUIRestrictions,
+    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
     JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
@@ -81,13 +87,13 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
     GetCurrentProcessId, GetExitCodeProcess, GetProcessHandleCount,
-    InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken, ResumeThread,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
-    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
 
@@ -775,6 +781,18 @@ pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
+    let sync_handle = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if !sync_handle.is_null() {
+        let signaled = unsafe { WaitForSingleObject(sync_handle, 0) } == WAIT_OBJECT_0;
+        unsafe { CloseHandle(sync_handle) };
+        return !signaled;
+    }
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return false;
@@ -783,6 +801,144 @@ pub fn is_pid_alive(pid: u32) -> bool {
     let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
     unsafe { CloseHandle(handle) };
     ok != 0 && code == STILL_ACTIVE as u32
+}
+
+fn process_in_os_snapshot(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = false;
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            if entry.th32ProcessID == pid {
+                found = true;
+                break;
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snap) };
+    found
+}
+
+fn normalize_win_path_lower(s: &str) -> String {
+    s.trim()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(s.trim())
+        .to_ascii_lowercase()
+}
+
+/// Enumerates `(pid, parent_pid)` pairs in the Win32 process table whose executable image
+/// matches `exe_path` (by full image path via `QueryFullProcessImageNameW`, or matching exe
+/// basename when a dying process no longer exposes its image path).
+pub fn list_processes_matching_exe(exe_path: &Path) -> Vec<(u32, u32)> {
+    let target_full = normalize_win_path_lower(&exe_path.to_string_lossy());
+    let target_name = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let pid = entry.th32ProcessID;
+            if pid != 0 {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name =
+                    String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                if exe_name == target_name {
+                    let mut matched = true;
+                    let ph = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                    if !ph.is_null() {
+                        let mut buf = vec![0u16; 1024];
+                        let mut sz = buf.len() as u32;
+                        let qok =
+                            unsafe { QueryFullProcessImageNameW(ph, 0, buf.as_mut_ptr(), &mut sz) };
+                        unsafe { CloseHandle(ph) };
+                        if qok != 0 && sz > 0 {
+                            let full = normalize_win_path_lower(&String::from_utf16_lossy(
+                                &buf[..sz as usize],
+                            ));
+                            matched = full == target_full;
+                        }
+                    }
+                    if matched {
+                        out.push((pid, entry.th32ParentProcessID));
+                    }
+                }
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snap) };
+    out
+}
+
+/// Waits up to `timeout` until every PID in `pids` has signaled termination (`SYNCHRONIZE`)
+/// AND disappeared from the OS process table (`CreateToolhelp32Snapshot`), preventing false
+/// "dead" reports during kernel `EPROCESS` rundown. Returns `Err(remaining_pids)` on timeout.
+pub fn wait_pids_terminated(pids: &[u32], timeout: Duration) -> Result<(), Vec<u32>> {
+    let mut unique: Vec<u32> = pids.iter().copied().filter(|&p| p != 0).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.is_empty() {
+        return Ok(());
+    }
+
+    let deadline = Instant::now() + timeout;
+    for &pid in &unique {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem_ms = (deadline - now).as_millis().min(u32::MAX as u128) as u32;
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if !h.is_null() {
+            let _ = unsafe { WaitForSingleObject(h, rem_ms) };
+            unsafe { CloseHandle(h) };
+        }
+    }
+
+    loop {
+        let remaining: Vec<u32> = unique
+            .iter()
+            .copied()
+            .filter(|&pid| is_pid_alive(pid) || process_in_os_snapshot(pid))
+            .collect();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(remaining);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 /// Cleans up orphaned ACL grants and AppContainer profiles left behind by crashed supervisors.
@@ -972,6 +1128,105 @@ impl WindowsJobGuard {
             return Err("TerminateJobObject failed".to_string());
         }
         Ok(())
+    }
+
+    pub fn collect_process_ids(&self) -> Vec<u32> {
+        let mut cap_pids = 64usize;
+        for _ in 0..4 {
+            let byte_sz = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                + cap_pids.saturating_sub(1) * std::mem::size_of::<usize>();
+            let words = byte_sz.div_ceil(std::mem::size_of::<usize>());
+            let mut buf = vec![0usize; words];
+            let mut ret_len: u32 = 0;
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr() as *mut _,
+                    (words * std::mem::size_of::<usize>()) as u32,
+                    &mut ret_len,
+                )
+            };
+            let list = unsafe { &*(buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
+            let assigned = list.NumberOfAssignedProcesses as usize;
+            let in_list = list.NumberOfProcessIdsInList as usize;
+            if ok != 0 && assigned <= in_list {
+                let mut pids = Vec::with_capacity(in_list);
+                let ptr = list.ProcessIdList.as_ptr();
+                for i in 0..in_list {
+                    let pid = unsafe { *ptr.add(i) } as u32;
+                    if pid != 0 {
+                        pids.push(pid);
+                    }
+                }
+                return pids;
+            }
+            if assigned > cap_pids {
+                cap_pids = assigned + 16;
+            } else {
+                break;
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn active_process_count(&self) -> Option<u32> {
+        let mut acct: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut ret_len: u32 = 0;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                &mut acct as *mut _ as *mut _,
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                &mut ret_len,
+            )
+        };
+        if ok != 0 {
+            Some(acct.ActiveProcesses)
+        } else {
+            None
+        }
+    }
+
+    /// Waits synchronously until all processes assigned to this Job Object signal exit and
+    /// `ActiveProcesses == 0`. Returns all observed Job PIDs on success or surviving PIDs on timeout.
+    pub fn wait_all_terminated(&self, timeout: Duration) -> Result<Vec<u32>, Vec<u32>> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            let cur = self.collect_process_ids();
+            for &p in &cur {
+                if !seen.contains(&p) {
+                    seen.push(p);
+                }
+            }
+            for &p in &cur {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let rem_ms = (deadline - now).as_millis().min(200) as u32;
+                let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, p) };
+                if !h.is_null() {
+                    let _ = unsafe { WaitForSingleObject(h, rem_ms) };
+                    unsafe { CloseHandle(h) };
+                }
+            }
+            let active = self.active_process_count().unwrap_or(0);
+            let remaining = self.collect_process_ids();
+            if active == 0 && remaining.is_empty() {
+                return Ok(seen);
+            }
+            if Instant::now() >= deadline {
+                return Err(if remaining.is_empty() {
+                    seen
+                } else {
+                    remaining
+                });
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 }
 
@@ -1666,8 +1921,20 @@ impl SandboxedChild {
         drop(self.stdout.take());
         drop(self.stderr.take());
 
-        // Terminate any lingering children in job and wait cleanly until tokens unwind
+        let mut first_err: Option<SandboxError> = None;
+        let mut observed_pids: Vec<u32> = Vec::new();
+        if self.pid != 0 {
+            observed_pids.push(self.pid);
+        }
+
+        // Terminate ALL processes in the Job Object tree and wait until both the root handle AND
+        // every descendant process in the Job have exited before releasing Job/handles/profile.
         if let Some(ref job) = self.job {
+            for p in job.collect_process_ids() {
+                if !observed_pids.contains(&p) {
+                    observed_pids.push(p);
+                }
+            }
             let _ = job.terminate_tree(1);
         }
         if !self.process_handle.is_null() && self.process_handle != INVALID_HANDLE_VALUE {
@@ -1677,7 +1944,38 @@ impl SandboxedChild {
             }
             self.process_handle = std::ptr::null_mut();
         }
+        if let Some(ref job) = self.job {
+            match job.wait_all_terminated(Duration::from_secs(5)) {
+                Ok(job_pids) => {
+                    for p in job_pids {
+                        if !observed_pids.contains(&p) {
+                            observed_pids.push(p);
+                        }
+                    }
+                }
+                Err(surviving) => {
+                    for &p in &surviving {
+                        if !observed_pids.contains(&p) {
+                            observed_pids.push(p);
+                        }
+                    }
+                    first_err = Some(SandboxError::SpawnFailed(format!(
+                        "Sandboxed Job Object process(es) survived termination timeout: {surviving:?}"
+                    )));
+                }
+            }
+        }
         drop(self.job.take());
+
+        // Now that this supervisor holds zero handles to the child processes or Job Object,
+        // verify kernel rundown removes all observed PIDs from the active process table cleanly.
+        if let Err(lingering) = wait_pids_terminated(&observed_pids, Duration::from_secs(3)) {
+            if first_err.is_none() {
+                first_err = Some(SandboxError::SpawnFailed(format!(
+                    "Sandboxed process(es) still present in OS process table after cleanup timeout: {lingering:?}"
+                )));
+            }
+        }
 
         // Give Windows kernel briefly if process handle just closed before deleting AppContainer profile
         if !self.profile_name.is_empty() {
@@ -1692,7 +1990,6 @@ impl SandboxedChild {
             }
         }
 
-        let mut first_err: Option<SandboxError> = None;
         for p in &self.low_integrity_paths {
             if p.exists() {
                 let _ = unsafe { set_path_mandatory_label(p, None) };

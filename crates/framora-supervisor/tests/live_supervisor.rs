@@ -1,6 +1,8 @@
 #![cfg(windows)]
 
-use framora_sandbox::{is_pid_alive, SandboxPolicy, SandboxTier, SandboxedChild};
+use framora_sandbox::{
+    list_processes_matching_exe, wait_pids_terminated, SandboxPolicy, SandboxTier, SandboxedChild,
+};
 use framora_supervisor::protocol::{HostMessage, WorkerLimits};
 use framora_supervisor::supervisor::run_worker_job;
 use std::io::Read;
@@ -89,13 +91,13 @@ fn supervisor_enforces_timeout_cancel_and_disk_quota_over_sandbox_tree() {
             started.elapsed()
         );
         if pid_file.exists() {
-            for p in std::fs::read_to_string(&pid_file)
+            let pids: Vec<u32> = std::fs::read_to_string(&pid_file)
                 .unwrap()
                 .split(',')
                 .filter_map(|s| s.trim().parse::<u32>().ok())
-            {
-                assert!(!is_pid_alive(p), "process {p} survived timeout!");
-            }
+                .collect();
+            wait_pids_terminated(&pids, Duration::from_secs(5))
+                .expect("process(es) survived timeout!");
         }
     }
 
@@ -149,13 +151,13 @@ fn supervisor_enforces_timeout_cancel_and_disk_quota_over_sandbox_tree() {
         assert!(res.cancelled, "expected cancelled=true");
         assert!(started.elapsed() < Duration::from_secs(12));
         if pid_file.exists() {
-            for p in std::fs::read_to_string(&pid_file)
+            let pids: Vec<u32> = std::fs::read_to_string(&pid_file)
                 .unwrap()
                 .split(',')
                 .filter_map(|s| s.trim().parse::<u32>().ok())
-            {
-                assert!(!is_pid_alive(p), "process {p} survived cancel!");
-            }
+                .collect();
+            wait_pids_terminated(&pids, Duration::from_secs(5))
+                .expect("process(es) survived cancel!");
         }
     }
 
@@ -301,5 +303,24 @@ fn supervisor_enforces_timeout_cancel_and_disk_quota_over_sandbox_tree() {
         }
         child.cleanup().unwrap();
         eprintln!("=== PROBE_PATHS {tier:?} ===\n{out}");
+    }
+
+    // 5. Verify no supervisor-launched `sandbox_probe` child remains in OS process table.
+    let self_pid = std::process::id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mine: Vec<u32> = list_processes_matching_exe(&probe_exe)
+            .into_iter()
+            .filter(|(_, ppid)| *ppid == self_pid)
+            .map(|(pid, _)| pid)
+            .collect();
+        if mine.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "supervisor left sandbox_probe child(ren) alive after timeout: {mine:?}"
+        );
+        let _ = wait_pids_terminated(&mine, Duration::from_millis(250));
     }
 }

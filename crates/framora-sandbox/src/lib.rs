@@ -17,8 +17,8 @@ pub use unix::{reconcile_stale_grants, SandboxedChild, UnixJobGuard as ProcessTr
 #[cfg(windows)]
 pub use windows::{
     appcontainer_profile_exists, current_process_handle_count, dacl_contains_sid_str, is_pid_alive,
-    reconcile_stale_grants, SandboxedChild, WindowsJobGuard as ProcessTreeGuard,
-    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
+    list_processes_matching_exe, reconcile_stale_grants, wait_pids_terminated, SandboxedChild,
+    WindowsJobGuard as ProcessTreeGuard, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
 };
 
 #[cfg(test)]
@@ -87,13 +87,21 @@ mod tests {
                 "ADR-001 Amendment 1 forbids RestrictedTokenFallback for {tool}"
             );
         }
-        for tool in ["hyperframes", "threejs", "vm_test_probe"] {
-            let mut policy = SandboxPolicy::for_tool(tool, tmp.path().to_path_buf());
-            policy.tier = SandboxTier::RestrictedTokenFallback;
+        for tool in ["hyperframes", "threejs"] {
+            let policy = SandboxPolicy::for_tool(tool, tmp.path().to_path_buf());
+            let err = policy.validate().expect_err(
+                "Option 1 / ADR-001 Amendment 1 §1 keeps HyperFrames and Three.js disabled",
+            );
             assert!(
-                policy.validate().is_ok(),
-                "expected RestrictedTokenFallback allowed by policy for {tool}"
+                err.contains("DISABLED") && err.contains("GAP-01") && err.contains("GAP-02"),
+                "expected clear disabled reason for {tool}, got: {err}"
             );
         }
+        let mut vm_probe = SandboxPolicy::for_tool("vm_test_probe", tmp.path().to_path_buf());
+        vm_probe.tier = SandboxTier::RestrictedTokenFallback;
+        assert!(
+            vm_probe.validate().is_ok(),
+            "expected RestrictedTokenFallback allowed by policy for vm_test_probe"
+        );
     }
 }

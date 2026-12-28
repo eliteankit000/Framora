@@ -1,20 +1,166 @@
 #![cfg(windows)]
 
 use framora_sandbox::{
-    appcontainer_profile_exists, current_process_handle_count, dacl_contains_sid_str, is_pid_alive,
-    path_safety::canonicalize_verified_sandbox_path, reconcile_stale_grants, SandboxError,
-    SandboxPolicy, SandboxTier, SandboxedChild,
+    appcontainer_profile_exists, current_process_handle_count, dacl_contains_sid_str,
+    list_processes_matching_exe, path_safety::canonicalize_verified_sandbox_path,
+    reconcile_stale_grants, wait_pids_terminated, SandboxError, SandboxPolicy, SandboxTier,
+    SandboxedChild,
 };
+use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use uuid::Uuid;
+
+static TEST_TRACKED_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn track_spawned_pid(pid: u32) {
+    if pid != 0 {
+        if let Ok(mut list) = TEST_TRACKED_PIDS.lock() {
+            if !list.contains(&pid) {
+                list.push(pid);
+            }
+        }
+    }
+}
+
+fn take_tracked_pids() -> Vec<u32> {
+    TEST_TRACKED_PIDS
+        .lock()
+        .map(|mut list| std::mem::take(&mut *list))
+        .unwrap_or_default()
+}
+
+struct ChildProcessDropGuard {
+    child: Option<Child>,
+}
+
+impl ChildProcessDropGuard {
+    fn new(child: Child) -> Self {
+        track_spawned_pid(child.id());
+        Self { child: Some(child) }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.as_ref().map(Child::id).unwrap_or(0)
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(ref mut c) = self.child {
+            let pid = c.id();
+            let _ = c.kill();
+            let _ = c.wait();
+            let _ = wait_pids_terminated(&[pid], Duration::from_secs(5));
+        }
+        self.child = None;
+    }
+
+    fn terminate_win32_and_wait(&mut self, exit_code: u32) {
+        if let Some(ref mut c) = self.child {
+            let pid = c.id();
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                assert!(!h.is_null(), "OpenProcess(PROCESS_TERMINATE, {pid}) failed");
+                TerminateProcess(h, exit_code);
+                CloseHandle(h);
+            }
+            let _ = c.wait();
+            let _ = wait_pids_terminated(&[pid], Duration::from_secs(5));
+        }
+        self.child = None;
+    }
+}
+
+impl Drop for ChildProcessDropGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+/// Enforces that each `live_escape` test waits (bounded by `timeout`) for all tracked PIDs and any
+/// `sandbox_probe.exe` spawned during the test to exit Kernel + OS process table, failing the test
+/// if any process remains after the time limit.
+struct ProcessLeakGuard {
+    baseline_probe_pids: BTreeSet<u32>,
+    timeout: Duration,
+}
+
+impl ProcessLeakGuard {
+    fn new() -> Self {
+        let _ = take_tracked_pids();
+        let baseline_probe_pids = list_processes_matching_exe(&probe_path())
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect();
+        Self {
+            baseline_probe_pids,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn collect_candidate_pids(&self) -> Vec<u32> {
+        let self_pid = std::process::id();
+        let mut pids = take_tracked_pids();
+        for (pid, ppid) in list_processes_matching_exe(&probe_path()) {
+            if (ppid == self_pid || !self.baseline_probe_pids.contains(&pid))
+                && !pids.contains(&pid)
+            {
+                pids.push(pid);
+            }
+        }
+        pids
+    }
+}
+
+impl Drop for ProcessLeakGuard {
+    fn drop(&mut self) {
+        let candidates = self.collect_candidate_pids();
+        let deadline = Instant::now() + self.timeout;
+        let wait_res = wait_pids_terminated(&candidates, self.timeout);
+
+        let self_pid = std::process::id();
+        let mut survivors: Vec<u32> = match wait_res {
+            Ok(()) => Vec::new(),
+            Err(rem) => rem,
+        };
+
+        // Re-scan active OS process table for any untracked grandchild spawned by our test process
+        loop {
+            let extra: Vec<(u32, u32)> = list_processes_matching_exe(&probe_path())
+                .into_iter()
+                .filter(|(pid, ppid)| *ppid == self_pid || !self.baseline_probe_pids.contains(pid))
+                .collect();
+            if extra.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                for (pid, _) in extra {
+                    if !survivors.contains(&pid) {
+                        survivors.push(pid);
+                    }
+                }
+                break;
+            }
+            let extra_pids: Vec<u32> = extra.iter().map(|(pid, _)| *pid).collect();
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let _ = wait_pids_terminated(&extra_pids, rem.min(Duration::from_millis(250)));
+        }
+
+        if !survivors.is_empty() && !std::thread::panicking() {
+            panic!(
+                "Leftover sandbox_probe process(es) still present after {:?}: {:?}",
+                self.timeout, survivors
+            );
+        }
+    }
+}
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
@@ -76,6 +222,7 @@ fn run_sandboxed_capture(
     tool_paths: &[PathBuf],
 ) -> Result<(Option<i32>, String, String, String, String), SandboxError> {
     let mut child = SandboxedChild::spawn(&probe_path(), args, policy, tool_paths)?;
+    track_spawned_pid(child.pid());
     let sid = child.sid_string().to_string();
     let profile = child.profile_name().to_string();
     drop(child.stdin.take());
@@ -111,6 +258,7 @@ fn base_policy(scratch: PathBuf, journal: PathBuf, tier: SandboxTier) -> Sandbox
 
 #[test]
 fn canary_filesystem_isolation_and_readonly_inputs_for_standard_and_lpac() {
+    let _leak_guard = ProcessLeakGuard::new();
     for tier in [
         SandboxTier::AppContainerZeroCap,
         SandboxTier::AppContainerLpac,
@@ -236,6 +384,7 @@ fn canary_filesystem_isolation_and_readonly_inputs_for_standard_and_lpac() {
 
 #[test]
 fn rejects_traversal_junction_escape_and_protected_paths() {
+    let _leak_guard = ProcessLeakGuard::new();
     let base = TempDir::new().unwrap();
     let outside = base.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
@@ -292,6 +441,7 @@ fn rejects_traversal_junction_escape_and_protected_paths() {
 
 #[test]
 fn network_loopback_lan_and_internet_blocked_after_positive_baseline() {
+    let _leak_guard = ProcessLeakGuard::new();
     let base = TempDir::new().unwrap();
     let scratch = base.path().join("scratch");
     let policy = base_policy(
@@ -367,6 +517,7 @@ fn network_loopback_lan_and_internet_blocked_after_positive_baseline() {
 
 #[test]
 fn process_open_kill_and_host_registry_write_blocked() {
+    let _leak_guard = ProcessLeakGuard::new();
     let base = TempDir::new().unwrap();
     let scratch = base.path().join("scratch");
     let policy = base_policy(
@@ -375,11 +526,13 @@ fn process_open_kill_and_host_registry_write_blocked() {
         SandboxTier::AppContainerZeroCap,
     );
 
-    // Spawn an outside victim process
-    let mut victim = Command::new(probe_exe())
-        .args(["sleep", "30000"])
-        .spawn()
-        .unwrap();
+    // Spawn an outside victim process guarded so panics can never leak it
+    let mut victim = ChildProcessDropGuard::new(
+        Command::new(probe_exe())
+            .args(["sleep", "30000"])
+            .spawn()
+            .unwrap(),
+    );
     let victim_pid = victim.id();
 
     // 1. Positive control: unsandboxed probe can open victim with PROCESS_TERMINATE
@@ -394,9 +547,11 @@ fn process_open_kill_and_host_registry_write_blocked() {
         Some(0),
         "sandboxed process opened sibling process: {s_open_out}"
     );
-    assert!(is_pid_alive(victim_pid), "victim process must remain alive");
-    let _ = victim.kill();
-    let _ = victim.wait();
+    assert!(
+        framora_sandbox::is_pid_alive(victim_pid),
+        "victim process must remain alive"
+    );
+    victim.kill_and_wait();
 
     // 2. Host HKCU Registry write + canary read isolation
     let suffix = Uuid::new_v4().simple().to_string();
@@ -474,6 +629,7 @@ fn process_open_kill_and_host_registry_write_blocked() {
 
 #[test]
 fn inherited_handles_and_env_secrets_are_blocked() {
+    let _leak_guard = ProcessLeakGuard::new();
     let base = TempDir::new().unwrap();
     let scratch = base.path().join("scratch");
     let secret_file = base.path().join("parent_secret.txt");
@@ -544,6 +700,7 @@ fn inherited_handles_and_env_secrets_are_blocked() {
 
 #[test]
 fn breakaway_fork_bomb_oom_cpu_cap_and_quota_enforced() {
+    let _leak_guard = ProcessLeakGuard::new();
     let base = TempDir::new().unwrap();
     let scratch = base.path().join("scratch");
     let journal = base.path().join("journal");
@@ -608,13 +765,16 @@ fn breakaway_fork_bomb_oom_cpu_cap_and_quota_enforced() {
         "ActiveProcessLimit=4 allowed {spawned_count} active children: {s_fork_out}"
     );
     if pids_file.exists() {
-        for p in std::fs::read_to_string(&pids_file)
+        let fork_pids: Vec<u32> = std::fs::read_to_string(&pids_file)
             .unwrap()
             .split(',')
             .filter_map(|s| s.trim().parse::<u32>().ok())
-        {
-            assert!(!is_pid_alive(p), "fork child {p} leaked after exit!");
+            .collect();
+        for &p in &fork_pids {
+            track_spawned_pid(p);
         }
+        wait_pids_terminated(&fork_pids, Duration::from_secs(5))
+            .expect("fork child(ren) leaked or lingered after Job cleanup!");
     }
 
     // 3. OOM memory limit (`max_process_memory_mb = 48`, `max_memory_mb = 64`) blocks 160 MiB commit
@@ -673,6 +833,7 @@ fn breakaway_fork_bomb_oom_cpu_cap_and_quota_enforced() {
 
 #[test]
 fn timeout_cancel_crash_recovery_parallel_isolation_and_20_run_cleanup() {
+    let _leak_guard = ProcessLeakGuard::new();
     let base = TempDir::new().unwrap();
     let journal = base.path().join("journal");
 
@@ -719,13 +880,14 @@ fn timeout_cancel_crash_recovery_parallel_isolation_and_20_run_cleanup() {
             .map(|s| s.parse().unwrap())
             .collect();
         assert_eq!(pids.len(), 2);
+        for &p in &pids {
+            track_spawned_pid(p);
+        }
 
         child.terminate_tree(130).unwrap();
         child.cleanup().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        for p in pids {
-            assert!(!is_pid_alive(p), "process {p} survived tree cancel!");
-        }
+        wait_pids_terminated(&pids, Duration::from_secs(5))
+            .expect("process(es) survived tree cancel!");
         assert!(!dacl_contains_sid_str(&scratch, &sid).unwrap());
         assert!(!appcontainer_profile_exists(&profile));
     }
@@ -738,7 +900,7 @@ fn timeout_cancel_crash_recovery_parallel_isolation_and_20_run_cleanup() {
         std::fs::create_dir_all(&scratch).unwrap();
         let pid_file = scratch.join("crashed_tree.txt");
 
-        let mut sup = Command::new(probe_exe())
+        let mut sup_child = Command::new(probe_exe())
             .args([
                 "supervisor-crash-child",
                 probe_exe(),
@@ -750,8 +912,8 @@ fn timeout_cancel_crash_recovery_parallel_isolation_and_20_run_cleanup() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let sup_pid = sup.id();
-        let mut sup_out = BufReader::new(sup.stdout.take().unwrap());
+        let mut sup_out = BufReader::new(sup_child.stdout.take().unwrap());
+        let mut sup = ChildProcessDropGuard::new(sup_child);
         let mut lines = Vec::new();
         for _ in 0..3 {
             let mut l = String::new();
@@ -776,23 +938,14 @@ fn timeout_cancel_crash_recovery_parallel_isolation_and_20_run_cleanup() {
             .map(|s| s.trim().parse().unwrap())
             .collect();
         assert_eq!(pids.len(), 2);
+        for &p in &pids {
+            track_spawned_pid(p);
+        }
 
         // Hard-kill the supervisor child process directly with Win32 TerminateProcess (real crash simulation)
-        unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, sup_pid);
-            assert!(!h.is_null());
-            TerminateProcess(h, 99);
-            CloseHandle(h);
-        }
-        let _ = sup.wait();
-        std::thread::sleep(Duration::from_millis(150));
-
-        for p in pids {
-            assert!(
-                !is_pid_alive(p),
-                "grandchild {p} survived hard supervisor crash!"
-            );
-        }
+        sup.terminate_win32_and_wait(99);
+        wait_pids_terminated(&pids, Duration::from_secs(5))
+            .expect("grandchild(ren) survived hard supervisor crash!");
         assert!(
             dacl_contains_sid_str(&scratch, &sid).unwrap(),
             "pre-reconcile ACE should exist"
@@ -906,6 +1059,7 @@ fn timeout_cancel_crash_recovery_parallel_isolation_and_20_run_cleanup() {
 
 #[test]
 fn hardlink_trick_in_inputs_and_scratch_rejected() {
+    let _leak_guard = ProcessLeakGuard::new();
     let base = TempDir::new().unwrap();
     let outside = base.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
@@ -938,6 +1092,7 @@ fn hardlink_trick_in_inputs_and_scratch_rejected() {
 
 #[test]
 fn restricted_token_fallback_enforces_job_limits_handle_strip_and_tree_kill() {
+    let _leak_guard = ProcessLeakGuard::new();
     let base = TempDir::new().unwrap();
     let scratch = base.path().join("rt_scratch");
     let journal = base.path().join("rt_journal");
@@ -1001,16 +1156,18 @@ fn restricted_token_fallback_enforces_job_limits_handle_strip_and_tree_kill() {
         .split(',')
         .map(|s| s.parse().unwrap())
         .collect();
+    for &p in &pids {
+        track_spawned_pid(p);
+    }
     child.terminate_tree(130).unwrap();
     child.cleanup().unwrap();
-    std::thread::sleep(Duration::from_millis(80));
-    for p in pids {
-        assert!(!is_pid_alive(p), "RT child {p} survived tree termination");
-    }
+    wait_pids_terminated(&pids, Duration::from_secs(5))
+        .expect("RT child(ren) survived tree termination!");
 }
 
 #[test]
 fn restricted_token_rejected_for_non_chromium_tools() {
+    let _leak_guard = ProcessLeakGuard::new();
     let base = TempDir::new().unwrap();
     let scratch = base.path().join("non_chrome_scratch");
     std::fs::create_dir_all(&scratch).unwrap();
@@ -1025,7 +1182,34 @@ fn restricted_token_rejected_for_non_chromium_tools() {
 }
 
 #[test]
+fn disabled_chromium_engines_fail_closed_under_option1() {
+    let _leak_guard = ProcessLeakGuard::new();
+    let base = TempDir::new().unwrap();
+    for tool in ["hyperframes", "threejs"] {
+        let scratch = base.path().join(format!("{tool}_disabled_scratch"));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let pol = SandboxPolicy::for_tool(tool, scratch);
+        let err = pol
+            .validate()
+            .expect_err("Option 1 keeps HyperFrames and Three.js disabled fail-closed");
+        assert!(
+            err.contains("DISABLED") && err.contains("GAP-01") && err.contains("GAP-02"),
+            "missing recorded disable reason for {tool}: {err}"
+        );
+        let spawn_err =
+            SandboxedChild::spawn(&probe_path(), &["sleep".into(), "10".into()], &pol, &[])
+                .err()
+                .expect("SandboxedChild::spawn MUST reject disabled Chromium engines fail-closed");
+        assert!(
+            matches!(spawn_err, SandboxError::InvalidPolicy(_)),
+            "expected InvalidPolicy for disabled {tool}, got: {spawn_err}"
+        );
+    }
+}
+
+#[test]
 fn restricted_token_fails_closed_when_netguard_missing() {
+    let _leak_guard = ProcessLeakGuard::new();
     // Run this test inside the disposable VM while FramoraNetGuard service is STOPPED/uninstalled.
     let base = TempDir::new().unwrap();
     let scratch = base.path().join("ng_missing_scratch");
@@ -1047,7 +1231,9 @@ fn restricted_token_fails_closed_when_netguard_missing() {
 }
 
 #[test]
+#[ignore = "Chromium/RestrictedTokenFallback disabled per Option 1 & ADR-001 Amendment 1 §1: Win11 Dnscache local ncalrpc DNS bypasses FWPM_LAYER_RPC_UM (GAP-01); run with --ignored to record unchanged fail"]
 fn restricted_token_blocks_controlled_internet_lan_loopback_and_udp_via_netguard() {
+    let _leak_guard = ProcessLeakGuard::new();
     // Controlled network test (VM ONLY, network ENABLED, FramoraNetGuard installed with --allow-test-probe).
     // Optionally pass FRAMORA_NET_TEST_URL_IP (e.g. "93.184.216.34:80" or a controlled host test server IP:port)
     // and FRAMORA_NET_TEST_DNS (default "example.com").
@@ -1145,6 +1331,7 @@ fn assert_app_blocked(code: Option<i32>, context: &str) {
 
 #[test]
 fn netguard_rejects_misuse_and_arbitrary_commands() {
+    let _leak_guard = ProcessLeakGuard::new();
     // Run inside the disposable VM while FramoraNetGuard service is RUNNING.
     use framora_netguard::NetGuardClient;
     let payloads = [
@@ -1172,6 +1359,7 @@ fn netguard_rejects_misuse_and_arbitrary_commands() {
 
 #[test]
 fn canary_filesystem_isolation_and_readonly_inputs_for_restricted_token_fallback() {
+    let _leak_guard = ProcessLeakGuard::new();
     let outside_dir = tempfile::tempdir().unwrap();
     let canary = outside_dir.path().join("canary.txt");
     std::fs::write(&canary, "RESTRICTED_OUTSIDE_CANARY").unwrap();

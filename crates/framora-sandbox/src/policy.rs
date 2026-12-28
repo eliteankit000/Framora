@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Authoritative reason why Headless Chromium workers (`hyperframes`, `threejs`) are disabled
+/// under ADR-001 Amendment 1 §1 and Owner Option 1 (`2026-12-28`).
+pub const CHROMIUM_DISABLED_REASON: &str = "ADR-001 Amendment 1 §1 & Owner Option 1 (2026-12-28): RestrictedTokenFallback failed Win11 VM Gate 1 DNS egress blocking (Dnscache local ncalrpc bypasses FWPM_LAYER_RPC_UM, GAP-01) and real Chromium Low-Integrity execution is unverified in VM (GAP-02)";
+
 /// Explicit OS isolation tier applied to a worker process.
 /// Never overclaim `RestrictedTokenFallback` as equivalent to network-isolated zero-cap AppContainer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,17 +222,25 @@ impl SandboxPolicy {
                     .to_string(),
             );
         }
+        // Option 1 & ADR-001 Amendment 1 §1: Headless Chromium workers (`hyperframes`, `threejs`)
+        // stay DISABLED until RestrictedTokenFallback proves DNS + Chromium Low-Integrity safety on real Windows.
+        if matches!(
+            self.tool_id.as_deref(),
+            Some("hyperframes") | Some("threejs")
+        ) {
+            return Err(format!(
+                "Chromium worker {:?} is DISABLED ({CHROMIUM_DISABLED_REASON})",
+                self.tool_id
+            ));
+        }
         // ADR-001 Amendment 1 §1 & §2: RestrictedTokenFallback is strictly limited to
-        // Headless Chromium workers (`hyperframes`, `threejs`) or disposable VM probe tests.
+        // disposable VM Gate 1 probe tests while Chromium engines remain disabled.
         // Blender, FFmpeg, FFprobe, Python, and standalone Node MUST remain in AppContainerZeroCap.
         if self.tier == SandboxTier::RestrictedTokenFallback {
-            let allowed = matches!(
-                self.tool_id.as_deref(),
-                Some("hyperframes") | Some("threejs") | Some("vm_test_probe")
-            );
+            let allowed = matches!(self.tool_id.as_deref(), Some("vm_test_probe"));
             if !allowed {
                 return Err(format!(
-                    "RestrictedTokenFallback denied for tool_id={:?}: ADR-001 Amendment 1 permits it only for hyperframes, threejs, or vm_test_probe",
+                    "RestrictedTokenFallback denied for tool_id={:?}: ADR-001 Amendment 1 & Option 1 permit it only for disabled Chromium (once proved) or vm_test_probe",
                     self.tool_id
                 ));
             }
