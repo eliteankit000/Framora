@@ -78,8 +78,8 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ,
-        GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+        CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
@@ -90,6 +90,7 @@ mod win {
         CreateFileW, ReadFile, WriteFile, FILE_SHARE_NONE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
         SECURITY_SQOS_PRESENT,
     };
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
         QueryServiceStatusEx, QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
@@ -359,23 +360,38 @@ mod win {
 
     pub fn exchange_raw(raw_json: &str) -> Result<String, NetGuardError> {
         let pipe_w = to_wide(PIPE_NAME);
-        let pipe = unsafe {
-            CreateFileW(
-                pipe_w.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_NONE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                std::ptr::null_mut(),
-            )
-        };
-        if pipe == INVALID_HANDLE_VALUE {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let pipe = loop {
+            let h = unsafe {
+                CreateFileW(
+                    pipe_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_NONE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h != INVALID_HANDLE_VALUE {
+                break h;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) {
+                let now = std::time::Instant::now();
+                if now < deadline {
+                    let rem_ms = (deadline - now).as_millis().clamp(1, 2000) as u32;
+                    unsafe {
+                        WaitNamedPipeW(pipe_w.as_ptr(), rem_ms);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+            }
             return Err(NetGuardError::PipeUnavailable(format!(
-                "Cannot open {PIPE_NAME}: {}",
-                std::io::Error::last_os_error()
+                "Cannot open {PIPE_NAME}: {err}"
             )));
-        }
+        };
 
         if let Err(e) = verify_pipe_server_privileged(pipe) {
             unsafe { CloseHandle(pipe) };
