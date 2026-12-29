@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://framora.app/schemas/worker-protocol.schema.json",
+  "$id": "urn:framora:schema:worker-protocol:v1",
   "title": "FRAMORA Desktop Framed JSONL Worker Protocol v1",
   "description": "Each message is a single UTF-8 JSON object terminated by LF, maximum 1,048,576 bytes.",
   "oneOf": [

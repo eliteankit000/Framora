@@ -6,6 +6,8 @@ pub mod settings;
 use commands::{parse_safe_deep_link, AppState};
 use directories::ProjectDirs;
 use framora_core::db::LocalDatabase;
+use framora_supervisor::registry::ToolPathsConfig;
+use framora_tools::manager::{ToolManager, ToolManagerConfig};
 use keychain::OsKeychainStore;
 use logging::init_logging;
 use settings::load_settings;
@@ -35,6 +37,13 @@ pub fn run() {
         "FRAMORA desktop starting"
     );
 
+    let tools_root = std::env::var_os("FRAMORA_TOOLS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("tools"));
+    let discovered = ToolPathsConfig::discover_from_env_and_path(&data_dir);
+    let tool_manager = ToolManager::new(ToolManagerConfig::new(tools_root, discovered.python_exe));
+
     let app_state = AppState {
         data_dir,
         projects_dir,
@@ -43,6 +52,7 @@ pub fn run() {
         db: Mutex::new(local_db),
         settings: Mutex::new(initial_settings),
         keychain: Box::new(OsKeychainStore),
+        tool_manager,
     };
 
     tauri::Builder::default()
@@ -109,6 +119,15 @@ pub fn run() {
             commands::project_disk_usage,
             commands::project_purge_cache,
             commands::project_create_backup,
+            commands::update_status,
+            commands::tools_list_catalog,
+            commands::tools_list_installed,
+            commands::tools_preview_store_install,
+            commands::tools_preview_command_install,
+            commands::tools_approve_preview,
+            commands::tools_execute_install,
+            commands::tools_uninstall,
+            commands::tools_read_install_log,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FRAMORA desktop shell");

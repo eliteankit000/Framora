@@ -17,6 +17,9 @@ pub enum SandboxTier {
     AppContainerLpac,
     /// Restricted token + Windows Job Object fallback (requires explicit owner decision if ever enabled).
     RestrictedTokenFallback,
+    /// Temporary installation-only AppContainer granting `internetClient` (`S-1-15-3-1`) exclusively
+    /// while `tool_id == Some("tool_installer")`. Never permitted for rendering or analysis workers.
+    AppContainerInstallInternet,
     /// Future POSIX placeholder (`bubblewrap` / `seccomp` / Seatbelt).
     UnixProcessGroup,
 }
@@ -54,6 +57,10 @@ pub struct SandboxPolicy {
     #[serde(default)]
     pub acl_journal_dir: Option<PathBuf>,
     pub allow_network: bool,
+    /// Only valid with `SandboxTier::AppContainerInstallInternet` (`tool_id == "tool_installer"`)
+    /// when a local test server on LAN/loopback serves fixtures; never used for render workers.
+    #[serde(default)]
+    pub allow_installer_private_network: bool,
     pub allow_gpu: bool,
     pub max_memory_mb: u64,
     #[serde(default = "default_max_process_memory_mb")]
@@ -91,6 +98,7 @@ impl SandboxPolicy {
             readonly_tool_dirs: Vec::new(),
             acl_journal_dir: None,
             allow_network: false,
+            allow_installer_private_network: false,
             allow_gpu: false,
             max_memory_mb: 1024,
             max_process_memory_mb: 768,
@@ -216,7 +224,21 @@ impl SandboxPolicy {
                 ));
             }
         }
-        if self.allow_network {
+        let is_tool_installer_net = self.tier == SandboxTier::AppContainerInstallInternet
+            && self.tool_id.as_deref() == Some("tool_installer");
+        if self.tier == SandboxTier::AppContainerInstallInternet && !is_tool_installer_net {
+            return Err(
+                "AppContainerInstallInternet is restricted exclusively to tool_id=\"tool_installer\""
+                    .to_string(),
+            );
+        }
+        if self.allow_installer_private_network && !is_tool_installer_net {
+            return Err(
+                "allowInstallerPrivateNetwork is restricted exclusively to tool_installer"
+                    .to_string(),
+            );
+        }
+        if self.allow_network && !is_tool_installer_net {
             return Err(
                 "allowNetwork=true rejected: network egress is denied by default without explicit signed capability approval"
                     .to_string(),

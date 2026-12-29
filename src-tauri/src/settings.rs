@@ -8,6 +8,8 @@ pub struct DesktopSettings {
     pub schema_version: u32,
     #[serde(default)]
     pub cloud_api_origin: Option<String>,
+    #[serde(default)]
+    pub update_feed_origin: Option<String>,
     pub telemetry_opt_in: bool,
     pub crash_reports_opt_in: bool,
     pub byok_enabled: bool,
@@ -21,6 +23,7 @@ impl Default for DesktopSettings {
         Self {
             schema_version: 1,
             cloud_api_origin: None,
+            update_feed_origin: None,
             telemetry_opt_in: false,
             crash_reports_opt_in: false,
             byok_enabled: false,
@@ -31,24 +34,29 @@ impl Default for DesktopSettings {
     }
 }
 
-pub fn validate_settings(next: &DesktopSettings) -> Result<(), String> {
-    if next.schema_version != 1 {
-        return Err("Unsupported settings schema version".to_string());
-    }
-    if let Some(ref raw_origin) = next.cloud_api_origin {
+fn validate_optional_origin(label: &str, raw_opt: &Option<String>) -> Result<(), String> {
+    if let Some(ref raw_origin) = raw_opt {
         let trimmed = raw_origin.trim();
         if !trimmed.is_empty() {
-            let parsed = Url::parse(trimmed)
-                .map_err(|_| "cloudApiOrigin must be a valid URL".to_string())?;
+            let parsed = Url::parse(trimmed).map_err(|_| format!("{label} must be a valid URL"))?;
             let host = parsed.host_str().unwrap_or_default();
             let is_local_dev = matches!(host, "127.0.0.1" | "localhost");
             if parsed.scheme() != "https"
                 && !(cfg!(debug_assertions) && is_local_dev && parsed.scheme() == "http")
             {
-                return Err("cloudApiOrigin must use HTTPS in production builds".to_string());
+                return Err(format!("{label} must use HTTPS in production builds"));
             }
         }
     }
+    Ok(())
+}
+
+pub fn validate_settings(next: &DesktopSettings) -> Result<(), String> {
+    if next.schema_version != 1 {
+        return Err("Unsupported settings schema version".to_string());
+    }
+    validate_optional_origin("cloudApiOrigin", &next.cloud_api_origin)?;
+    validate_optional_origin("updateFeedOrigin", &next.update_feed_origin)?;
     if !matches!(next.update_channel.as_str(), "stable" | "beta") {
         return Err("updateChannel must be 'stable' or 'beta'".to_string());
     }
@@ -101,8 +109,16 @@ mod tests {
 
         let default_disabled = DesktopSettings::default();
         assert!(default_disabled.cloud_api_origin.is_none());
+        assert!(default_disabled.update_feed_origin.is_none());
         assert!(!default_disabled.auto_check_updates);
+        assert!(!default_disabled.advanced_tools_enabled);
         assert!(validate_settings(&default_disabled).is_ok());
+
+        let bad_update_origin = DesktopSettings {
+            update_feed_origin: Some("http://framora.app/updates".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_settings(&bad_update_origin).is_err());
 
         let valid = DesktopSettings {
             cloud_api_origin: Some("https://example.invalid".to_string()),

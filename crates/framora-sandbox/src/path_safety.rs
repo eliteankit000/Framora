@@ -94,7 +94,7 @@ pub fn normalize_win32_canonical(canon: &Path) -> Result<PathBuf, SandboxError> 
 }
 
 #[cfg(windows)]
-fn is_reparse_or_symlink(path: &Path) -> Result<bool, SandboxError> {
+pub(crate) fn is_reparse_or_symlink(path: &Path) -> Result<bool, SandboxError> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     let meta = std::fs::symlink_metadata(path).map_err(|e| SandboxError::UnsafePath {
@@ -106,7 +106,7 @@ fn is_reparse_or_symlink(path: &Path) -> Result<bool, SandboxError> {
 }
 
 #[cfg(not(windows))]
-fn is_reparse_or_symlink(path: &Path) -> Result<bool, SandboxError> {
+pub(crate) fn is_reparse_or_symlink(path: &Path) -> Result<bool, SandboxError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| SandboxError::UnsafePath {
         path: path.to_path_buf(),
         reason: format!("Failed reading metadata: {e}"),

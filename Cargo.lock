@@ -1128,6 +1128,8 @@ dependencies = [
  "chrono",
  "directories",
  "framora-core",
+ "framora-supervisor",
+ "framora-tools",
  "keyring",
  "rusqlite",
  "serde",
@@ -1187,6 +1189,25 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "framora-tools"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "framora-core",
+ "framora-sandbox",
+ "framora-supervisor",
+ "hex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "url",
+ "uuid",
+ "zip",
 ]
 
 [[package]]

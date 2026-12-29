@@ -13,8 +13,20 @@ import {
   Moon,
   Check,
   Sparkles,
+  Wrench,
+  Terminal,
+  Trash2,
 } from 'lucide-react';
 import { ThemeMode, UserProfile } from '../types';
+import {
+  CatalogToolSpec,
+  desktopApi,
+  DesktopSettings,
+  DesktopUpdateStatus,
+  InstallPreview,
+  InstalledToolRecord,
+  isTauriDesktop,
+} from '../../lib/desktop-bridge';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -38,6 +50,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [aspectDefault, setAspectDefault] = useState('9:16');
   const [brandColor, setBrandColor] = useState('#D97757');
   const [reviewRenderCuts, setReviewRenderCuts] = useState(true);
+  const inDesktop = isTauriDesktop();
+  const [desktopSettings, setDesktopSettings] = useState<DesktopSettings | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<DesktopUpdateStatus | null>(null);
+  const [toolCatalog, setToolCatalog] = useState<CatalogToolSpec[]>([]);
+  const [installedTools, setInstalledTools] = useState<InstalledToolRecord[]>([]);
+  const [commandInput, setCommandInput] = useState('');
+  const [pendingPreview, setPendingPreview] = useState<InstallPreview | null>(null);
+  const [installLogText, setInstallLogText] = useState<string | null>(null);
+  const [toolsMessage, setToolsMessage] = useState<string | null>(null);
+  const [toolsBusy, setToolsBusy] = useState(false);
+
+  const refreshDesktopTools = React.useCallback(async () => {
+    if (!inDesktop) return;
+    try {
+      const [settings, upd, catalog, installed] = await Promise.all([
+        desktopApi.getSettings(),
+        desktopApi.updateStatus(),
+        desktopApi.toolsListCatalog(),
+        desktopApi.toolsListInstalled(),
+      ]);
+      setDesktopSettings(settings);
+      setUpdateStatus(upd);
+      setToolCatalog(catalog);
+      setInstalledTools(installed);
+    } catch (err) {
+      setToolsMessage(err instanceof Error ? err.message : String(err));
+    }
+  }, [inDesktop]);
+
+  React.useEffect(() => {
+    if (isOpen && activeTab === 'tools') {
+      void refreshDesktopTools();
+    }
+  }, [isOpen, activeTab, refreshDesktopTools]);
 
   React.useEffect(() => {
     setActiveTab(initialTab === 'connectors' ? 'integrations' : initialTab);
@@ -59,6 +105,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'appearance', label: 'Appearance', icon: <Palette size={14} strokeWidth={1.75} /> },
     { id: 'brand_kit', label: 'Brand kit', icon: <Paintbrush size={14} strokeWidth={1.75} /> },
     { id: 'integrations', label: 'Integrations', icon: <Plug size={14} strokeWidth={1.75} /> },
+    { id: 'tools', label: 'Desktop Tools', icon: <Wrench size={14} strokeWidth={1.75} /> },
     { id: 'permissions', label: 'Render policy', icon: <Shield size={14} strokeWidth={1.75} /> },
     { id: 'usage', label: 'Usage & Quota', icon: <BarChart3 size={14} strokeWidth={1.75} /> },
     { id: 'billing', label: 'Subscription', icon: <CreditCard size={14} strokeWidth={1.75} /> },
@@ -327,6 +374,300 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </label>
                 </div>
+              </div>
+            )}
+
+            {/* Desktop Tools & Updates Tab (Simple One-Click Store + Advanced Command Mode) */}
+            {activeTab === 'tools' && (
+              <div className="space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-[16px] font-semibold text-[var(--cc-text)]">
+                      Desktop Tool Store & Isolated Execution
+                    </h3>
+                    <p className="text-[12px] text-[var(--cc-muted)] mt-1">
+                      Each tool installs as non-admin into its own isolated folder with checksums logged and runs offline inside AppContainerZeroCap.
+                    </p>
+                  </div>
+                  {desktopSettings && (
+                    <label className="flex items-center gap-2 text-[12px] px-2.5 py-1.5 rounded-control border border-[var(--cc-border)] bg-[var(--cc-sidebar)] shrink-0 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={desktopSettings.advancedToolsEnabled}
+                        onChange={async (e) => {
+                          const updated = await desktopApi.updateSettings({
+                            ...desktopSettings,
+                            advancedToolsEnabled: e.target.checked,
+                          });
+                          setDesktopSettings(updated);
+                        }}
+                      />
+                      <span>Advanced Mode</span>
+                    </label>
+                  )}
+                </div>
+
+                {!inDesktop && (
+                  <div className="p-3 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-sidebar)] text-[12px] text-[var(--cc-muted)]">
+                    Local tool management is active inside the Windows Desktop Tauri shell. Web sessions run cleanly on cloud endpoints.
+                  </div>
+                )}
+
+                {toolsMessage && (
+                  <div className="p-2.5 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-sidebar)] text-[12px] text-[var(--cc-text)] break-words">
+                    {toolsMessage}
+                  </div>
+                )}
+
+                {inDesktop && updateStatus && (
+                  <div className="p-3 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-sidebar)] space-y-2">
+                    <div className="text-[12.5px] font-medium text-[var(--cc-text)]">
+                      Updates & Configurable Domain ({updateStatus.enabled ? 'Active' : 'Disabled'})
+                    </div>
+                    <div className="text-[11.5px] text-[var(--cc-muted)]">{updateStatus.message}</div>
+                    {desktopSettings && (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="url"
+                          placeholder="Optional HTTPS update feed origin (empty = disabled)"
+                          value={desktopSettings.updateFeedOrigin ?? ''}
+                          onChange={(e) =>
+                            setDesktopSettings({
+                              ...desktopSettings,
+                              updateFeedOrigin: e.target.value.trim() ? e.target.value : null,
+                            })
+                          }
+                          className="flex-1 px-2.5 py-1 rounded-control bg-[var(--cc-card)] border border-[var(--cc-border)] text-[12px] text-[var(--cc-text)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const saved = await desktopApi.updateSettings(desktopSettings);
+                              setDesktopSettings(saved);
+                              setUpdateStatus(await desktopApi.updateStatus());
+                              setToolsMessage('Update configuration saved cleanly.');
+                            } catch (err) {
+                              setToolsMessage(err instanceof Error ? err.message : String(err));
+                            }
+                          }}
+                          className="px-3 py-1 rounded-control border border-[var(--cc-border)] text-[12px] hover:bg-[var(--cc-card)]"
+                        >
+                          Save
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {inDesktop && pendingPreview && (
+                  <div className="p-3.5 rounded-lg border border-[var(--cc-accent)] bg-[var(--cc-sidebar)] space-y-2">
+                    <div className="text-[13px] font-semibold text-[var(--cc-text)]">
+                      Confirm Exact Install Command — {pendingPreview.toolName} ({pendingPreview.version})
+                    </div>
+                    <div className="text-[11.5px] text-[var(--cc-muted)]">
+                      License: {pendingPreview.license} | Admin Rights: Blocked | Network: Install-Only (OFF at runtime)
+                    </div>
+                    {pendingPreview.copyleftWarning && (
+                      <div className="text-[11.5px] text-amber-300">{pendingPreview.copyleftWarning}</div>
+                    )}
+                    <pre className="p-2 rounded bg-[var(--cc-code-bg)] text-[11px] font-mono text-[var(--cc-text)] overflow-x-auto whitespace-pre-wrap break-all">
+                      {pendingPreview.exactCommand}
+                    </pre>
+                    <div className="text-[11px] font-mono text-[var(--cc-muted)] break-all">
+                      Target: {pendingPreview.installDir}
+                    </div>
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={toolsBusy}
+                        onClick={async () => {
+                          setToolsBusy(true);
+                          setToolsMessage(null);
+                          try {
+                            const trig = pendingPreview.isCommandMode
+                              ? 'advanced_user_command_bar'
+                              : 'interactive_user_click';
+                            const receipt = await desktopApi.toolsApprovePreview(
+                              pendingPreview.previewId,
+                              trig,
+                            );
+                            const installed = await desktopApi.toolsExecuteInstall(receipt);
+                            setPendingPreview(null);
+                            setToolsMessage(
+                              `Installed ${installed.toolId}@${installed.version} (health=${installed.healthStatus}).`,
+                            );
+                            await refreshDesktopTools();
+                          } catch (err) {
+                            setToolsMessage(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setToolsBusy(false);
+                          }
+                        }}
+                        className="cc-btn-accent px-3 py-1 rounded-control text-[12px]"
+                      >
+                        {toolsBusy ? 'Installing...' : 'Approve & Install'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={toolsBusy}
+                        onClick={() => setPendingPreview(null)}
+                        className="px-3 py-1 rounded-control border border-[var(--cc-border)] text-[12px] text-[var(--cc-muted)]"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {inDesktop && desktopSettings?.advancedToolsEnabled && (
+                  <div className="p-3 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-sidebar)] space-y-2">
+                    <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--cc-text)]">
+                      <Terminal size={13} strokeWidth={1.75} />
+                      <span>Advanced Command Install (Non-Admin, Rewritten to Isolated Tool Folder)</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="e.g. pip install opencv-python-headless==5.1.0.95"
+                        value={commandInput}
+                        onChange={(e) => setCommandInput(e.target.value)}
+                        className="flex-1 px-2.5 py-1.5 rounded-control bg-[var(--cc-card)] border border-[var(--cc-border)] font-mono text-[12px] text-[var(--cc-text)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={toolsBusy || !commandInput.trim()}
+                        onClick={async () => {
+                          setToolsMessage(null);
+                          try {
+                            const prev = await desktopApi.toolsPreviewCommandInstall(commandInput);
+                            setPendingPreview(prev);
+                          } catch (err) {
+                            setToolsMessage(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-control border border-[var(--cc-border)] text-[12px] hover:bg-[var(--cc-card)]"
+                      >
+                        Preview Exact Command
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {inDesktop && (
+                  <div className="space-y-2">
+                    {toolCatalog.map((tool) => {
+                      const existing = installedTools.find((i) => i.toolId === tool.id);
+                      const isSupported = tool.supportStatus === 'supported';
+                      return (
+                        <div
+                          key={tool.id}
+                          className="p-3 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-sidebar)] flex items-start justify-between gap-3"
+                        >
+                          <div className="space-y-1">
+                            <div className="font-medium text-[13px] text-[var(--cc-text)]">
+                              {tool.name}{' '}
+                              <span className="font-mono text-[11px] text-[var(--cc-muted)]">
+                                {tool.version} · {tool.license}
+                              </span>
+                            </div>
+                            {tool.copyleftWarning && (
+                              <div className="text-[11px] text-amber-300">{tool.copyleftWarning}</div>
+                            )}
+                            {tool.unsupportedReason && (
+                              <div className="text-[11px] text-[var(--cc-muted)]">
+                                {tool.unsupportedReason}
+                              </div>
+                            )}
+                            {existing && (
+                              <div className="text-[11px] font-mono text-emerald-400">
+                                Installed ({existing.version}) · {existing.healthStatus}
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isSupported && !existing && (
+                              <button
+                                type="button"
+                                disabled={toolsBusy}
+                                onClick={async () => {
+                                  setToolsMessage(null);
+                                  try {
+                                    const prev = await desktopApi.toolsPreviewStoreInstall({
+                                      toolId: tool.id,
+                                    });
+                                    setPendingPreview(prev);
+                                  } catch (err) {
+                                    setToolsMessage(
+                                      err instanceof Error ? err.message : String(err),
+                                    );
+                                  }
+                                }}
+                                className="px-2.5 py-1 rounded-control border border-[var(--cc-border)] text-[11.5px] hover:bg-[var(--cc-card)]"
+                              >
+                                Install
+                              </button>
+                            )}
+                            {isSupported && existing && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={toolsBusy}
+                                  onClick={async () => {
+                                    const prev = await desktopApi.toolsPreviewStoreInstall({
+                                      toolId: tool.id,
+                                      isUpdate: true,
+                                    });
+                                    setPendingPreview(prev);
+                                  }}
+                                  className="px-2 py-1 rounded-control border border-[var(--cc-border)] text-[11px]"
+                                >
+                                  Update
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const log = await desktopApi.toolsReadInstallLog(
+                                      existing.toolId,
+                                      existing.version,
+                                    );
+                                    setInstallLogText(log);
+                                  }}
+                                  className="px-2 py-1 rounded-control border border-[var(--cc-border)] text-[11px]"
+                                >
+                                  Log
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Uninstall ${tool.id}`}
+                                  onClick={async () => {
+                                    await desktopApi.toolsUninstall(existing.toolId, existing.version);
+                                    setToolsMessage(`Uninstalled ${existing.toolId}@${existing.version}`);
+                                    await refreshDesktopTools();
+                                  }}
+                                  className="p-1.5 rounded-control border border-[var(--cc-border)] text-[var(--cc-muted)] hover:text-red-400"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </>
+                            )}
+                            {!isSupported && (
+                              <span className="px-2 py-0.5 rounded-full text-[10.5px] border border-[var(--cc-border)] text-[var(--cc-muted)] uppercase">
+                                {tool.supportStatus}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {installLogText !== null && (
+                  <pre className="p-2.5 rounded-lg border border-[var(--cc-border)] bg-[var(--cc-code-bg)] text-[11px] font-mono text-[var(--cc-muted)] max-h-40 overflow-y-auto whitespace-pre-wrap">
+                    {installLogText}
+                  </pre>
+                )}
               </div>
             )}
 

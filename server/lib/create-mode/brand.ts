@@ -143,7 +143,9 @@ export async function safeFetchPublicUrl(
       redirect: 'manual',
       signal: ctrl.signal,
       headers: {
-        'user-agent': 'FRAMORA-CreateMode-Fetcher/1.0 (+https://framora.app)',
+        'user-agent': process.env.FRAMORA_PUBLIC_ORIGIN
+          ? `FRAMORA-CreateMode-Fetcher/1.0 (+${process.env.FRAMORA_PUBLIC_ORIGIN})`
+          : 'FRAMORA-CreateMode-Fetcher/1.0',
         accept: 'text/html,application/xhtml+xml,application/xml,text/plain,application/json;q=0.9',
       },
     });

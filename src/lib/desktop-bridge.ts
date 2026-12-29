@@ -16,12 +16,80 @@ export interface DesktopAppInfo {
 export interface DesktopSettings {
   schemaVersion: 1;
   cloudApiOrigin: string | null;
+  updateFeedOrigin: string | null;
   telemetryOptIn: boolean;
   crashReportsOptIn: boolean;
   byokEnabled: boolean;
   advancedToolsEnabled: boolean;
   autoCheckUpdates: boolean;
   updateChannel: 'stable' | 'beta';
+}
+
+export interface DesktopUpdateStatus {
+  enabled: boolean;
+  configuredOrigin: string | null;
+  channel: string;
+  message: string;
+}
+
+export interface CatalogToolSpec {
+  id: string;
+  name: string;
+  version: string;
+  publisher: string;
+  trustTier: string;
+  license: string;
+  copyleftWarning: string | null;
+  supportStatus: 'supported' | 'disabled' | 'unsupported';
+  unsupportedReason: string | null;
+  installMethod: 'zip_archive' | 'python_packages' | 'unsupported';
+  sourceUrl: string | null;
+  expectedSha256: string | null;
+}
+
+export interface InstallPreview {
+  previewId: string;
+  toolId: string;
+  toolName: string;
+  version: string;
+  publisher: string;
+  trustTier: string;
+  license: string;
+  copyleftWarning: string | null;
+  sourceUrl: string;
+  expectedSha256: string | null;
+  installDir: string;
+  exactCommand: string;
+  commandSha256: string;
+  isCommandMode: boolean;
+  adminBlocked: boolean;
+  internetOnlyDuringInstall: boolean;
+  runtimeNetworkOff: boolean;
+}
+
+export interface InstallApprovalReceipt {
+  previewId: string;
+  toolId: string;
+  version: string;
+  commandSha256: string;
+  approvalNonce: string;
+  actor: 'human_user';
+  triggerSource: 'interactive_user_click' | 'advanced_user_command_bar';
+}
+
+export interface InstalledToolRecord {
+  toolId: string;
+  version: string;
+  trustTier: string;
+  publisher: string;
+  license: string;
+  sourceUrl: string;
+  sha256: string;
+  installDir: string;
+  healthStatus: string;
+  installedAt: string;
+  commandSha256: string | null;
+  installLogPath: string | null;
 }
 
 export type AllowlistedSecretKey =
@@ -112,4 +180,41 @@ export const desktopApi = {
     invokeDesktop<number>('project_purge_cache', { projectId }),
   projectCreateBackup: (projectId: string) =>
     invokeDesktop<string>('project_create_backup', { projectId }),
+  updateStatus: () => invokeDesktop<DesktopUpdateStatus>('update_status'),
+  toolsListCatalog: () => invokeDesktop<CatalogToolSpec[]>('tools_list_catalog'),
+  toolsListInstalled: () => invokeDesktop<InstalledToolRecord[]>('tools_list_installed'),
+  toolsPreviewStoreInstall: (req: {
+    toolId: string;
+    sourceUrlOverride?: string;
+    expectedSha256Override?: string;
+    isUpdate?: boolean;
+  }) =>
+    invokeDesktop<InstallPreview>('tools_preview_store_install', {
+      req: {
+        ...req,
+        triggerSource: 'interactive_user_click',
+        actor: 'human_user',
+      },
+    }),
+  toolsPreviewCommandInstall: (rawCommand: string) =>
+    invokeDesktop<InstallPreview>('tools_preview_command_install', {
+      req: {
+        rawCommand,
+        triggerSource: 'advanced_user_command_bar',
+        actor: 'human_user',
+      },
+    }),
+  toolsApprovePreview: (
+    previewId: string,
+    triggerSource: 'interactive_user_click' | 'advanced_user_command_bar',
+  ) =>
+    invokeDesktop<InstallApprovalReceipt>('tools_approve_preview', {
+      req: { previewId, triggerSource, actor: 'human_user' },
+    }),
+  toolsExecuteInstall: (receipt: InstallApprovalReceipt) =>
+    invokeDesktop<InstalledToolRecord>('tools_execute_install', { receipt }),
+  toolsUninstall: (toolId: string, version: string) =>
+    invokeDesktop<void>('tools_uninstall', { toolId, version }),
+  toolsReadInstallLog: (toolId: string, version: string) =>
+    invokeDesktop<string>('tools_read_install_log', { toolId, version }),
 };

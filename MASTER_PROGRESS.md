@@ -2,7 +2,7 @@
 
 **Active Branch:** `feat/desktop-step0-prep` (NOT pushed, NOT merged, NOT released)  
 **Last Updated:** 2026-12-29  
-**Current Stage:** **Phase 2 / Gate 2 `PASSED` for ALL `AppContainerZeroCap` tools (`ffmpeg`, `ffprobe`, `python_pillow`, `blender 4.5.0`, `faster_whisper`, `pyscenedetect`, `opencv`, `kokoro`), stopping at Gate 2 for Owner Approval to begin Phase 3 (Tool Installer + remaining `framora.app`/`framora.ai` & license audit cleanup). `HyperFrames` (`C5`) and `Three.js` (`C6`) remain DISABLED (`GAP-01`/`GAP-02`) per ADR-001 Amendment 1 §1 & Owner Option 1.**
+**Current Stage:** **Phase 3 / Gate 3 `PASSED` (Tool Installer Store + Command Mode + Isolated `AppContainerInstallInternet`/`AppContainerZeroCap` Execution + License & `framora.app`/`framora.ai` Domain Audit). Stopping at Gate 3 for Owner Approval (`HyperFrames` & `Three.js` remain `DISABLED` under `GAP-01`/`GAP-02`).**
 
 ---
 
@@ -16,7 +16,7 @@
 | **Phase 1: Windows Security (Gate 1 — Option 1 Rerun)** | `DONE` *(VM reverted cleanly to `clean-baseline` & powered off)* | **`PASSED` (Option 1: `AppContainerZeroCap` enabled; `RestrictedTokenFallback` / Chromium stays `DISABLED`)** | Root causes of `LEFTOVER=7868` fixed in `42802f5` and `ERROR_PIPE_BUSY (231)` fixed in `0950d24`. Full clean-snapshot VM rerun (`0950d24`, Win11 `26H2 Build 26300.9457`) passed Steps A–E (`ALL_STEPS: A=0 B=0 C1=0 C2=0 D=0 E1=0 E2=0 E3=0`): `live_escape` `13 passed; 0 failed; 1 ignored (GAP-01/GAP-02); 1 filtered out`, `live_supervisor` `1 passed; 0 failed`, `LEFTOVER_PROCESSES=NONE`, `POST_E_LEFTOVER=NONE`. Separate `--ignored` diagnostic returned `exit 101` on `OK:172.66.147.243:80` confirming `GAP-01`, keeping `HyperFrames` & `Three.js` **DISABLED**. Host laptop `FramoraNetGuard` untouched (`1060`/`False`); `D:\framora-stage-a-verify` intact (`True`). |
 | **Phase 2: Rendering Runtime (`C1–C4`, `C7`, `C8` + Audio/Vision Tools — Gate 2)** | `DONE` *(Stopped at Gate 2 for Owner Approval before Phase 3)* | **`PASSED` (`AppContainerZeroCap` tools verified end to end)** | Verified **for real inside `AppContainerZeroCap`** across `phase2_appcontainer.rs` (`4 passed; 0 failed; 0 ignored; 1032.11s`) and `phase2_gate2_all_tools.rs` (`2 passed; 0 failed; 0 ignored; 553.89s`): **C1** 8-engine `EngineRegistry` + zero-substitution `ENGINE_MISSING` + Chromium `ENGINE_DISABLED`, **C2** supervision (streaming progress, retries, crash recovery, tree cancel with zero orphans), **C3/C8** FFmpeg/FFprobe QA & `full_decode_pass` (`h264_amf` hardware + `libx264` CPU fallback + negative `solid_black_test` & truncated MP4 rejection), **C4** `legacy_worker.py`, **C7** `blender_worker.py` (`Blender 4.5.0 LTS` `CYCLES` & `BLENDER_EEVEE_NEXT`), **Kokoro ONNX TTS** + **Faster-Whisper STT** (`audio_worker.py`), and **OpenCV 5.1.0 + PySceneDetect 0.7.4** (`vision_worker.py`). |
 | **Disabled Chromium Engines (`C5` HyperFrames, `C6` Three.js)** | `DISABLED` | — | Explicitly blocked fail-closed (`ENGINE_DISABLED`) under `ADR-001` Amendment 1 §1 & Owner Option 1 (`GAP-01` `Dnscache` ALPC DNS bypass + `GAP-02` `Low` Integrity Chrome unverified). |
-| **Phase 3: Tool Installer (Gate 3)** | `NOT_STARTED` | — | Ready to start upon Gate 2 owner approval (`ALSO` includes license pack check & remaining `schemas/*.schema.json` `framora.app` `$id` configurability audit). |
+| **Phase 3: Tool Installer (Gate 3) & ALSO Checks** | `DONE` *(Stopped at Gate 3 for Owner Approval)* | **`PASSED`** | Implemented `crates/framora-tools` (`catalog`, `validator`, `manager`), `SandboxTier::AppContainerInstallInternet` (`S-1-15-3-1` internet ONLY during approved installs; runtime strictly `AppContainerZeroCap` network OFF), human-only single-use SHA-256 preview/approval receipts, admin elevation blocking, untrusted content/AI trigger firewall, `pip` AppContainer wrapper (`_ac_mkdtemp`, `_ac_makedirs`, `_ac_realpath`), update backup/rollback, clean uninstall, 9 Tauri IPC commands (`src-tauri/src/commands.rs`), and Desktop UI `"Desktop Tools"` Store + Advanced Command tab (`SettingsModal.tsx`, `desktop-bridge.ts`). Completed **ALSO** domain removal (`schemas/*.schema.json` -> `urn:framora:schema:*:v1`, `brand.ts` env-gated, `settings.rs` `update_feed_origin: None` HTTPS-only) and [`docs/desktop/LICENSE_AUDIT.md`](docs/desktop/LICENSE_AUDIT.md). Verified all 4 `gate3_tool_installer` real Windows tests (`4 passed; 0 failed; 0 ignored; 296.34s`), `LIB_BINS` (`28 passed`), `clippy` (`0`), `fmt`, `typecheck`, `design:check` (`0` across `36` files), `vite build` (`0`). |
 
 ---
 
@@ -57,9 +57,34 @@
 
 ---
 
-## Remaining Work & Open Blockers Requiring Owner Review Before Phase 3
+## Gate 3 (`Phase 3` Tool Installer + `ALSO` Domain/License Audit) Evidence
 
-1. **Disabled Chromium Engines (`GAP-01`/`GAP-02`):** `HyperFrames` (`C5`) and `Three.js` (`C6`) stay `DISABLED` until `Dnscache` ALPC DNS filtering and `Low` Integrity Chrome compatibility are solved and proven in `framora-win11-gate1`.
-2. **GPL External Tools Requiring Clean Phase 3 Download Boundary:** `FFmpeg` (if GPL build), `Blender` (`GPL-3.0-or-later`), and `Kokoro` G2P (`phonemizer-fork`/`espeakng-loader` `GPL-3.0`) carry GPL copyleft obligations and must stay user-downloaded / external isolated tools in Phase 3 (use BtbN `lgpl-shared` for LGPL FFmpeg).
-3. **AppContainer Launch Latency:** Recursive ACL grant/revoke across large directories (`Python314`'s `34,554` files) causes ~70–80s overhead per Python AppContainer launch. Keeping a dedicated trimmed embedded/tool runtime in Phase 3 instead of full system `Python314` will cut launch latency significantly without weakening ACL checks.
+- **Core Implementation:**
+  - `crates/framora-sandbox/src/policy.rs`, `windows.rs`, `path_safety.rs`: `SandboxTier::AppContainerInstallInternet` (`tool_id == Some("tool_installer")` + `allow_network == true` ONLY), `current_process_is_elevated()`, `strip_protected_dacl_tree()`, `is_reparse_or_symlink()`.
+  - `crates/framora-tools/src/{catalog.rs,validator.rs,manager.rs}`: Curated tier-1 store (`ffmpeg-lgpl`, `blender-lts`, `python-pillow`, `faster-whisper`, `pyscenedetect`, `opencv`, `kokoro`) + disabled/unsupported explanations (`hyperframes`, `threejs`, `admin-msi`), untrusted trigger/actor firewall (`AiAssistant`, `VideoTranscriptText`, `WebPageText`, `ProjectFileText` rejected), non-admin & shell/elevation/flag validator, `PIP_APPCONTAINER_WRAPPER`, isolated archive (`curl.exe --proto =https` + SHA-256 + zip-slip check) & `pip --target` install inside `AppContainerInstallInternet`, SQLite `tools_registry` + `audit_log` + `.framora-tool-manifest.json`, atomic update backup/rollback, uninstall, and runtime verification inside `AppContainerZeroCap`.
+  - `src-tauri/src/{settings.rs,commands.rs,lib.rs}` & `src/{lib/desktop-bridge.ts,claude-shell/components/SettingsModal.tsx}`: Configurable HTTPS-only `update_feed_origin` (default `None`), `ToolManager` wiring, 9 Tauri IPC commands, and Simple/Advanced Desktop Tools Store + Command Mode UI.
+  - **ALSO Checks:** Removed unowned `framora.app` `$id`s from `schemas/{project,timeline,worker-protocol}.schema.json` -> `urn:framora:schema:*:v1` and `server/lib/create-mode/brand.ts` (`FRAMORA_PUBLIC_ORIGIN`). Audited Rust/npm/external licenses in [`docs/desktop/LICENSE_AUDIT.md`](docs/desktop/LICENSE_AUDIT.md).
+- **Verified Post-Edit Unfiltered Checks (2026-12-29):**
+  - `npm run typecheck`: **`exit 0`**
+  - `npm run design:check`: **`exit 0`** (`0 violations, 0 warnings across 36 active files`)
+  - `npm run build`: **`exit 0`** (`vite v8.3.8`, `2404` modules built in `11.66s`)
+  - `cargo fmt --all -- --check`: **`exit 0`**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **`exit 0`**
+  - `cargo test --workspace --lib --bins`: **`exit 0`** (`28 passed; 0 failed; 0 ignored` across `framora-core` `5`, `framora-desktop-lib` `4`, `framora-media` `5`, `framora-netguard` `5`, `framora-sandbox` `4`, `framora-supervisor` `3`, `framora-tools` `2`)
+  - `cargo test -p framora-tools --test gate3_tool_installer -- --nocapture --test-threads=1`: **`exit 0`** (`4 passed; 0 failed; 0 ignored; 296.34s`):
+    - `gate3_catalog_trust_boundaries_admin_block_and_untrusted_triggers` (`ok`)
+    - `gate3_real_archive_store_install_run_offline_and_uninstall_plus_tamper_guards` (`ok`: checksum mismatch rejected, zip-slip rejected, `ffmpeg-lgpl` installed/SHA-256 verified, replay receipt rejected, offline `AppContainerZeroCap` `ffmpeg -version` `exit=0`, cleanly uninstalled)
+    - `gate3_real_https_pypi_install_update_run_offline_and_uninstall` (`ok`: real HTTPS `pypi.org` `six==1.16.0` installed in `AppContainerInstallInternet`, `AppContainerZeroCap` probe proved `USERPROFILE` & `https://pypi.org` blocked, updated `six==1.17.0`, failed `999.999.999` rolled back preserving `1.17.0`, cleanly uninstalled)
+    - `gate3_malicious_wheel_and_sdist_cannot_reach_user_files_or_escape` (`ok`: `evilprobe` wheel blocked on `USERPROFILE` read/write, `other_tool` read/write, `HKLM`, internet; malicious PEP 517 `evil_setup_pkg` executed during `pip install`, blocked on canaries/`HKLM`, spawned 45s sleeper PID reaped cleanly with zero orphans)
+  - Host laptop safety: `HOST_SCQ=1060 REG=False STAGE_A=True`, `C: 68.07 GB free`, `D: 438.48 GB free`.
+
+---
+
+## Remaining Work & Open Blockers Requiring Owner Review
+
+1. **Disabled Chromium Engines (`GAP-01`/`GAP-02`):** `HyperFrames` (`C5`) and `Three.js` (`C6`) stay `DISABLED` (`TOOL_DISABLED` / `ENGINE_DISABLED`) until `Dnscache` ALPC DNS filtering and `Low` Integrity Chrome compatibility are resolved and verified in `framora-win11-gate1`.
+2. **External Tool License Boundaries (See [`LICENSE_AUDIT.md`](docs/desktop/LICENSE_AUDIT.md)):**
+   - Do NOT bundle `ffmpeg-static` (`GPL-3.0-or-later`, legacy `package.json`), Dev WinGet `Gyan.FFmpeg` (`GPL-3.0-or-later`), `Blender` (`GPL-2.0/3.0-or-later`), `Kokoro` G2P (`phonemizer-fork` / `espeakng-loader` `GPL-3.0`), or PyPI `faster-whisper`/`av` (`av.libs/libx264` & `libx265` GPL DLLs) inside a proprietary FRAMORA installer; keep them external user-installed via Tool Store.
+   - Use **BtbN `lgpl-shared`** (`LGPL-3.0-or-later`, `libopenh264` `BSD-2-Clause`) with source mirror on redistribution; obtain owner legal/patent sign-off (H.264/HEVC/AAC) and EULA/notice bundle before release.
+3. **Host Live-UI & Installer Packaging Verification:** Tauri IPC runtime invocation from a signed/NSIS Windows desktop installer (clean VM J-01..J-10 end-to-end user journeys, Authenticode signing, accessibility NVDA/JAWS audit) and unowned update feed CDN/domain configuration remain pending until a domain and release signing decision are approved.
 4. **Prior Stage A Backend/Manual Blockers Unchanged:** `PHASE0_VERIFICATION.md` backend CI failure, `db.prepare()` RLS split-brain, manual NVDA/JAWS/VoiceOver, legal/patent checks, Authenticode.

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://framora.app/schemas/project.schema.json",
+  "$id": "urn:framora:schema:project:v1",
   "title": "FRAMORA Desktop Project Manifest (.framora/project.json)",
   "type": "object",
   "additionalProperties": false,

@@ -50,13 +50,13 @@ use windows_sys::Win32::Security::Isolation::{
 use windows_sys::Win32::Security::{
     AclSizeInformation, CreateRestrictedToken, EqualSid, FreeSid, GetAce, GetAclInformation,
     GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, GetTokenInformation, IsValidSid,
-    SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenUser,
-    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    SetTokenInformation, TokenDefaultDacl, TokenElevation, TokenGroups, TokenIntegrityLevel,
+    TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
     DISABLE_MAX_PRIVILEGE, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TOKEN_USER,
+    TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TOKEN_USER, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -1352,9 +1352,10 @@ impl SandboxedChild {
     ) -> Result<Self, SandboxError> {
         policy.validate().map_err(SandboxError::InvalidPolicy)?;
 
-        let use_lpac = match policy.tier {
-            SandboxTier::AppContainerZeroCap => false,
-            SandboxTier::AppContainerLpac => true,
+        let (use_lpac, use_install_net) = match policy.tier {
+            SandboxTier::AppContainerZeroCap => (false, false),
+            SandboxTier::AppContainerLpac => (true, false),
+            SandboxTier::AppContainerInstallInternet => (false, true),
             SandboxTier::RestrictedTokenFallback => {
                 return Self::spawn_restricted_token(executable, args, policy, tool_path_entries);
             }
@@ -1463,14 +1464,47 @@ impl SandboxedChild {
         let wide_disp = str_to_wide_null("FRAMORA Worker Sandbox");
         let wide_desc = str_to_wide_null("Isolated FRAMORA local execution profile");
 
+        let mut cap_allocated_sids: Vec<PSID> = Vec::new();
+        let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
+        if use_install_net && policy.allow_network {
+            let mut cap_sid_strs = vec!["S-1-15-3-1"]; // internetClient
+            if policy.allow_installer_private_network {
+                cap_sid_strs.push("S-1-15-3-3"); // privateNetworkClientServer
+            }
+            const SE_GROUP_ENABLED_FLAG: u32 = 0x0000_0004;
+            for sid_str in cap_sid_strs {
+                let wide = str_to_wide_null(sid_str);
+                let mut psid: PSID = std::ptr::null_mut();
+                if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) } == 0
+                    || psid.is_null()
+                {
+                    for s in cap_allocated_sids {
+                        unsafe { LocalFree(s as HLOCAL) };
+                    }
+                    return Err(SandboxError::AppContainerSetup(format!(
+                        "ConvertStringSidToSidW failed for capability {sid_str}"
+                    )));
+                }
+                cap_allocated_sids.push(psid);
+                cap_attrs.push(SID_AND_ATTRIBUTES {
+                    Sid: psid,
+                    Attributes: SE_GROUP_ENABLED_FLAG,
+                });
+            }
+        }
+
         let mut app_sid: PSID = std::ptr::null_mut();
         let mut hr = unsafe {
             CreateAppContainerProfile(
                 wide_profile.as_ptr(),
                 wide_disp.as_ptr(),
                 wide_desc.as_ptr(),
-                std::ptr::null(),
-                0,
+                if cap_attrs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    cap_attrs.as_ptr()
+                },
+                cap_attrs.len() as u32,
                 &mut app_sid,
             )
         };
@@ -1483,13 +1517,20 @@ impl SandboxedChild {
                     wide_profile.as_ptr(),
                     wide_disp.as_ptr(),
                     wide_desc.as_ptr(),
-                    std::ptr::null(),
-                    0,
+                    if cap_attrs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        cap_attrs.as_ptr()
+                    },
+                    cap_attrs.len() as u32,
                     &mut app_sid,
                 )
             };
         }
         if hr < 0 || app_sid.is_null() {
+            for s in cap_allocated_sids {
+                unsafe { LocalFree(s as HLOCAL) };
+            }
             return Err(SandboxError::AppContainerSetup(format!(
                 "CreateAppContainerProfile failed: HRESULT 0x{:08X}",
                 hr as u32
@@ -1502,6 +1543,9 @@ impl SandboxedChild {
                 unsafe {
                     let _ = DeleteAppContainerProfile(wide_profile.as_ptr());
                     FreeSid(app_sid);
+                }
+                for s in cap_allocated_sids {
+                    unsafe { LocalFree(s as HLOCAL) };
                 }
                 return Err(e);
             }
@@ -1703,8 +1747,12 @@ impl SandboxedChild {
 
         let sec_caps = SECURITY_CAPABILITIES {
             AppContainerSid: app_sid,
-            Capabilities: std::ptr::null_mut(),
-            CapabilityCount: 0,
+            Capabilities: if cap_attrs.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                cap_attrs.as_mut_ptr()
+            },
+            CapabilityCount: cap_attrs.len() as u32,
             Reserved: 0,
         };
         let mut handle_list = [stdin_pipe.read, stdout_pipe.write, stderr_pipe.write];
@@ -1826,6 +1874,9 @@ impl SandboxedChild {
             CloseHandle(stdin_pipe.read);
             CloseHandle(stdout_pipe.write);
             CloseHandle(stderr_pipe.write);
+            for s in cap_allocated_sids {
+                LocalFree(s as HLOCAL);
+            }
         }
 
         if let Some(err) = spawn_err {
@@ -2588,4 +2639,111 @@ impl Drop for SandboxedChild {
 
 pub fn last_os_error_code() -> u32 {
     unsafe { GetLastError() }
+}
+
+/// Returns `true` if the current process runs with an elevated (Administrator) token.
+/// User tool installation MUST remain non-elevated under ADR-001 Amendment 1 §3.
+pub fn current_process_is_elevated() -> bool {
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return false;
+    }
+    let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut ret_len: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elev as *mut _ as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    ok != 0 && elev.TokenIsElevated != 0
+}
+
+/// Clears `SE_DACL_PROTECTED` inheritance blocks across an installed tool directory tree
+/// (without crossing reparse points/symlinks) so `AppContainerZeroCap` RX ACEs propagate
+/// cleanly to files extracted from `0o700` temp directories (e.g. Python 3.14 `pip` wheels).
+pub fn strip_protected_dacl_tree(root: &Path) -> Result<usize, SandboxError> {
+    fn walk_clear(path: &Path, depth: usize, updated: &mut usize) -> Result<(), SandboxError> {
+        if depth > 64 {
+            return Err(SandboxError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "Tool install tree exceeded recursion depth limit (64)".to_string(),
+            });
+        }
+        if crate::path_safety::is_reparse_or_symlink(path)? {
+            return Err(SandboxError::ReparsePointDetected(path.to_path_buf()));
+        }
+        let meta = std::fs::symlink_metadata(path).map_err(|e| SandboxError::UnsafePath {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+        let mut wide = to_wide_null(path.as_os_str());
+        let mut old_dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let gres = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if gres == ERROR_SUCCESS {
+            let sres = unsafe {
+                SetNamedSecurityInfoW(
+                    wide.as_mut_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    old_dacl,
+                    std::ptr::null_mut(),
+                )
+            };
+            if !sd.is_null() {
+                unsafe { LocalFree(sd as HLOCAL) };
+            }
+            if sres != ERROR_SUCCESS {
+                return Err(SandboxError::DaclMutation {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "SetNamedSecurityInfoW(UNPROTECTED_DACL) failed with Win32 error {sres}"
+                    ),
+                });
+            }
+            *updated += 1;
+        }
+        if meta.is_dir() {
+            let entries = std::fs::read_dir(path).map_err(|e| SandboxError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| SandboxError::UnsafePath {
+                    path: path.to_path_buf(),
+                    reason: e.to_string(),
+                })?;
+                walk_clear(&entry.path(), depth + 1, updated)?;
+            }
+        }
+        Ok(())
+    }
+
+    ensure_not_protected_grant_target(root)?;
+    let _guard = ACL_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut count = 0usize;
+    walk_clear(root, 0, &mut count)?;
+    Ok(count)
 }

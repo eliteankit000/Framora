@@ -14,6 +14,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 framora-core = { path = "../crates/framora-core" }
+framora-supervisor = { path = "../crates/framora-supervisor" }
+framora-tools = { path = "../crates/framora-tools" }
 tauri = { version = "2.13", features = [] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-deep-link = "2"

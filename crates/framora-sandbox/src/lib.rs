@@ -14,10 +14,19 @@ pub use policy::{
 
 #[cfg(not(windows))]
 pub use unix::{reconcile_stale_grants, SandboxedChild, UnixJobGuard as ProcessTreeGuard};
+#[cfg(not(windows))]
+pub fn current_process_is_elevated() -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn strip_protected_dacl_tree(_root: &Path) -> Result<usize, SandboxError> {
+    Ok(0)
+}
 #[cfg(windows)]
 pub use windows::{
-    appcontainer_profile_exists, current_process_handle_count, dacl_contains_sid_str, is_pid_alive,
-    list_processes_matching_exe, reconcile_stale_grants, wait_pids_terminated, SandboxedChild,
+    appcontainer_profile_exists, current_process_handle_count, current_process_is_elevated,
+    dacl_contains_sid_str, is_pid_alive, list_processes_matching_exe, reconcile_stale_grants,
+    strip_protected_dacl_tree, wait_pids_terminated, SandboxedChild,
     WindowsJobGuard as ProcessTreeGuard, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
 };
 
@@ -74,6 +83,23 @@ mod tests {
         let mut policy = SandboxPolicy::default_confined(tmp.path().to_path_buf());
         policy.allow_network = true;
         assert!(policy.validate().is_err());
+
+        for non_installer in [None, Some("ffmpeg"), Some("python"), Some("hyperframes")] {
+            let mut bad_tier = SandboxPolicy::default_confined(tmp.path().to_path_buf());
+            bad_tier.tier = SandboxTier::AppContainerInstallInternet;
+            bad_tier.tool_id = non_installer.map(str::to_string);
+            bad_tier.allow_network = true;
+            assert!(
+                bad_tier.validate().is_err(),
+                "AppContainerInstallInternet must reject tool_id={non_installer:?}"
+            );
+        }
+
+        let mut installer_ok = SandboxPolicy::default_confined(tmp.path().to_path_buf());
+        installer_ok.tier = SandboxTier::AppContainerInstallInternet;
+        installer_ok.tool_id = Some("tool_installer".to_string());
+        installer_ok.allow_network = true;
+        assert!(installer_ok.validate().is_ok());
     }
 
     #[test]

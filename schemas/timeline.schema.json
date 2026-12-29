@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://framora.app/schemas/timeline.schema.json",
+  "$id": "urn:framora:schema:timeline:v1",
   "title": "FRAMORA Desktop Timeline & Deterministic Job Graph (.framora/graph/timeline.json)",
   "type": "object",
   "additionalProperties": false,

@@ -5,6 +5,11 @@ use framora_core::db::LocalDatabase;
 use framora_core::disk::{compute_project_disk_usage, purge_project_cache, ProjectDiskUsage};
 use framora_core::project::{create_project, ProjectManifest};
 use framora_core::recovery::create_backup_snapshot;
+use framora_tools::catalog::{curated_catalog, CatalogToolSpec};
+use framora_tools::manager::{
+    InstallApprovalReceipt, InstallPreview, InstalledToolRecord, ToolManager,
+};
+use framora_tools::validator::{InstallActor, InstallTriggerSource};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -20,6 +25,7 @@ pub struct AppState {
     pub db: Mutex<LocalDatabase>,
     pub settings: Mutex<DesktopSettings>,
     pub keychain: Box<dyn KeychainStore>,
+    pub tool_manager: ToolManager,
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,6 +357,208 @@ pub fn project_create_backup(
         .to_string_lossy()
         .to_string();
     Ok(name)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStatusReport {
+    pub enabled: bool,
+    pub configured_origin: Option<String>,
+    pub channel: String,
+    pub message: String,
+}
+
+#[tauri::command]
+pub fn update_status(state: State<'_, AppState>) -> Result<UpdateStatusReport, String> {
+    let s = state
+        .settings
+        .lock()
+        .map_err(|_| "Settings lock poisoned".to_string())?;
+    let origin = s
+        .update_feed_origin
+        .as_ref()
+        .map(|o| o.trim().to_string())
+        .filter(|o| !o.is_empty());
+    let enabled = s.auto_check_updates && origin.is_some();
+    let message = match (&origin, s.auto_check_updates) {
+        (None, _) => {
+            "Auto-updates are disabled because no update feed domain is configured."
+                .to_string()
+        }
+        (Some(_), false) => {
+            "Update feed is configured, and automatic checks are currently paused by user preference."
+                .to_string()
+        }
+        (Some(url), true) => format!("Update checks configured for {url} ({}).", s.update_channel),
+    };
+    Ok(UpdateStatusReport {
+        enabled,
+        configured_origin: origin,
+        channel: s.update_channel.clone(),
+        message,
+    })
+}
+
+#[tauri::command]
+pub fn tools_list_catalog() -> Vec<CatalogToolSpec> {
+    curated_catalog()
+}
+
+#[tauri::command]
+pub fn tools_list_installed(
+    state: State<'_, AppState>,
+) -> Result<Vec<InstalledToolRecord>, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    state.tool_manager.list_installed(&db)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorePreviewRequest {
+    pub tool_id: String,
+    pub trigger_source: InstallTriggerSource,
+    #[serde(default)]
+    pub actor: Option<InstallActor>,
+    #[serde(default)]
+    pub source_url_override: Option<String>,
+    #[serde(default)]
+    pub expected_sha256_override: Option<String>,
+    #[serde(default)]
+    pub is_update: bool,
+}
+
+#[tauri::command]
+pub fn tools_preview_store_install(
+    state: State<'_, AppState>,
+    req: StorePreviewRequest,
+) -> Result<InstallPreview, String> {
+    let actor = req.actor.unwrap_or(InstallActor::HumanUser);
+    state.tool_manager.preview_store_install(
+        &req.tool_id,
+        req.trigger_source,
+        actor,
+        req.source_url_override.as_deref(),
+        req.expected_sha256_override.as_deref(),
+        req.is_update,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandPreviewRequest {
+    pub raw_command: String,
+    pub trigger_source: InstallTriggerSource,
+    #[serde(default)]
+    pub actor: Option<InstallActor>,
+}
+
+#[tauri::command]
+pub fn tools_preview_command_install(
+    state: State<'_, AppState>,
+    req: CommandPreviewRequest,
+) -> Result<InstallPreview, String> {
+    let advanced_enabled = state
+        .settings
+        .lock()
+        .map_err(|_| "Settings lock poisoned".to_string())?
+        .advanced_tools_enabled;
+    let actor = req.actor.unwrap_or(InstallActor::HumanUser);
+    state.tool_manager.preview_command_install(
+        &req.raw_command,
+        req.trigger_source,
+        actor,
+        advanced_enabled,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovePreviewRequest {
+    pub preview_id: String,
+    pub trigger_source: InstallTriggerSource,
+    #[serde(default)]
+    pub actor: Option<InstallActor>,
+}
+
+#[tauri::command]
+pub fn tools_approve_preview(
+    state: State<'_, AppState>,
+    req: ApprovePreviewRequest,
+) -> Result<InstallApprovalReceipt, String> {
+    let advanced_enabled = state
+        .settings
+        .lock()
+        .map_err(|_| "Settings lock poisoned".to_string())?
+        .advanced_tools_enabled;
+    let actor = req.actor.unwrap_or(InstallActor::HumanUser);
+    state
+        .tool_manager
+        .approve_preview(&req.preview_id, actor, req.trigger_source, advanced_enabled)
+}
+
+#[tauri::command]
+pub fn tools_execute_install(
+    state: State<'_, AppState>,
+    receipt: InstallApprovalReceipt,
+) -> Result<InstalledToolRecord, String> {
+    let advanced_enabled = state
+        .settings
+        .lock()
+        .map_err(|_| "Settings lock poisoned".to_string())?
+        .advanced_tools_enabled;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    state
+        .tool_manager
+        .execute_install(&db, &receipt, advanced_enabled)
+}
+
+#[tauri::command]
+pub fn tools_uninstall(
+    state: State<'_, AppState>,
+    tool_id: String,
+    version: String,
+) -> Result<(), String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    state.tool_manager.uninstall_tool(&db, &tool_id, &version)
+}
+
+#[tauri::command]
+pub fn tools_read_install_log(
+    state: State<'_, AppState>,
+    tool_id: String,
+    version: String,
+) -> Result<String, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    let rec = state
+        .tool_manager
+        .list_installed(&db)?
+        .into_iter()
+        .find(|r| r.tool_id == tool_id && r.version == version)
+        .ok_or_else(|| format!("Installed tool {tool_id}@{version} not found"))?;
+    let Some(log_path) = rec.install_log_path else {
+        return Ok(String::new());
+    };
+    let logs_canon = std::fs::canonicalize(state.tool_manager.logs_root())
+        .map_err(|e| format!("Logs root invalid: {e}"))?;
+    let log_canon =
+        std::fs::canonicalize(&log_path).map_err(|e| format!("Install log invalid: {e}"))?;
+    if !log_canon.starts_with(&logs_canon) {
+        return Err("Refusing to read log outside tools/logs root".to_string());
+    }
+    let raw = std::fs::read_to_string(&log_canon).map_err(|e| format!("Read log failed: {e}"))?;
+    Ok(scrub_secrets(&raw))
 }
 
 /// Strictly validates incoming `framora://` deep links before forwarding safe metadata to the UI.
