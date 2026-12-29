@@ -102,6 +102,31 @@ def probe_working_h264_encoder(ffmpeg_bin: str, allow_hardware: bool = True) -> 
     raise RuntimeError(f"No working H.264 encoder found: {attempts}")
 
 
+def parse_ffprobe_fps(vstream: dict | None) -> float | None:
+    if not vstream:
+        return None
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        raw = str(vstream.get(key) or "").strip()
+        if not raw or raw == "0/0":
+            continue
+        if "/" in raw:
+            num_s, den_s = raw.split("/", 1)
+            try:
+                num, den = float(num_s), float(den_s)
+                if den > 0 and num > 0:
+                    return round(num / den, 4)
+            except ValueError:
+                continue
+        else:
+            try:
+                val = float(raw)
+                if val > 0:
+                    return round(val, 4)
+            except ValueError:
+                continue
+    return None
+
+
 def run_qa(
     ffprobe_bin: str,
     ffmpeg_bin: str,
@@ -121,6 +146,16 @@ def run_qa(
     vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
     astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
     dur = float((pdata.get("format") or {}).get("duration") or 0.0)
+    expected_fps = profile["fpsNum"] / profile["fpsDen"]
+    actual_fps = parse_ffprobe_fps(vstream)
+
+    # Full-stream bitstream & frame decode verification (`-xerror` fails on any decode corruption)
+    full_dec = subprocess.run(
+        [ffmpeg_bin, "-hide_banner", "-nostats", "-v", "error", "-xerror", "-i", str(mp4_path), "-f", "null", "-"],
+        capture_output=True, text=True, timeout=30,
+    )
+    decode_err = (full_dec.stderr or "").strip()
+    full_decode_pass = (full_dec.returncode == 0) and (len(decode_err) == 0)
 
     # ebur128 loudness & clipping / true peak
     lufs = None
@@ -171,19 +206,22 @@ def run_qa(
     vcodec = str(vstream.get("codec_name") or "") if vstream else ""
     acodec = str(astream.get("codec_name") or "") if astream else None
 
+    fps_match = actual_fps is not None and abs(actual_fps - expected_fps) <= 0.1
     checks = [
         {"key": "video_stream_present", "pass": vstream is not None, "detail": f"codec={vcodec}"},
         {"key": "resolution_match", "pass": w == profile["width"] and h == profile["height"], "detail": f"{w}x{h} vs {profile['width']}x{profile['height']}"},
+        {"key": "frame_rate_match", "pass": fps_match, "detail": f"actual={actual_fps} expected={expected_fps:.3f}"},
         {"key": "pix_fmt_yuv420p", "pass": pix_fmt == profile["pixFmt"], "detail": f"pix_fmt={pix_fmt}"},
         {"key": "duration_within_tolerance", "pass": dur > 0 and abs(dur - expected_duration) <= 0.5, "detail": f"actual={dur:.3f}s expected={expected_duration:.3f}s"},
         {"key": "not_all_black", "pass": dur > 0 and (total_black / dur) < 0.8, "detail": f"black={total_black:.2f}s/{dur:.2f}s"},
         {"key": "non_empty_file", "pass": size > 1024, "detail": f"bytes={size}"},
+        {"key": "full_decode_pass", "pass": full_decode_pass, "detail": "ok" if full_decode_pass else f"rc={full_dec.returncode}: {decode_err[:200]}"},
     ]
     if require_audio:
         checks.append({"key": "audio_stream_present", "pass": astream is not None, "detail": f"audio={acodec}"})
         checks.append({"key": "no_severe_clipping", "pass": tp is None or tp <= 0.5, "detail": f"truePeak={tp} dBFS"})
 
-    overall_pass = all(c["pass"] for c in checks)
+    overall_pass = full_decode_pass and all(c["pass"] for c in checks)
     return {
         "overallPass": overall_pass,
         "sha256": digest,
@@ -191,9 +229,11 @@ def run_qa(
         "durationSec": round(dur, 3),
         "width": w,
         "height": h,
+        "fps": actual_fps,
         "videoCodec": vcodec,
         "audioCodec": acodec,
         "pixFmt": pix_fmt,
+        "fullDecodePass": full_decode_pass,
         "integratedLufs": lufs,
         "truePeakDbtp": tp,
         "blackIntervals": black_intervals,
@@ -229,6 +269,12 @@ def main() -> None:
 
         license_info = classify_ffmpeg_license(ffmpeg_bin)
         encoder_info = probe_working_h264_encoder(ffmpeg_bin, allow_hardware=bool(config.get("allowHardware", True)))
+        extra_enc_flags: list[str] = []
+        if config.get("threads"):
+            tval = max(1, min(16, int(config["threads"])))
+            extra_enc_flags.extend(["-threads", str(tval)])
+        if config.get("preset") and encoder_info["selected"] == "libx264":
+            extra_enc_flags.extend(["-preset", str(config["preset"])])
         emit({"type": "progress", "jobId": job_id, "phase": "probe", "current": 1, "total": 4, "pct": 20, "etaMs": None})
 
         mode = str(inputs.get("mode") or "shots")
@@ -243,7 +289,15 @@ def main() -> None:
             f"fps={profile['fpsNum']}/{profile['fpsDen']},format={profile['pixFmt']}"
         )
 
-        if mode == "solid_black_test":
+        require_audio = True
+        skip_encode = False
+        if mode == "qa_only":
+            out_name = str(inputs.get("videoFile") or out_name)
+            out_mp4 = safe_path(scratch_dir, out_name)
+            expected_dur = float(inputs.get("expectedDurationSec") or 2.0)
+            require_audio = bool(inputs.get("requireAudio", True))
+            skip_encode = True
+        elif mode == "solid_black_test":
             expected_dur = float(inputs.get("durationSec") or 2.0)
             cmd = [
                 ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -251,7 +305,7 @@ def main() -> None:
                 "-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate={profile['audioSampleRate']}",
                 "-t", f"{expected_dur:.3f}",
                 "-vf", vf,
-                "-c:v", encoder_info["selected"], "-pix_fmt", profile["pixFmt"],
+                "-c:v", encoder_info["selected"], *extra_enc_flags, "-pix_fmt", profile["pixFmt"],
                 "-color_range", profile["colorRange"],
                 "-c:a", "aac", "-b:a", f"{profile['audioBitrateKbps']}k",
                 "-movflags", "+faststart", "-shortest", str(out_mp4),
@@ -287,7 +341,7 @@ def main() -> None:
                 "-t", f"{expected_dur:.3f}",
                 "-vf", vf,
                 "-af", af,
-                "-c:v", encoder_info["selected"],
+                "-c:v", encoder_info["selected"], *extra_enc_flags,
                 "-pix_fmt", profile["pixFmt"],
                 "-color_range", profile["colorRange"],
                 "-b:v", f"{profile['videoBitrateKbps']}k",
@@ -332,7 +386,7 @@ def main() -> None:
                 "-t", f"{expected_dur:.3f}",
                 "-vf", vf,
                 "-af", af,
-                "-c:v", encoder_info["selected"],
+                "-c:v", encoder_info["selected"], *extra_enc_flags,
                 "-pix_fmt", profile["pixFmt"],
                 "-color_range", profile["colorRange"],
                 "-b:v", f"{profile['videoBitrateKbps']}k",
@@ -344,10 +398,11 @@ def main() -> None:
             ]
             require_audio = True
 
-        emit({"type": "progress", "jobId": job_id, "phase": "encode", "current": 2, "total": 4, "pct": 55, "etaMs": None})
-        enc_proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if enc_proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg encode failed: {enc_proc.stderr}")
+        if not skip_encode:
+            emit({"type": "progress", "jobId": job_id, "phase": "encode", "current": 2, "total": 4, "pct": 55, "etaMs": None})
+            enc_proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if enc_proc.returncode != 0:
+                raise RuntimeError(f"FFmpeg encode failed: {enc_proc.stderr}")
 
         emit({"type": "progress", "jobId": job_id, "phase": "qa", "current": 3, "total": 4, "pct": 85, "etaMs": None})
         qa = run_qa(ffprobe_bin, ffmpeg_bin, out_mp4, profile, expected_dur, require_audio)

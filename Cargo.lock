@@ -1180,6 +1180,7 @@ name = "framora-supervisor"
 version = "0.1.0"
 dependencies = [
  "framora-core",
+ "framora-media",
  "framora-sandbox",
  "hex",
  "serde",
