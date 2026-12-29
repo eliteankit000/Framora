@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod desktop_runtime;
 pub mod keychain;
 pub mod logging;
 pub mod settings;
@@ -6,6 +7,7 @@ pub mod settings;
 use commands::{parse_safe_deep_link, AppState};
 use directories::ProjectDirs;
 use framora_core::db::LocalDatabase;
+use framora_skills::manager::SkillManager;
 use framora_supervisor::registry::ToolPathsConfig;
 use framora_tools::manager::{ToolManager, ToolManagerConfig};
 use keychain::OsKeychainStore;
@@ -43,16 +45,20 @@ pub fn run() {
         .unwrap_or_else(|| data_dir.join("tools"));
     let discovered = ToolPathsConfig::discover_from_env_and_path(&data_dir);
     let tool_manager = ToolManager::new(ToolManagerConfig::new(tools_root, discovered.python_exe));
+    let skill_manager = SkillManager::new(data_dir.join("skills"));
 
     let app_state = AppState {
         data_dir,
         projects_dir,
         settings_path,
         log_dir,
+        resource_dir: Mutex::new(None),
         db: Mutex::new(local_db),
         settings: Mutex::new(initial_settings),
         keychain: Box::new(OsKeychainStore),
         tool_manager,
+        skill_manager,
+        engine_cache: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -72,6 +78,13 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(|app| {
+            if let Ok(res_dir) = app.path().resource_dir() {
+                let state = app.state::<AppState>();
+                let _ = state
+                    .resource_dir
+                    .lock()
+                    .map(|mut guard| *guard = Some(res_dir));
+            }
             // Build minimal native application menu
             let about = MenuItem::with_id(app, "about", "About FRAMORA", true, None::<&str>)?;
             let quit = PredefinedMenuItem::quit(app, Some("Exit"))?;
@@ -128,6 +141,24 @@ pub fn run() {
             commands::tools_execute_install,
             commands::tools_uninstall,
             commands::tools_read_install_log,
+            commands::desktop_capabilities,
+            commands::project_open,
+            commands::project_recover_autosave,
+            commands::project_import_asset,
+            commands::project_export_zip,
+            commands::project_import_zip,
+            commands::skills_list_curated,
+            commands::skills_list_installed,
+            commands::skills_preview_tier2_install,
+            commands::skills_approve_tier2_install,
+            commands::skills_execute_tier2_install,
+            commands::skills_revoke,
+            commands::skills_uninstall,
+            commands::skills_preview_patch,
+            commands::skills_approve_and_apply_patch,
+            commands::skills_rollback_patch,
+            commands::desktop_render_project,
+            commands::desktop_reverse_analyze_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FRAMORA desktop shell");

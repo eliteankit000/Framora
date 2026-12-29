@@ -18,7 +18,7 @@
         "height": 800,
         "minWidth": 900,
         "minHeight": 600,
-        "backgroundColor": "#080808",
+        "backgroundColor": "#FAF9F6",
         "resizable": true,
         "fullscreen": false,
         "center": true
@@ -39,6 +39,21 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "resources": {
+      "../workers/audio-worker/audio_worker.py": "workers/audio-worker/audio_worker.py",
+      "../workers/blender-worker/blender_worker.py": "workers/blender-worker/blender_worker.py",
+      "../workers/ffmpeg-worker/ffmpeg_worker.py": "workers/ffmpeg-worker/ffmpeg_worker.py",
+      "../workers/legacy-worker/legacy_worker.py": "workers/legacy-worker/legacy_worker.py",
+      "../workers/vision-worker/vision_worker.py": "workers/vision-worker/vision_worker.py",
+      "../schemas/encoding-profiles.json": "schemas/encoding-profiles.json",
+      "../schemas/project.schema.json": "schemas/project.schema.json",
+      "../schemas/timeline.schema.json": "schemas/timeline.schema.json",
+      "../schemas/worker-protocol.schema.json": "schemas/worker-protocol.schema.json",
+      "../server/engine/py/render_shots.py": "server/engine/py/render_shots.py",
+      "../server/engine/py/render_caption_overlay.py": "server/engine/py/render_caption_overlay.py",
+      "../server/engine/py/analyze_media.py": "server/engine/py/analyze_media.py",
+      "../server/engine/py/reverse_analyze.py": "server/engine/py/reverse_analyze.py"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

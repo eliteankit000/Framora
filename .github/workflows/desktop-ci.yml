@@ -63,7 +63,9 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo test --workspace --lib --bins
+          cargo test -p framora-core --test persistence_hardening
+          cargo test -p framora-skills --test m5_m6_skills_and_patches
 
       - name: Build unsigned Windows NSIS installer (per-user, no admin)
         run: npx @tauri-apps/cli@2.13.1 build --bundles nsis

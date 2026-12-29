@@ -1128,21 +1128,28 @@ dependencies = [
  "chrono",
  "directories",
  "framora-core",
+ "framora-media",
+ "framora-sandbox",
+ "framora-skills",
  "framora-supervisor",
  "framora-tools",
+ "hex",
  "keyring",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-deep-link",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tempfile",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1175,6 +1182,23 @@ dependencies = [
  "tempfile",
  "uuid",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "framora-skills"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "framora-core",
+ "framora-sandbox",
+ "hex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
+ "zip",
 ]
 
 [[package]]

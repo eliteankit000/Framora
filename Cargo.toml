@@ -7,6 +7,7 @@ members = [
     "crates/framora-supervisor",
     "crates/framora-tools",
     "crates/framora-media",
+    "crates/framora-skills",
     "src-tauri",
 ]
 

@@ -1,10 +1,27 @@
+use crate::desktop_runtime::{
+    export_project_to_managed_zip, handle_autosave_recovery, import_local_asset_file,
+    import_project_from_zip, load_project_bundle, probe_capabilities_with_cfg,
+    render_project_local_with_cfg, resolve_runtime_paths_from_installed,
+    reverse_analyze_local_video_with_cfg, DesktopCapabilitiesReport, LocalRenderRequest,
+    LocalRenderResult, ProjectOpenBundle, ReverseAnalyzeResult,
+};
 use crate::keychain::KeychainStore;
 use crate::logging::{read_redacted_log_tail, scrub_secrets};
 use crate::settings::{save_settings_atomic, DesktopSettings};
+use framora_core::assets::AssetRecord;
 use framora_core::db::LocalDatabase;
 use framora_core::disk::{compute_project_disk_usage, purge_project_cache, ProjectDiskUsage};
 use framora_core::project::{create_project, ProjectManifest};
-use framora_core::recovery::create_backup_snapshot;
+use framora_core::recovery::{create_backup_snapshot, AutosaveDraft};
+use framora_skills::catalog::{curated_skills, CuratedSkillSpec};
+use framora_skills::manager::{
+    InstalledSkillRecord, SkillActor, SkillInstallApprovalReceipt, SkillInstallPreview,
+    SkillManager, SkillTriggerSource,
+};
+use framora_skills::patch::{
+    approve_and_apply_patch, preview_patch, rollback_patch, AiPatchProposal, AppliedPatchResult,
+    PatchApprovalSubmission, PatchDryRunPreview,
+};
 use framora_tools::catalog::{curated_catalog, CatalogToolSpec};
 use framora_tools::manager::{
     InstallApprovalReceipt, InstallPreview, InstalledToolRecord, ToolManager,
@@ -22,10 +39,13 @@ pub struct AppState {
     pub projects_dir: PathBuf,
     pub settings_path: PathBuf,
     pub log_dir: PathBuf,
+    pub resource_dir: Mutex<Option<PathBuf>>,
     pub db: Mutex<LocalDatabase>,
     pub settings: Mutex<DesktopSettings>,
     pub keychain: Box<dyn KeychainStore>,
     pub tool_manager: ToolManager,
+    pub skill_manager: SkillManager,
+    pub engine_cache: Mutex<Option<DesktopCapabilitiesReport>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -559,6 +579,355 @@ pub fn tools_read_install_log(
     }
     let raw = std::fs::read_to_string(&log_canon).map_err(|e| format!("Read log failed: {e}"))?;
     Ok(scrub_secrets(&raw))
+}
+
+#[tauri::command]
+pub async fn desktop_capabilities(
+    state: State<'_, AppState>,
+    force_probe: Option<bool>,
+) -> Result<DesktopCapabilitiesReport, String> {
+    if !force_probe.unwrap_or(false) {
+        if let Ok(guard) = state.engine_cache.lock() {
+            if let Some(ref cached) = *guard {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let installed = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "DB lock poisoned".to_string())?;
+        state.tool_manager.list_installed(&db)?
+    };
+    let res_dir = state.resource_dir.lock().ok().and_then(|g| g.clone());
+    let data_dir = state.data_dir.clone();
+    let cfg = resolve_runtime_paths_from_installed(&data_dir, res_dir.as_deref(), &installed);
+
+    let report =
+        tauri::async_runtime::spawn_blocking(move || probe_capabilities_with_cfg(&data_dir, &cfg))
+            .await
+            .map_err(|e| format!("Capabilities probe task failed: {e}"))?;
+
+    if let Ok(mut guard) = state.engine_cache.lock() {
+        *guard = Some(report.clone());
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn project_open(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ProjectOpenBundle, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    load_project_bundle(&root)
+}
+
+#[tauri::command]
+pub fn project_recover_autosave(
+    state: State<'_, AppState>,
+    project_id: String,
+    clear: Option<bool>,
+) -> Result<Option<AutosaveDraft>, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    handle_autosave_recovery(&root, clear.unwrap_or(false))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAssetRequest {
+    pub project_id: String,
+    pub source_file_path: String,
+    pub role: String,
+    pub rights_confirmed: bool,
+}
+
+#[tauri::command]
+pub fn project_import_asset(
+    state: State<'_, AppState>,
+    req: ImportAssetRequest,
+) -> Result<AssetRecord, String> {
+    let root = lookup_project_root(&state, &req.project_id)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    import_local_asset_file(
+        &root,
+        &db,
+        &req.project_id,
+        &req.source_file_path,
+        &req.role,
+        req.rights_confirmed,
+    )
+}
+
+#[tauri::command]
+pub fn project_export_zip(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<String, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    let manifest = framora_core::project::load_project(&root)?;
+    let out = export_project_to_managed_zip(&state.projects_dir, &root, &manifest)?;
+    Ok(out.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn project_import_zip(
+    state: State<'_, AppState>,
+    zip_path: String,
+) -> Result<ProjectManifest, String> {
+    let trimmed = zip_path.trim();
+    if trimmed.contains("://") {
+        return Err("DOWNLOADER_FORBIDDEN: Provide a local .framora.zip file path".to_string());
+    }
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    import_project_from_zip(&state.projects_dir, &db, std::path::Path::new(trimmed))
+}
+
+#[tauri::command]
+pub fn skills_list_curated() -> Vec<CuratedSkillSpec> {
+    curated_skills()
+}
+
+#[tauri::command]
+pub fn skills_list_installed(
+    state: State<'_, AppState>,
+) -> Result<Vec<InstalledSkillRecord>, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    state.skill_manager.list_installed_skills(&db)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tier2SkillPreviewRequest {
+    pub archive_path: String,
+    pub expected_sha256: String,
+    pub trigger_source: SkillTriggerSource,
+    #[serde(default)]
+    pub actor: Option<SkillActor>,
+    #[serde(default)]
+    pub is_update: bool,
+}
+
+#[tauri::command]
+pub fn skills_preview_tier2_install(
+    state: State<'_, AppState>,
+    req: Tier2SkillPreviewRequest,
+) -> Result<SkillInstallPreview, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    state.skill_manager.preview_tier2_install(
+        &db,
+        std::path::Path::new(req.archive_path.trim()),
+        &req.expected_sha256,
+        req.trigger_source,
+        req.actor.unwrap_or(SkillActor::HumanUser),
+        req.is_update,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tier2SkillApproveRequest {
+    pub preview_id: String,
+    pub accepted_unverified_warning: bool,
+    #[serde(default)]
+    pub actor: Option<SkillActor>,
+}
+
+#[tauri::command]
+pub fn skills_approve_tier2_install(
+    state: State<'_, AppState>,
+    req: Tier2SkillApproveRequest,
+) -> Result<SkillInstallApprovalReceipt, String> {
+    state.skill_manager.approve_tier2_install(
+        &req.preview_id,
+        req.actor.unwrap_or(SkillActor::HumanUser),
+        req.accepted_unverified_warning,
+    )
+}
+
+#[tauri::command]
+pub fn skills_execute_tier2_install(
+    state: State<'_, AppState>,
+    receipt: SkillInstallApprovalReceipt,
+) -> Result<InstalledSkillRecord, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    state.skill_manager.execute_tier2_install(&db, &receipt)
+}
+
+#[tauri::command]
+pub fn skills_revoke(
+    state: State<'_, AppState>,
+    skill_id: String,
+    reason: String,
+) -> Result<(), String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    state.skill_manager.revoke_skill(&db, &skill_id, &reason)
+}
+
+#[tauri::command]
+pub fn skills_uninstall(
+    state: State<'_, AppState>,
+    skill_id: String,
+    version: String,
+) -> Result<(), String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    state
+        .skill_manager
+        .uninstall_skill(&db, &skill_id, &version)
+}
+
+#[tauri::command]
+pub fn skills_preview_patch(
+    state: State<'_, AppState>,
+    project_id: String,
+    proposal: AiPatchProposal,
+) -> Result<PatchDryRunPreview, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    preview_patch(&root, &db, &proposal)
+}
+
+#[tauri::command]
+pub fn skills_approve_and_apply_patch(
+    state: State<'_, AppState>,
+    project_id: String,
+    submission: PatchApprovalSubmission,
+) -> Result<AppliedPatchResult, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    approve_and_apply_patch(&root, &db, &submission, false)
+}
+
+#[tauri::command]
+pub fn skills_rollback_patch(
+    state: State<'_, AppState>,
+    project_id: String,
+    target_revision_id: String,
+    actor: Option<SkillActor>,
+) -> Result<AppliedPatchResult, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    rollback_patch(
+        &root,
+        &db,
+        &target_revision_id,
+        actor.unwrap_or(SkillActor::HumanUser),
+    )
+}
+
+#[tauri::command]
+pub async fn desktop_render_project(
+    state: State<'_, AppState>,
+    req: LocalRenderRequest,
+) -> Result<LocalRenderResult, String> {
+    let root = lookup_project_root(&state, &req.project_id)?;
+    let installed = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "DB lock poisoned".to_string())?;
+        state.tool_manager.list_installed(&db)?
+    };
+    let res_dir = state.resource_dir.lock().ok().and_then(|g| g.clone());
+    let data_dir = state.data_dir.clone();
+    let cfg = resolve_runtime_paths_from_installed(&data_dir, res_dir.as_deref(), &installed);
+
+    let req_clone = req.clone();
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        render_project_local_with_cfg(&data_dir, &cfg, &root, &req_clone)
+    })
+    .await
+    .map_err(|e| format!("Render execution task failed: {e}"))??;
+
+    if let Ok(db) = state.db.lock() {
+        let _ = db.record_audit(
+            "worker",
+            "project.render",
+            &req.project_id,
+            &serde_json::json!({
+                "jobId": out.job_id,
+                "revisionId": out.revision_id,
+                "sha256": out.qa_report.sha256
+            })
+            .to_string(),
+        );
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn desktop_reverse_analyze_file(
+    state: State<'_, AppState>,
+    project_id: String,
+    local_video_path: String,
+) -> Result<ReverseAnalyzeResult, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    let (asset, installed) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "DB lock poisoned".to_string())?;
+        let asset = import_local_asset_file(
+            &root,
+            &db,
+            &project_id,
+            &local_video_path,
+            "reverse_reference",
+            true,
+        )?;
+        let installed = state.tool_manager.list_installed(&db)?;
+        (asset, installed)
+    };
+    let res_dir = state.resource_dir.lock().ok().and_then(|g| g.clone());
+    let data_dir = state.data_dir.clone();
+    let cfg = resolve_runtime_paths_from_installed(&data_dir, res_dir.as_deref(), &installed);
+
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        reverse_analyze_local_video_with_cfg(&data_dir, &cfg, &root, asset)
+    })
+    .await
+    .map_err(|e| format!("Reverse analysis task failed: {e}"))??;
+
+    if let Ok(db) = state.db.lock() {
+        let _ = db.record_audit(
+            "worker",
+            "project.reverse_analyze",
+            &project_id,
+            &serde_json::json!({ "jobId": out.job_id, "assetId": out.asset.asset_id }).to_string(),
+        );
+    }
+    Ok(out)
 }
 
 /// Strictly validates incoming `framora://` deep links before forwarding safe metadata to the UI.

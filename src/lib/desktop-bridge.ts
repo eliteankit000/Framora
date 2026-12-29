@@ -127,6 +127,177 @@ export interface DesktopProjectDiskUsage {
   totalBytes: number;
 }
 
+export interface DesktopHardwareProfile {
+  os: string;
+  arch: string;
+  logicalCpus: number;
+  totalRamMb: number;
+  recommendedThreads: number;
+  maxHeavyWorkers: number;
+  maxConcurrentGpuJobs: number;
+}
+
+export interface DesktopEngineRecord {
+  id: string;
+  displayName: string;
+  enabled: boolean;
+  status: 'ready' | 'missing' | 'sandbox_failed' | 'disabled';
+  sandboxTested: boolean;
+  version: string | null;
+  binaryPath: string | null;
+  reason: string | null;
+}
+
+export interface DesktopCapabilitiesReport {
+  hardware: DesktopHardwareProfile;
+  registry: {
+    engines: Record<string, DesktopEngineRecord>;
+  };
+}
+
+export interface DesktopAssetRecord {
+  assetId: string;
+  originalName: string;
+  sha256: string;
+  bytes: number;
+  ext: string;
+  storedRelPath: string;
+  role: string;
+  rightsConfirmed: boolean;
+  importedAt: string;
+}
+
+export interface DesktopRevisionRecord {
+  revisionId: string;
+  parentRevisionId: string | null;
+  contentHash: string;
+  summary: string;
+  approvedByActorKind: string;
+  approvedAt: string;
+  files: string[];
+  rolledBackFrom: string | null;
+}
+
+export interface DesktopProjectOpenBundle {
+  manifest: DesktopProjectSummary & { schemaVersion: number; createdAt: string };
+  currentContentHash: string;
+  timeline: Record<string, unknown>;
+  script: Record<string, unknown>;
+  assets: DesktopAssetRecord[];
+  revisions: DesktopRevisionRecord[];
+  autosaveDraft: { savedAt: string; payloadSha256: string; payload: unknown } | null;
+  latestOutputs: string[];
+}
+
+export interface CuratedSkillSpec {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  trustTier: 'tier1_curated' | 'tier2_unverified';
+  supportStatus: 'supported' | 'disabled';
+  disabledReason: string | null;
+  requiredEngines: string[];
+  defaultEngine: string;
+  category: string;
+}
+
+export interface InstalledSkillRecord {
+  skillId: string;
+  version: string;
+  trustTier: string;
+  sha256: string;
+  enabled: boolean;
+  revoked: boolean;
+  revokeReason: string | null;
+  installDir: string;
+  installedAt: string;
+}
+
+export interface TimelineSceneInput {
+  index: number;
+  durationSec: number;
+  title: string;
+  bodyText: string;
+  engineId: string;
+  bgHex?: string;
+  accentHex?: string;
+}
+
+export type PatchOperation =
+  | { op: 'set_script'; title: string; narrationText: string; segments: string[] }
+  | { op: 'set_timeline_scenes'; scenes: TimelineSceneInput[] }
+  | { op: 'set_render_profile'; width: number; height: number; fpsNum: number; fpsDen: number; engineId: string }
+  | { op: 'attach_local_asset'; assetId: string; role: string };
+
+export interface AiPatchProposal {
+  summary: string;
+  skillId: string;
+  baseRevisionId: string | null;
+  baseContentHash: string;
+  proposedBy: 'human_user' | 'ai_assistant';
+  operations: PatchOperation[];
+}
+
+export interface PatchDryRunPreview {
+  proposalSha256: string;
+  summary: string;
+  skillId: string;
+  baseRevisionId: string | null;
+  baseContentHash: string;
+  changedFiles: string[];
+  beforeTimeline: Record<string, unknown>;
+  afterTimeline: Record<string, unknown>;
+  beforeScript: Record<string, unknown>;
+  afterScript: Record<string, unknown>;
+  proposedWidth: number;
+  proposedHeight: number;
+  proposedFpsNum: number;
+  proposedFpsDen: number;
+}
+
+export interface AppliedPatchResult {
+  revision: DesktopRevisionRecord;
+  newContentHash: string;
+  proposalSha256: string;
+  backupDirName: string;
+}
+
+export interface LocalRenderResult {
+  jobId: string;
+  revisionId: string;
+  outputRelPath: string;
+  outputFullPath: string;
+  qaReport: {
+    overallPass: boolean;
+    fullDecodePass: boolean;
+    durationSec: number;
+    width: number;
+    height: number;
+    videoCodec: string;
+    audioCodec: string | null;
+    integratedLufs: number | null;
+    sha256: string;
+  };
+  usedKokoro: boolean;
+  usedBlender: boolean;
+}
+
+export interface ReverseAnalyzeResult {
+  jobId: string;
+  asset: DesktopAssetRecord;
+  visionReport: {
+    width: number;
+    height: number;
+    fps: number;
+    decodedFrames: number;
+    sceneCount: number;
+    scenes: Array<{ index: number; startSec: number; endSec: number }>;
+  };
+  transcriptReport: { text: string; wordCount: number; language: string } | null;
+  reportRelPath: string;
+}
+
 interface TauriInternals {
   invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 }
@@ -217,4 +388,55 @@ export const desktopApi = {
     invokeDesktop<void>('tools_uninstall', { toolId, version }),
   toolsReadInstallLog: (toolId: string, version: string) =>
     invokeDesktop<string>('tools_read_install_log', { toolId, version }),
+  desktopCapabilities: (forceProbe = false) =>
+    invokeDesktop<DesktopCapabilitiesReport>('desktop_capabilities', { forceProbe }),
+  projectOpen: (projectId: string) =>
+    invokeDesktop<DesktopProjectOpenBundle>('project_open', { projectId }),
+  projectRecoverAutosave: (projectId: string, clear = false) =>
+    invokeDesktop<{ savedAt: string; payloadSha256: string; payload: unknown } | null>(
+      'project_recover_autosave',
+      { projectId, clear },
+    ),
+  projectImportAsset: (req: {
+    projectId: string;
+    sourceFilePath: string;
+    role: string;
+    rightsConfirmed: boolean;
+  }) => invokeDesktop<DesktopAssetRecord>('project_import_asset', { req }),
+  projectExportZip: (projectId: string) =>
+    invokeDesktop<string>('project_export_zip', { projectId }),
+  projectImportZip: (zipPath: string) =>
+    invokeDesktop<DesktopProjectSummary>('project_import_zip', { zipPath }),
+  skillsListCurated: () => invokeDesktop<CuratedSkillSpec[]>('skills_list_curated'),
+  skillsListInstalled: () => invokeDesktop<InstalledSkillRecord[]>('skills_list_installed'),
+  skillsPreviewPatch: (projectId: string, proposal: AiPatchProposal) =>
+    invokeDesktop<PatchDryRunPreview>('skills_preview_patch', { projectId, proposal }),
+  skillsApproveAndApplyPatch: (
+    projectId: string,
+    submission: {
+      proposal: AiPatchProposal;
+      expectedProposalSha256: string;
+      actor: 'human_user';
+      approvalNonce: string;
+    },
+  ) => invokeDesktop<AppliedPatchResult>('skills_approve_and_apply_patch', { projectId, submission }),
+  skillsRollbackPatch: (projectId: string, targetRevisionId: string) =>
+    invokeDesktop<AppliedPatchResult>('skills_rollback_patch', {
+      projectId,
+      targetRevisionId,
+      actor: 'human_user',
+    }),
+  skillsRevoke: (skillId: string, reason: string) =>
+    invokeDesktop<void>('skills_revoke', { skillId, reason }),
+  desktopRenderProject: (req: {
+    projectId: string;
+    expectedContentHash: string;
+    requireVoiceover?: boolean;
+    allowHardware?: boolean;
+  }) => invokeDesktop<LocalRenderResult>('desktop_render_project', { req }),
+  desktopReverseAnalyzeFile: (projectId: string, localVideoPath: string) =>
+    invokeDesktop<ReverseAnalyzeResult>('desktop_reverse_analyze_file', {
+      projectId,
+      localVideoPath,
+    }),
 };

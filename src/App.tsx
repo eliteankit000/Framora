@@ -1,8 +1,10 @@
 import { lazy, Suspense } from 'react';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import Landing from './pages/Landing';
+import DesktopWorkspace from './pages/DesktopWorkspace';
 import { AuthSplitRoute, ForgotPassword, ResetPassword, VerifyEmail } from './pages/Auth';
 import { useAuth } from './lib/auth';
+import { isTauriDesktop } from './lib/desktop-bridge';
 import { ButtonLink, Card, EmptyState, Skeleton } from './components/ui';
 import { Icon } from './components/Icons';
 
@@ -37,9 +39,11 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 }
 
 export default function App() {
+  const desktopShell = isTauriDesktop();
   return (
     <Routes>
-      <Route path="/" element={<Landing />} />
+      <Route path="/" element={desktopShell ? <DesktopWorkspace /> : <Landing />} />
+      <Route path="/desktop" element={<DesktopWorkspace />} />
       <Route path="/code" element={<Navigate to="/legacy-ui" replace />} />
       <Route path="/classic" element={<Navigate to="/" replace />} />
       <Route element={<AuthSplitRoute />}>
