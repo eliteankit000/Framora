@@ -131,6 +131,8 @@ fn c1_engine_registry_probes_appcontainer_tools_and_disables_chromium_with_no_su
         ffmpeg_exe: None,
         ffprobe_exe: None,
         python_exe: None,
+        blender_exe: None,
+        models_dir: None,
         python_extra_dirs: vec![],
         workers_dir: cfg.workers_dir.clone(),
         schemas_dir: cfg.schemas_dir.clone(),

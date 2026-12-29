@@ -17,6 +17,11 @@ use std::path::{Path, PathBuf};
 pub const ENGINE_FFMPEG: &str = "ffmpeg";
 pub const ENGINE_FFPROBE: &str = "ffprobe";
 pub const ENGINE_PYTHON_PILLOW: &str = "python_pillow";
+pub const ENGINE_BLENDER: &str = "blender";
+pub const ENGINE_FASTER_WHISPER: &str = "faster_whisper";
+pub const ENGINE_PYSCENEDETECT: &str = "pyscenedetect";
+pub const ENGINE_OPENCV: &str = "opencv";
+pub const ENGINE_KOKORO: &str = "kokoro";
 pub const ENGINE_HYPERFRAMES: &str = "hyperframes";
 pub const ENGINE_THREEJS: &str = "threejs";
 
@@ -52,6 +57,8 @@ pub struct ToolPathsConfig {
     pub ffmpeg_exe: Option<PathBuf>,
     pub ffprobe_exe: Option<PathBuf>,
     pub python_exe: Option<PathBuf>,
+    pub blender_exe: Option<PathBuf>,
+    pub models_dir: Option<PathBuf>,
     pub python_extra_dirs: Vec<PathBuf>,
     pub workers_dir: PathBuf,
     pub schemas_dir: PathBuf,
@@ -178,6 +185,13 @@ impl ToolPathsConfig {
         if let Some(d) = env_path("FRAMORA_EVAL_PY_DIR").and_then(|p| clean_win_canon(&p)) {
             push_unique_dir(&mut python_extra_dirs, d);
         }
+        if let Some(raw_extra) = std::env::var_os("FRAMORA_PYTHON_EXTRA_DIRS") {
+            for dir in std::env::split_paths(&raw_extra) {
+                if let Some(canon) = clean_win_canon(&dir) {
+                    push_unique_dir(&mut python_extra_dirs, canon);
+                }
+            }
+        }
         if let Some(ref py) = python_exe {
             if let Some(parent) = py.parent() {
                 push_unique_dir(&mut python_extra_dirs, parent.to_path_buf());
@@ -197,11 +211,27 @@ impl ToolPathsConfig {
             }
         }
 
+        let blender_name = if cfg!(windows) {
+            "blender.exe"
+        } else {
+            "blender"
+        };
+        let blender_exe = env_path("FRAMORA_BLENDER_EXE")
+            .and_then(|p| clean_win_canon(&p))
+            .filter(|p| p.is_file())
+            .or_else(|| find_exe_on_path(blender_name));
+
+        let models_dir = env_path("FRAMORA_MODELS_DIR")
+            .and_then(|p| clean_win_canon(&p))
+            .filter(|p| p.is_dir());
+
         let clean_repo = clean_win_canon(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
         Self {
             ffmpeg_exe,
             ffprobe_exe,
             python_exe,
+            blender_exe,
+            models_dir,
             python_extra_dirs,
             workers_dir: clean_repo.join("workers"),
             schemas_dir: clean_repo.join("schemas"),
@@ -231,11 +261,15 @@ impl EngineRegistry {
         let (ffmpeg_rec, ffmpeg_license, h264_probe) =
             probe_ffmpeg(cfg, probe_scratch_root, journal_dir);
         let ffprobe_rec = probe_ffprobe(cfg, probe_scratch_root, journal_dir);
-        let py_rec = probe_python_pillow(cfg, probe_scratch_root, journal_dir);
+        let blender_rec = probe_blender(cfg, probe_scratch_root, journal_dir);
+        let py_records = probe_python_engines(cfg, probe_scratch_root, journal_dir);
 
         engines.insert(ENGINE_FFMPEG.to_string(), ffmpeg_rec);
         engines.insert(ENGINE_FFPROBE.to_string(), ffprobe_rec);
-        engines.insert(ENGINE_PYTHON_PILLOW.to_string(), py_rec);
+        engines.insert(ENGINE_BLENDER.to_string(), blender_rec);
+        for rec in py_records {
+            engines.insert(rec.id.clone(), rec);
+        }
         engines.insert(
             ENGINE_HYPERFRAMES.to_string(),
             disabled_chromium_record(ENGINE_HYPERFRAMES, "HyperFrames HTML/Chromium Engine"),
@@ -299,12 +333,58 @@ impl EngineRegistry {
         let mut policy = SandboxPolicy::for_tool(id, scratch_dir);
         policy.output_dir = output_dir;
         policy.readonly_input_dirs = readonly_inputs;
-        policy.readonly_tool_dirs = rec.readonly_tool_dirs.clone();
+        let mut tool_dirs = rec.readonly_tool_dirs.clone();
+        // Blender worker launches blender.exe through Python inside AppContainerZeroCap.
+        if id == ENGINE_BLENDER {
+            if let Ok(py) = self.require_ready(ENGINE_PYTHON_PILLOW) {
+                for dir in &py.readonly_tool_dirs {
+                    push_unique_dir(&mut tool_dirs, dir.clone());
+                }
+            }
+        }
+        policy.readonly_tool_dirs = tool_dirs;
         policy.acl_journal_dir = acl_journal_dir;
         policy.tier = SandboxTier::AppContainerZeroCap;
         policy.allow_network = false;
         policy.validate()?;
         Ok(policy)
+    }
+
+    /// Constructs a validated `AppContainerZeroCap` `SandboxPolicy` and `PATH` entries for
+    /// running `workers/blender-worker/blender_worker.py` (requires Python + Blender).
+    /// Fails closed if either engine is missing or failed `AppContainerZeroCap`.
+    pub fn build_blender_worker_policy(
+        &self,
+        scratch_dir: PathBuf,
+        output_dir: Option<PathBuf>,
+        readonly_inputs: Vec<PathBuf>,
+        acl_journal_dir: Option<PathBuf>,
+    ) -> Result<(SandboxPolicy, Vec<PathBuf>), String> {
+        let blender = self.require_ready(ENGINE_BLENDER)?;
+        let py = self.require_ready(ENGINE_PYTHON_PILLOW)?;
+
+        let mut tool_dirs = Vec::new();
+        for dir in blender
+            .readonly_tool_dirs
+            .iter()
+            .chain(py.readonly_tool_dirs.iter())
+        {
+            push_unique_dir(&mut tool_dirs, dir.clone());
+        }
+        let mut path_entries = Vec::new();
+        for dir in blender.path_entries.iter().chain(py.path_entries.iter()) {
+            push_unique_dir(&mut path_entries, dir.clone());
+        }
+
+        let mut policy = SandboxPolicy::for_tool(ENGINE_BLENDER, scratch_dir);
+        policy.output_dir = output_dir;
+        policy.readonly_input_dirs = readonly_inputs;
+        policy.readonly_tool_dirs = tool_dirs;
+        policy.acl_journal_dir = acl_journal_dir;
+        policy.tier = SandboxTier::AppContainerZeroCap;
+        policy.allow_network = false;
+        policy.validate()?;
+        Ok((policy, path_entries))
     }
 
     /// Constructs a validated `AppContainerZeroCap` `SandboxPolicy` and `PATH` entries for
@@ -706,20 +786,19 @@ fn probe_ffprobe(
     }
 }
 
-fn probe_python_pillow(
+fn probe_blender(
     cfg: &ToolPathsConfig,
     scratch_root: &Path,
     journal_dir: Option<&Path>,
 ) -> EngineRecord {
-    let legacy_script = cfg
+    let worker_script = cfg
         .workers_dir
-        .join("legacy-worker")
-        .join("legacy_worker.py");
-    let render_shots_py = cfg.server_py_dir.join("render_shots.py");
-    let Some(ref py_exe) = cfg.python_exe else {
+        .join("blender-worker")
+        .join("blender_worker.py");
+    let Some(ref exe) = cfg.blender_exe else {
         return EngineRecord {
-            id: ENGINE_PYTHON_PILLOW.to_string(),
-            display_name: "Python + Pillow Card Renderer".to_string(),
+            id: ENGINE_BLENDER.to_string(),
+            display_name: "Blender 3D Engine".to_string(),
             tier: SandboxTier::AppContainerZeroCap,
             enabled: true,
             status: EngineStatus::Missing,
@@ -730,33 +809,189 @@ fn probe_python_pillow(
             readonly_tool_dirs: Vec::new(),
             path_entries: Vec::new(),
             reason: Some(
-                "python executable not found (set FRAMORA_PYTHON_EXE or install Python 3)"
+                "blender executable not found (set FRAMORA_BLENDER_EXE or install Blender)"
                     .to_string(),
             ),
             details: BTreeMap::new(),
         };
     };
-    if !legacy_script.is_file() || !render_shots_py.is_file() {
+    if !worker_script.is_file() {
         return EngineRecord {
-            id: ENGINE_PYTHON_PILLOW.to_string(),
-            display_name: "Python + Pillow Card Renderer".to_string(),
+            id: ENGINE_BLENDER.to_string(),
+            display_name: "Blender 3D Engine".to_string(),
             tier: SandboxTier::AppContainerZeroCap,
             enabled: true,
             status: EngineStatus::Missing,
             sandbox_tested: false,
             version: None,
-            binary_path: Some(py_exe.clone()),
-            binary_sha256: sha256_file_hex(py_exe),
+            binary_path: Some(exe.clone()),
+            binary_sha256: sha256_file_hex(exe),
             readonly_tool_dirs: Vec::new(),
             path_entries: Vec::new(),
             reason: Some(format!(
-                "Worker script missing: {} or {}",
-                legacy_script.display(),
-                render_shots_py.display()
+                "Worker script missing: {}",
+                worker_script.display()
             )),
             details: BTreeMap::new(),
         };
     }
+
+    let mut tool_dirs = Vec::new();
+    let mut path_entries = Vec::new();
+    if let Some(parent) = exe.parent() {
+        push_unique_dir(&mut tool_dirs, parent.to_path_buf());
+        push_unique_dir(&mut path_entries, parent.to_path_buf());
+    }
+    push_unique_dir(&mut tool_dirs, cfg.workers_dir.clone());
+    if cfg.schemas_dir.is_dir() {
+        push_unique_dir(&mut tool_dirs, cfg.schemas_dir.clone());
+    }
+
+    let sha = sha256_file_hex(exe);
+    let mut pol = SandboxPolicy::for_tool(ENGINE_BLENDER, scratch_root.join("c1_blender_ver"));
+    pol.tier = SandboxTier::AppContainerZeroCap;
+    pol.allow_network = false;
+    pol.readonly_tool_dirs = tool_dirs.clone();
+    pol.acl_journal_dir = journal_dir.map(Path::to_path_buf);
+    pol.timeout_ms = 30_000;
+
+    let args = vec![
+        "--background".to_string(),
+        "--factory-startup".to_string(),
+        "--disable-autoexec".to_string(),
+        "--version".to_string(),
+    ];
+    let mut details = BTreeMap::new();
+    details.insert("license".to_string(), serde_json::json!("GPL-3.0-or-later"));
+
+    match run_simple_sandbox_command(exe, &args, &pol, &path_entries, None) {
+        Ok(o) if o.exit_code == Some(0) && !o.timed_out => {
+            let ver = o
+                .stdout
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string());
+            EngineRecord {
+                id: ENGINE_BLENDER.to_string(),
+                display_name: "Blender 3D Engine".to_string(),
+                tier: SandboxTier::AppContainerZeroCap,
+                enabled: true,
+                status: EngineStatus::Ready,
+                sandbox_tested: true,
+                version: ver,
+                binary_path: Some(exe.clone()),
+                binary_sha256: sha,
+                readonly_tool_dirs: tool_dirs,
+                path_entries,
+                reason: None,
+                details,
+            }
+        }
+        Ok(o) => EngineRecord {
+            id: ENGINE_BLENDER.to_string(),
+            display_name: "Blender 3D Engine".to_string(),
+            tier: SandboxTier::AppContainerZeroCap,
+            enabled: false,
+            status: EngineStatus::SandboxFailed,
+            sandbox_tested: true,
+            version: None,
+            binary_path: Some(exe.clone()),
+            binary_sha256: sha,
+            readonly_tool_dirs: tool_dirs,
+            path_entries,
+            reason: Some(format!(
+                "ADR-001 Amendment 1 §2: blender failed inside AppContainerZeroCap (exit={:?}, timed_out={}): {}",
+                o.exit_code,
+                o.timed_out,
+                o.stderr.trim()
+            )),
+            details,
+        },
+        Err(e) => EngineRecord {
+            id: ENGINE_BLENDER.to_string(),
+            display_name: "Blender 3D Engine".to_string(),
+            tier: SandboxTier::AppContainerZeroCap,
+            enabled: false,
+            status: EngineStatus::SandboxFailed,
+            sandbox_tested: true,
+            version: None,
+            binary_path: Some(exe.clone()),
+            binary_sha256: sha,
+            readonly_tool_dirs: tool_dirs,
+            path_entries,
+            reason: Some(format!(
+                "ADR-001 Amendment 1 §2: blender AppContainerZeroCap spawn failed: {e}"
+            )),
+            details,
+        },
+    }
+}
+
+fn probe_python_engines(
+    cfg: &ToolPathsConfig,
+    scratch_root: &Path,
+    journal_dir: Option<&Path>,
+) -> Vec<EngineRecord> {
+    let specs: &[(&str, &str, &str, &str)] = &[
+        (
+            ENGINE_PYTHON_PILLOW,
+            "Python + Pillow Card Renderer",
+            "pillow",
+            "MIT-CMU (Pillow)",
+        ),
+        (
+            ENGINE_FASTER_WHISPER,
+            "Faster-Whisper Offline STT",
+            "faster_whisper",
+            "MIT (faster-whisper + ctranslate2)",
+        ),
+        (
+            ENGINE_PYSCENEDETECT,
+            "PySceneDetect Shot Analyzer",
+            "pyscenedetect",
+            "BSD-3-Clause (scenedetect)",
+        ),
+        (
+            ENGINE_OPENCV,
+            "OpenCV Video Analyzer",
+            "opencv",
+            "Apache-2.0 (opencv-python-headless)",
+        ),
+        (
+            ENGINE_KOKORO,
+            "Kokoro ONNX Local TTS",
+            "kokoro",
+            "MIT/Apache-2.0 (kokoro-onnx/onnxruntime); GPL-3.0 G2P dependency (phonemizer-fork/espeakng-loader)",
+        ),
+    ];
+
+    let Some(ref py_exe) = cfg.python_exe else {
+        return specs
+            .iter()
+            .map(|(id, name, _, lic)| {
+                let mut details = BTreeMap::new();
+                details.insert("license".to_string(), serde_json::json!(lic));
+                EngineRecord {
+                    id: (*id).to_string(),
+                    display_name: (*name).to_string(),
+                    tier: SandboxTier::AppContainerZeroCap,
+                    enabled: true,
+                    status: EngineStatus::Missing,
+                    sandbox_tested: false,
+                    version: None,
+                    binary_path: None,
+                    binary_sha256: None,
+                    readonly_tool_dirs: Vec::new(),
+                    path_entries: Vec::new(),
+                    reason: Some(
+                        "python executable not found (set FRAMORA_PYTHON_EXE or install Python 3)"
+                            .to_string(),
+                    ),
+                    details,
+                }
+            })
+            .collect();
+    };
 
     let mut tool_dirs = cfg.python_extra_dirs.clone();
     let mut path_entries = Vec::new();
@@ -776,80 +1011,236 @@ fn probe_python_pillow(
         }
     }
 
+    let dirs_for_engine = |id: &str| -> Vec<PathBuf> {
+        let mut dirs = tool_dirs.clone();
+        if matches!(id, ENGINE_FASTER_WHISPER | ENGINE_KOKORO) {
+            if let Some(ref mdir) = cfg.models_dir {
+                push_unique_dir(&mut dirs, mdir.clone());
+            }
+        }
+        dirs
+    };
+
     let sha = sha256_file_hex(py_exe);
-    let sc = scratch_root.join("c1_py_pillow");
-    let pol = base_probe_policy("python", sc, journal_dir, tool_dirs.clone());
-    let probe_code = "import json, sys, PIL, PIL.Image, PIL.ImageDraw, PIL.ImageFont; print(json.dumps({'python': '.'.join(map(str, sys.version_info[:3])), 'pillow': PIL.__version__}))";
-    match run_simple_sandbox_command(
+    let sc = scratch_root.join("c1_py_suite");
+    let mut pol = base_probe_policy("python", sc, journal_dir, tool_dirs.clone());
+    pol.timeout_ms = 25_000;
+
+    let extra_strs: Vec<String> = cfg
+        .python_extra_dirs
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    let extra_json = serde_json::to_string(&extra_strs).unwrap_or_else(|_| "[]".to_string());
+
+    let probe_code = r#"
+import importlib, json, sys
+for p in json.loads(sys.argv[1]):
+    if p not in sys.path:
+        sys.path.append(p)
+res = {"python": ".".join(map(str, sys.version_info[:3])), "mods": {}}
+def chk(name, fn):
+    try:
+        res["mods"][name] = {"ok": True, "ver": fn()}
+    except Exception as exc:
+        res["mods"][name] = {"ok": False, "err": str(exc)[:240]}
+chk("pillow", lambda: importlib.import_module("PIL").__version__)
+chk("faster_whisper", lambda: importlib.import_module("faster_whisper").__version__)
+chk("pyscenedetect", lambda: importlib.import_module("scenedetect").__version__)
+chk("opencv", lambda: importlib.import_module("cv2").__version__)
+def chk_ko():
+    importlib.import_module("kokoro_onnx")
+    ort = importlib.import_module("onnxruntime")
+    return f"kokoro-onnx + onnxruntime {ort.__version__}"
+chk("kokoro", chk_ko)
+print(json.dumps(res))
+"#;
+
+    let probe_res = run_simple_sandbox_command(
         py_exe,
-        &["-c".to_string(), probe_code.to_string()],
+        &["-c".to_string(), probe_code.to_string(), extra_json],
         &pol,
         &path_entries,
         None,
-    ) {
+    );
+
+    let script_ok = |id: &str| -> Result<(), String> {
+        match id {
+            ENGINE_PYTHON_PILLOW => {
+                let a = cfg
+                    .workers_dir
+                    .join("legacy-worker")
+                    .join("legacy_worker.py");
+                let b = cfg.server_py_dir.join("render_shots.py");
+                if a.is_file() && b.is_file() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Worker script missing: {} or {}",
+                        a.display(),
+                        b.display()
+                    ))
+                }
+            }
+            ENGINE_FASTER_WHISPER | ENGINE_KOKORO => {
+                let a = cfg.workers_dir.join("audio-worker").join("audio_worker.py");
+                if a.is_file() {
+                    Ok(())
+                } else {
+                    Err(format!("Worker script missing: {}", a.display()))
+                }
+            }
+            ENGINE_PYSCENEDETECT | ENGINE_OPENCV => {
+                let a = cfg
+                    .workers_dir
+                    .join("vision-worker")
+                    .join("vision_worker.py");
+                if a.is_file() {
+                    Ok(())
+                } else {
+                    Err(format!("Worker script missing: {}", a.display()))
+                }
+            }
+            _ => Ok(()),
+        }
+    };
+
+    match probe_res {
         Ok(o) if o.exit_code == Some(0) && !o.timed_out => {
             let parsed: Option<serde_json::Value> = serde_json::from_str(o.stdout.trim()).ok();
-            let ver = parsed.as_ref().and_then(|v| {
-                Some(format!(
-                    "Python {} + Pillow {}",
-                    v.get("python")?.as_str()?,
-                    v.get("pillow")?.as_str()?
-                ))
-            });
-            let mut details = BTreeMap::new();
-            if let Some(v) = parsed {
-                details.insert("capabilities".to_string(), v);
-            }
-            EngineRecord {
-                id: ENGINE_PYTHON_PILLOW.to_string(),
-                display_name: "Python + Pillow Card Renderer".to_string(),
-                tier: SandboxTier::AppContainerZeroCap,
-                enabled: true,
-                status: EngineStatus::Ready,
-                sandbox_tested: true,
-                version: ver,
-                binary_path: Some(py_exe.clone()),
-                binary_sha256: sha,
-                readonly_tool_dirs: tool_dirs,
-                path_entries,
-                reason: None,
-                details,
-            }
+            let py_ver = parsed
+                .as_ref()
+                .and_then(|v| v.get("python"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("3")
+                .to_string();
+
+            specs
+                .iter()
+                .map(|(id, name, mod_key, lic)| {
+                    let mut details = BTreeMap::new();
+                    details.insert("license".to_string(), serde_json::json!(lic));
+                    if let Err(missing_msg) = script_ok(id) {
+                        return EngineRecord {
+                            id: (*id).to_string(),
+                            display_name: (*name).to_string(),
+                            tier: SandboxTier::AppContainerZeroCap,
+                            enabled: true,
+                            status: EngineStatus::Missing,
+                            sandbox_tested: true,
+                            version: None,
+                            binary_path: Some(py_exe.clone()),
+                            binary_sha256: sha.clone(),
+                            readonly_tool_dirs: tool_dirs.clone(),
+                            path_entries: path_entries.clone(),
+                            reason: Some(missing_msg),
+                            details,
+                        };
+                    }
+                    let mod_info = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("mods"))
+                        .and_then(|m| m.get(*mod_key));
+                    let is_ok = mod_info
+                        .and_then(|m| m.get("ok"))
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    if is_ok {
+                        let mver = mod_info
+                            .and_then(|m| m.get("ver"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("ok");
+                        details.insert(
+                            "capabilities".to_string(),
+                            serde_json::json!({ "python": py_ver, "package": mver }),
+                        );
+                        EngineRecord {
+                            id: (*id).to_string(),
+                            display_name: (*name).to_string(),
+                            tier: SandboxTier::AppContainerZeroCap,
+                            enabled: true,
+                            status: EngineStatus::Ready,
+                            sandbox_tested: true,
+                            version: Some(format!("Python {py_ver} + {mod_key} {mver}")),
+                            binary_path: Some(py_exe.clone()),
+                            binary_sha256: sha.clone(),
+                            readonly_tool_dirs: dirs_for_engine(id),
+                            path_entries: path_entries.clone(),
+                            reason: None,
+                            details,
+                        }
+                    } else {
+                        let err_msg = mod_info
+                            .and_then(|m| m.get("err"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Python package import failed inside AppContainerZeroCap");
+                        EngineRecord {
+                            id: (*id).to_string(),
+                            display_name: (*name).to_string(),
+                            tier: SandboxTier::AppContainerZeroCap,
+                            enabled: true,
+                            status: EngineStatus::Missing,
+                            sandbox_tested: true,
+                            version: None,
+                            binary_path: Some(py_exe.clone()),
+                            binary_sha256: sha.clone(),
+                            readonly_tool_dirs: tool_dirs.clone(),
+                            path_entries: path_entries.clone(),
+                            reason: Some(format!("{mod_key} missing: {err_msg}")),
+                            details,
+                        }
+                    }
+                })
+                .collect()
         }
-        Ok(o) => EngineRecord {
-            id: ENGINE_PYTHON_PILLOW.to_string(),
-            display_name: "Python + Pillow Card Renderer".to_string(),
-            tier: SandboxTier::AppContainerZeroCap,
-            enabled: true,
-            status: EngineStatus::SandboxFailed,
-            sandbox_tested: true,
-            version: None,
-            binary_path: Some(py_exe.clone()),
-            binary_sha256: sha,
-            readonly_tool_dirs: tool_dirs,
-            path_entries,
-            reason: Some(format!(
-                "Python+Pillow probe failed inside AppContainer (exit={:?}): {}",
-                o.exit_code,
-                o.stderr.trim()
-            )),
-            details: BTreeMap::new(),
-        },
-        Err(e) => EngineRecord {
-            id: ENGINE_PYTHON_PILLOW.to_string(),
-            display_name: "Python + Pillow Card Renderer".to_string(),
-            tier: SandboxTier::AppContainerZeroCap,
-            enabled: true,
-            status: EngineStatus::SandboxFailed,
-            sandbox_tested: true,
-            version: None,
-            binary_path: Some(py_exe.clone()),
-            binary_sha256: sha,
-            readonly_tool_dirs: tool_dirs,
-            path_entries,
-            reason: Some(format!("Python+Pillow AppContainer spawn failed: {e}")),
-            details: BTreeMap::new(),
-        },
+        Ok(o) => specs
+            .iter()
+            .map(|(id, name, _, lic)| {
+                let mut details = BTreeMap::new();
+                details.insert("license".to_string(), serde_json::json!(lic));
+                EngineRecord {
+                    id: (*id).to_string(),
+                    display_name: (*name).to_string(),
+                    tier: SandboxTier::AppContainerZeroCap,
+                    enabled: true,
+                    status: EngineStatus::SandboxFailed,
+                    sandbox_tested: true,
+                    version: None,
+                    binary_path: Some(py_exe.clone()),
+                    binary_sha256: sha.clone(),
+                    readonly_tool_dirs: tool_dirs.clone(),
+                    path_entries: path_entries.clone(),
+                    reason: Some(format!(
+                        "Python suite probe failed inside AppContainer (exit={:?}): {}",
+                        o.exit_code,
+                        o.stderr.trim()
+                    )),
+                    details,
+                }
+            })
+            .collect(),
+        Err(e) => specs
+            .iter()
+            .map(|(id, name, _, lic)| {
+                let mut details = BTreeMap::new();
+                details.insert("license".to_string(), serde_json::json!(lic));
+                EngineRecord {
+                    id: (*id).to_string(),
+                    display_name: (*name).to_string(),
+                    tier: SandboxTier::AppContainerZeroCap,
+                    enabled: true,
+                    status: EngineStatus::SandboxFailed,
+                    sandbox_tested: true,
+                    version: None,
+                    binary_path: Some(py_exe.clone()),
+                    binary_sha256: sha.clone(),
+                    readonly_tool_dirs: tool_dirs.clone(),
+                    path_entries: path_entries.clone(),
+                    reason: Some(format!("Python AppContainer spawn failed: {e}")),
+                    details,
+                }
+            })
+            .collect(),
     }
 }
 
@@ -864,6 +1255,8 @@ mod tests {
             ffmpeg_exe: None,
             ffprobe_exe: None,
             python_exe: None,
+            blender_exe: None,
+            models_dir: None,
             python_extra_dirs: Vec::new(),
             workers_dir: tmp.path().join("workers"),
             schemas_dir: tmp.path().join("schemas"),
@@ -871,11 +1264,19 @@ mod tests {
         };
         let reg = EngineRegistry::detect_and_probe(&cfg, tmp.path(), None);
 
-        let err_ff = reg.require_ready(ENGINE_FFMPEG).unwrap_err();
-        assert!(err_ff.starts_with("ENGINE_MISSING"), "{err_ff}");
-
-        let err_py = reg.require_ready(ENGINE_PYTHON_PILLOW).unwrap_err();
-        assert!(err_py.starts_with("ENGINE_MISSING"), "{err_py}");
+        for id in [
+            ENGINE_FFMPEG,
+            ENGINE_FFPROBE,
+            ENGINE_PYTHON_PILLOW,
+            ENGINE_BLENDER,
+            ENGINE_FASTER_WHISPER,
+            ENGINE_PYSCENEDETECT,
+            ENGINE_OPENCV,
+            ENGINE_KOKORO,
+        ] {
+            let err = reg.require_ready(id).unwrap_err();
+            assert!(err.starts_with("ENGINE_MISSING"), "{id} -> {err}");
+        }
 
         let err_hf = reg.require_ready(ENGINE_HYPERFRAMES).unwrap_err();
         assert!(

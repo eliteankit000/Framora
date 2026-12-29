@@ -331,7 +331,7 @@ def main() -> None:
                     "-f", "lavfi",
                     "-i", f"sine=frequency=440:sample_rate={profile['audioSampleRate']}:duration={expected_dur:.3f}",
                 ]
-            af = f"loudnorm=I={profile['targetLufs']}:TP={profile['maxTruePeakDbtp']}:LRA=11,aresample={profile['audioSampleRate']}"
+            af = f"loudnorm=I={profile['targetLufs']}:TP={profile['maxTruePeakDbtp']}:LRA=11,apad=whole_dur={expected_dur:.3f},aresample={profile['audioSampleRate']}"
             cmd = [
                 ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-framerate", f"{src_fps:.3f}",
@@ -378,7 +378,7 @@ def main() -> None:
                     "-i", f"sine=frequency=440:sample_rate={profile['audioSampleRate']}:duration={expected_dur:.3f}",
                 ]
 
-            af = f"loudnorm=I={profile['targetLufs']}:TP={profile['maxTruePeakDbtp']}:LRA=11,aresample={profile['audioSampleRate']}"
+            af = f"loudnorm=I={profile['targetLufs']}:TP={profile['maxTruePeakDbtp']}:LRA=11,apad=whole_dur={expected_dur:.3f},aresample={profile['audioSampleRate']}"
             cmd = [
                 ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", str(concat_path),
