@@ -75,12 +75,18 @@ jobs:
       - run: npx tsx --test tests/desktop-schemas.test.ts
 
       - name: Rust workspace unit tests & lint
+        shell: pwsh
         run: |
           cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --workspace --lib --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p framora-core --test persistence_hardening
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p framora-skills --test m5_m6_skills_and_patches
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build unsigned Windows NSIS installer (per-user, no admin)
         run: npx @tauri-apps/cli@2.13.1 build --bundles nsis

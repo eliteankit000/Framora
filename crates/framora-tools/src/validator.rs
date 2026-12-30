@@ -354,6 +354,22 @@ pub fn parse_and_rewrite_command_install(
     allowed_test_fixture_dir: Option<&Path>,
 ) -> Result<RewrittenCommand, String> {
     ensure_non_elevated()?;
+    parse_and_rewrite_command_install_unchecked(
+        raw_command,
+        python_exe,
+        staging_cache_dir,
+        install_dir,
+        allowed_test_fixture_dir,
+    )
+}
+
+fn parse_and_rewrite_command_install_unchecked(
+    raw_command: &str,
+    python_exe: &Path,
+    staging_cache_dir: &Path,
+    install_dir: &Path,
+    allowed_test_fixture_dir: Option<&Path>,
+) -> Result<RewrittenCommand, String> {
     let tokens = tokenize_no_shell(raw_command)?;
     check_no_elevation_or_escape_tokens(&tokens)?;
 
@@ -494,7 +510,8 @@ mod tests {
             "pip install file:///C:/Windows/System32/bad",
         ] {
             let err =
-                parse_and_rewrite_command_install(bad_cmd, py, &cache, &target, None).unwrap_err();
+                parse_and_rewrite_command_install_unchecked(bad_cmd, py, &cache, &target, None)
+                    .unwrap_err();
             assert!(!err.is_empty(), "Expected block for {bad_cmd}");
         }
 
@@ -506,7 +523,7 @@ mod tests {
         assert!(validate_download_url(&outside_uri, Some(&fix_dir)).is_err());
         assert!(validate_download_url("http://example.com/evil.zip", Some(&fix_dir)).is_err());
 
-        let ok = parse_and_rewrite_command_install(
+        let ok_pure = parse_and_rewrite_command_install_unchecked(
             "pip install opencv-python-headless==5.1.0.95",
             py,
             &cache,
@@ -514,10 +531,26 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(ok.tool_id, "cmd-opencv");
-        assert!(ok.display_command.contains("--target"));
-        assert!(ok
+        assert_eq!(ok_pure.tool_id, "cmd-opencv");
+        assert!(ok_pure.display_command.contains("--target"));
+        assert!(ok_pure
             .display_command
             .contains("opencv-python-headless==5.1.0.95"));
+
+        // Verify live OS elevation guard (blocks elevated CI runneradmin, permits standard user)
+        let gated_res = parse_and_rewrite_command_install(
+            "pip install opencv-python-headless==5.1.0.95",
+            py,
+            &cache,
+            &target,
+            None,
+        );
+        if framora_sandbox::current_process_is_elevated() {
+            let err = gated_res.unwrap_err();
+            assert!(err.contains("ADMIN_ELEVATION_FORBIDDEN"), "{err}");
+        } else {
+            let ok = gated_res.unwrap();
+            assert_eq!(ok.tool_id, "cmd-opencv");
+        }
     }
 }
