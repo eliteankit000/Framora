@@ -72,6 +72,7 @@ jobs:
       - run: npm run design:check
       - run: npm run typecheck
       - run: npm run build
+      - run: npm run test:security
       - run: npx tsx --test tests/desktop-schemas.test.ts
 
       - name: Rust workspace unit tests & lint
@@ -103,10 +104,17 @@ jobs:
             Write-Host "NSIS_ARTIFACT name=$($f.Name) bytes=$($f.Length) sha256=$h path=$($f.FullName)"
           }
           $nsisScripts = @(Get-ChildItem -Path 'target', 'src-tauri/target' -Recurse -Filter 'installer.nsi' -ErrorAction SilentlyContinue)
+          if ($nsisScripts.Count -eq 0) {
+            throw 'Expected generated installer.nsi not found under target/'
+          }
           foreach ($s in $nsisScripts) {
             $txt = Get-Content $s.FullName -Raw
-            if ($txt -notmatch 'QuietUninstallString' -or $txt -notmatch 'FRAMORA Studio') {
-              throw "Generated NSIS script missing expected HKCU QuietUninstallString or publisher in $($s.FullName)"
+            if ($txt -notmatch 'FRAMORA Studio' -or $txt -notmatch '!include\s+"[^"]*hooks\.nsh"' -or $txt -notmatch 'NSIS_HOOK_POSTINSTALL' -or $txt -notmatch 'NSIS_HOOK_POSTUNINSTALL') {
+              throw "Generated NSIS script missing expected FRAMORA Studio publisher or hooks.nsh macros in $($s.FullName)"
+            }
+            $hooksTxt = Get-Content 'src-tauri/windows/hooks.nsh' -Raw
+            if ($hooksTxt -notmatch 'QuietUninstallString') {
+              throw 'src-tauri/windows/hooks.nsh missing QuietUninstallString registration'
             }
             Write-Host "NSIS_SCRIPT_VERIFIED path=$($s.FullName)"
           }
