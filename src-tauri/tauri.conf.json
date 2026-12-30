@@ -39,6 +39,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "FRAMORA Studio",
     "resources": {
       "../workers/audio-worker/audio_worker.py": "workers/audio-worker/audio_worker.py",
       "../workers/blender-worker/blender_worker.py": "workers/blender-worker/blender_worker.py",
@@ -77,7 +78,8 @@
       "nsis": {
         "installMode": "currentUser",
         "installerIcon": "icons/icon.ico",
-        "languages": ["English"]
+        "languages": ["English"],
+        "installerHooks": "windows/hooks.nsh"
       }
     }
   }

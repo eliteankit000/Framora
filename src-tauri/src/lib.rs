@@ -3,55 +3,88 @@ pub mod desktop_runtime;
 pub mod keychain;
 pub mod logging;
 pub mod settings;
+pub mod startup;
+pub mod storage_paths;
 
 use commands::{parse_safe_deep_link, AppState};
-use directories::ProjectDirs;
 use framora_core::db::LocalDatabase;
 use framora_skills::manager::SkillManager;
-use framora_supervisor::registry::ToolPathsConfig;
 use framora_tools::manager::{ToolManager, ToolManagerConfig};
 use keychain::OsKeychainStore;
 use logging::init_logging;
 use settings::load_settings;
-use std::sync::Mutex;
+use startup::StartupTracker;
+use std::sync::{Arc, Mutex};
+use storage_paths::{migrate_legacy_data_if_needed, MigrationStatus, RuntimePaths};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+    webview::PageLoadEvent,
     Emitter, Manager,
 };
 
 pub fn run() {
-    let proj_dirs = ProjectDirs::from("app", "framora", "FRAMORA")
-        .expect("Could not resolve OS application data directory");
-    let data_dir = proj_dirs.data_local_dir().to_path_buf();
-    let projects_dir = data_dir.join("projects");
-    let log_dir = data_dir.join("logs");
-    let settings_path = data_dir.join("settings.json");
-    let db_path = data_dir.join("framora_local.sqlite");
+    let paths = RuntimePaths::resolve_system();
+    let cold_webview_profile = !paths.app_root.join("EBWebView").exists();
+    let startup = Arc::new(StartupTracker::new(cold_webview_profile));
 
-    let _ = init_logging(&log_dir);
-    let local_db =
-        LocalDatabase::open(&db_path).expect("Could not initialize local SQLite database");
-    let initial_settings = load_settings(&settings_path);
+    let migration_result = migrate_legacy_data_if_needed(&paths);
+    startup.mark_migration_done();
+
+    let _ = init_logging(&paths.log_dir);
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
+        app_root_dir = storage_paths::APP_IDENTIFIER_DIR,
+        cold_webview_profile,
         "FRAMORA desktop starting"
     );
 
-    let tools_root = std::env::var_os("FRAMORA_TOOLS_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("tools"));
-    let discovered = ToolPathsConfig::discover_from_env_and_path(&data_dir);
-    let tool_manager = ToolManager::new(ToolManagerConfig::new(tools_root, discovered.python_exe));
-    let skill_manager = SkillManager::new(data_dir.join("skills"));
+    match &migration_result {
+        Ok(outcome) => match outcome.status {
+            MigrationStatus::Migrated => tracing::info!(
+                copied_files = outcome.copied_files,
+                migrated_projects = outcome.migrated_projects,
+                migrated_tools = outcome.migrated_tools,
+                integrity_ok = outcome.integrity_ok,
+                cleaned_interrupted = outcome.cleaned_interrupted_staging,
+                has_backup = outcome.backup_dir.is_some(),
+                "migrated legacy runtime data directory safely"
+            ),
+            MigrationStatus::SkippedConflict => tracing::warn!(
+                cleaned_interrupted = outcome.cleaned_interrupted_staging,
+                "legacy and target data directories both contain data; kept target untouched"
+            ),
+            MigrationStatus::AlreadyMigrated | MigrationStatus::NotNeeded => {
+                if outcome.cleaned_interrupted_staging > 0 {
+                    tracing::warn!(
+                        cleaned_interrupted = outcome.cleaned_interrupted_staging,
+                        "cleaned interrupted legacy migration staging directories"
+                    );
+                }
+            }
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "legacy data migration failed safely without overwriting target");
+            panic!("Legacy data migration aborted to protect user files: {err}");
+        }
+    }
+
+    let local_db =
+        LocalDatabase::open(&paths.db_path).expect("Could not initialize local SQLite database");
+    startup.mark_db_ready();
+    let initial_settings = load_settings(&paths.settings_path);
+
+    let tool_manager = ToolManager::new(
+        ToolManagerConfig::new(paths.tools_dir, None).with_lazy_python_discovery(),
+    );
+    let skill_manager = SkillManager::new(paths.skills_dir);
 
     let app_state = AppState {
-        data_dir,
-        projects_dir,
-        settings_path,
-        log_dir,
+        data_dir: paths.data_dir,
+        projects_dir: paths.projects_dir,
+        settings_path: paths.settings_path,
+        log_dir: paths.log_dir,
         resource_dir: Mutex::new(None),
         db: Mutex::new(local_db),
         settings: Mutex::new(initial_settings),
@@ -59,7 +92,9 @@ pub fn run() {
         tool_manager,
         skill_manager,
         engine_cache: Mutex::new(None),
+        startup: Arc::clone(&startup),
     };
+    startup.mark_backend_ready();
 
     tauri::Builder::default()
         // single-instance MUST be registered first so secondary launches forward deep links cleanly
@@ -78,8 +113,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(|app| {
+            let state = app.state::<AppState>();
+            state.startup.mark_setup_enter();
             if let Ok(res_dir) = app.path().resource_dir() {
-                let state = app.state::<AppState>();
                 let _ = state
                     .resource_dir
                     .lock()
@@ -114,8 +150,38 @@ pub fn run() {
                 }
             });
 
-            tracing::info!("FRAMORA desktop shell initialized");
+            let setup_state = app.state::<AppState>();
+            setup_state.startup.mark_shell_initialized();
+            let snap = setup_state.startup.snapshot();
+            tracing::info!(
+                cold_webview_profile = snap.cold_webview_profile,
+                migration_done_ms = snap.migration_done_ms,
+                db_ready_ms = snap.db_ready_ms,
+                backend_ready_ms = snap.backend_ready_ms,
+                setup_enter_ms = snap.setup_enter_ms,
+                shell_initialized_ms = snap.shell_initialized_ms,
+                "FRAMORA desktop shell initialized"
+            );
             Ok(())
+        })
+        .on_page_load(|webview, payload| {
+            if webview.label() != "main" {
+                return;
+            }
+            let state = webview.state::<AppState>();
+            match payload.event() {
+                PageLoadEvent::Started => state.startup.mark_page_load_started(),
+                PageLoadEvent::Finished => {
+                    state.startup.mark_page_load_finished();
+                    let snap = state.startup.snapshot();
+                    tracing::info!(
+                        cold_webview_profile = snap.cold_webview_profile,
+                        page_load_started_ms = snap.page_load_started_ms,
+                        page_load_finished_ms = snap.page_load_finished_ms,
+                        "FRAMORA WebView2 page load finished"
+                    );
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
@@ -159,6 +225,8 @@ pub fn run() {
             commands::skills_rollback_patch,
             commands::desktop_render_project,
             commands::desktop_reverse_analyze_file,
+            commands::get_startup_metrics,
+            commands::report_frontend_startup_metrics,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FRAMORA desktop shell");

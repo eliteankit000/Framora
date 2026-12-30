@@ -50,4 +50,20 @@ test('Desktop JSON schemas, SQLite migration, and Tauri least-privilege capabili
   assert.deepEqual(cap.permissions, ['core:default']);
   assert.ok(tauriConf.app.security.csp.includes("frame-src 'none'"));
   assert.ok(tauriConf.app.security.csp.includes("object-src 'none'"));
+
+  // Per-user NSIS HKCU registration & data-root separation invariants (M7)
+  assert.equal(tauriConf.identifier, 'app.framora.desktop');
+  assert.equal(tauriConf.bundle.publisher, 'FRAMORA Studio');
+  assert.equal(tauriConf.bundle.windows.nsis.installMode, 'currentUser');
+  assert.equal(tauriConf.bundle.windows.nsis.installerHooks, 'windows/hooks.nsh');
+
+  const nsisHooks = fs.readFileSync(path.resolve('src-tauri/windows/hooks.nsh'), 'utf8');
+  assert.ok(nsisHooks.includes('!macro NSIS_HOOK_POSTINSTALL'));
+  assert.ok(nsisHooks.includes('QuietUninstallString'));
+  assert.ok(nsisHooks.includes('!macro NSIS_HOOK_POSTUNINSTALL'));
+  assert.ok(!nsisHooks.includes('RmDir /r "$LOCALAPPDATA\\app.framora.desktop'));
+
+  const libRs = fs.readFileSync(path.resolve('src-tauri/src/lib.rs'), 'utf8');
+  assert.ok(!libRs.includes('ProjectDirs::from'), 'src-tauri/src/lib.rs must not regress to ProjectDirs collision');
+  assert.ok(libRs.includes('RuntimePaths::resolve_system'), 'src-tauri/src/lib.rs must use canonical RuntimePaths');
 });

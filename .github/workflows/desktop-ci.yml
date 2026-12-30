@@ -102,6 +102,14 @@ jobs:
             $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
             Write-Host "NSIS_ARTIFACT name=$($f.Name) bytes=$($f.Length) sha256=$h path=$($f.FullName)"
           }
+          $nsisScripts = @(Get-ChildItem -Path 'target', 'src-tauri/target' -Recurse -Filter 'installer.nsi' -ErrorAction SilentlyContinue)
+          foreach ($s in $nsisScripts) {
+            $txt = Get-Content $s.FullName -Raw
+            if ($txt -notmatch 'QuietUninstallString' -or $txt -notmatch 'FRAMORA Studio') {
+              throw "Generated NSIS script missing expected HKCU QuietUninstallString or publisher in $($s.FullName)"
+            }
+            Write-Host "NSIS_SCRIPT_VERIFIED path=$($s.FullName)"
+          }
 
       - name: Upload unsigned installer artifact
         uses: actions/upload-artifact@v4

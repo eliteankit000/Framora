@@ -1,6 +1,20 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { api, type User } from './api';
-import { ensureSupabaseClient, getSupabaseClientSync } from './supabase';
+import { isTauriDesktop } from './desktop-bridge';
+
+type SupabaseModule = typeof import('./supabase');
+let cachedSupabaseModule: SupabaseModule | null = null;
+async function loadSupabaseModule(): Promise<SupabaseModule> {
+  if (!cachedSupabaseModule) {
+    cachedSupabaseModule = await import('./supabase');
+  }
+  return cachedSupabaseModule;
+}
+
+function isOfflineDesktopWorkspaceRoute(): boolean {
+  if (!isTauriDesktop() || typeof window === 'undefined') return false;
+  return window.location.pathname === '/' || window.location.pathname === '/desktop';
+}
 
 export type ExchangeSupabaseOptions = {
   displayName?: string;
@@ -32,9 +46,12 @@ const Ctx = createContext<AuthCtx>({
 });
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const skipInitialCloudAuth = isOfflineDesktopWorkspaceRoute();
   const [user, setUser] = useState<User | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [supabaseEnabled, setSupabaseEnabled] = useState(() => Boolean(getSupabaseClientSync()));
+  const [loading, setLoading] = useState(!skipInitialCloudAuth);
+  const [supabaseEnabled, setSupabaseEnabled] = useState(() =>
+    skipInitialCloudAuth || !cachedSupabaseModule ? false : Boolean(cachedSupabaseModule.getSupabaseClientSync()),
+  );
 
   const exchangeSupabaseSession = useCallback(async (accessToken: string, options?: ExchangeSupabaseOptions): Promise<User> => {
     const res = await api.post<{ user: User }>('/api/auth/supabase/exchange', {
@@ -55,6 +72,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const pathname = typeof window !== 'undefined' ? window.location.pathname : '';
       const onCallbackRoute = pathname === '/verify-email' || pathname === '/reset-password';
       try {
+        const { ensureSupabaseClient } = await loadSupabaseModule();
         const { client, config } = await ensureSupabaseClient();
         setSupabaseEnabled(config.enabled);
         if (client && !onCallbackRoute) {
@@ -81,10 +99,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (skipInitialCloudAuth) {
+      return;
+    }
     let active = true;
     let subscription: { unsubscribe: () => void } | null = null;
 
     void (async () => {
+      const { ensureSupabaseClient } = await loadSupabaseModule();
       const { client, config } = await ensureSupabaseClient();
       if (!active) return;
       setSupabaseEnabled(config.enabled);
@@ -116,13 +138,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       active = false;
       subscription?.unsubscribe();
     };
-  }, [refresh]);
+  }, [refresh, skipInitialCloudAuth]);
 
   const signOut = useCallback(async () => {
     await api.post('/api/auth/signout').catch(() => {});
-    const client = getSupabaseClientSync() ?? (await ensureSupabaseClient()).client;
-    if (client) {
-      await client.auth.signOut({ scope: 'local' }).catch(() => {});
+    if (cachedSupabaseModule || !isOfflineDesktopWorkspaceRoute()) {
+      const mod = await loadSupabaseModule();
+      const client = mod.getSupabaseClientSync() ?? (await mod.ensureSupabaseClient()).client;
+      if (client) {
+        await client.auth.signOut({ scope: 'local' }).catch(() => {});
+      }
     }
     setUser(null);
   }, []);

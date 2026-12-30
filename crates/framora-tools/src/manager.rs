@@ -100,6 +100,7 @@ runpy.run_module("pip", run_name="__main__")
 pub struct ToolManagerConfig {
     pub tools_root: PathBuf,
     pub python_exe: Option<PathBuf>,
+    pub lazy_python_discovery: bool,
     pub curl_exe: PathBuf,
     /// Read-only local directory allowed ONLY in isolated tests for staging offline `.zip`/`.whl`/`.tar.gz` fixtures.
     pub allowed_test_fixture_dir: Option<PathBuf>,
@@ -110,6 +111,7 @@ impl ToolManagerConfig {
         Self {
             tools_root,
             python_exe,
+            lazy_python_discovery: false,
             curl_exe: if cfg!(windows) {
                 PathBuf::from(r"C:\Windows\System32\curl.exe")
             } else {
@@ -117,6 +119,11 @@ impl ToolManagerConfig {
             },
             allowed_test_fixture_dir: None,
         }
+    }
+
+    pub fn with_lazy_python_discovery(mut self) -> Self {
+        self.lazy_python_discovery = true;
+        self
     }
 }
 
@@ -225,6 +232,7 @@ pub struct ToolManager {
     config: ToolManagerConfig,
     pending: Mutex<HashMap<String, PendingInstallEntry>>,
     consumed_nonces: Mutex<HashSet<String>>,
+    cached_python_exe: Mutex<Option<Option<PathBuf>>>,
 }
 
 impl ToolManager {
@@ -233,7 +241,30 @@ impl ToolManager {
             config,
             pending: Mutex::new(HashMap::new()),
             consumed_nonces: Mutex::new(HashSet::new()),
+            cached_python_exe: Mutex::new(None),
         }
+    }
+
+    fn resolve_python_exe(&self) -> Option<PathBuf> {
+        if let Some(ref py) = self.config.python_exe {
+            return Some(py.clone());
+        }
+        if !self.config.lazy_python_discovery {
+            return None;
+        }
+        if let Ok(guard) = self.cached_python_exe.lock() {
+            if let Some(ref cached) = *guard {
+                return cached.clone();
+            }
+        }
+        let discovered = framora_supervisor::registry::ToolPathsConfig::discover_from_env_and_path(
+            &self.config.tools_root,
+        )
+        .python_exe;
+        if let Ok(mut guard) = self.cached_python_exe.lock() {
+            *guard = Some(discovered.clone());
+        }
+        discovered
     }
 
     pub fn installed_root(&self) -> PathBuf {
@@ -363,13 +394,13 @@ impl ToolManager {
                 )
             }
             InstallMethod::PythonPackages => {
-                let py_exe = self.config.python_exe.as_ref().ok_or_else(|| {
+                let py_exe = self.resolve_python_exe().ok_or_else(|| {
                     "PYTHON_MISSING: Python executable required to install Python tools".to_string()
                 })?;
                 let raw_cmd = format!("pip install {}", spec.pip_packages.join(" "));
                 let rewritten = parse_and_rewrite_command_install(
                     &raw_cmd,
-                    py_exe,
+                    &py_exe,
                     &staging_dir.join("pip-scratch").join("cache"),
                     &install_dir,
                     self.config.allowed_test_fixture_dir.as_deref(),
@@ -420,7 +451,7 @@ impl ToolManager {
         validate_trigger_and_actor(trigger, actor, true, advanced_tools_enabled)?;
         ensure_non_elevated()?;
 
-        let py_exe = self.config.python_exe.as_ref().ok_or_else(|| {
+        let py_exe = self.resolve_python_exe().ok_or_else(|| {
             "PYTHON_MISSING: Python executable required for command-mode tool installs".to_string()
         })?;
 
@@ -429,7 +460,7 @@ impl ToolManager {
         let cache_dir = staging_dir.join("pip-scratch").join("cache");
         let preliminary = parse_and_rewrite_command_install(
             raw_command,
-            py_exe,
+            &py_exe,
             &cache_dir,
             &self.installed_root().join("pending"),
             self.config.allowed_test_fixture_dir.as_deref(),
@@ -440,7 +471,7 @@ impl ToolManager {
             .join(&preliminary.version);
         let final_cmd = parse_and_rewrite_command_install(
             raw_command,
-            py_exe,
+            &py_exe,
             &cache_dir,
             &install_dir,
             self.config.allowed_test_fixture_dir.as_deref(),
@@ -1053,9 +1084,7 @@ impl ToolManager {
                 (candidate, vec![rec.install_dir.clone()], pe)
             } else {
                 let py = self
-                    .config
-                    .python_exe
-                    .as_ref()
+                    .resolve_python_exe()
                     .ok_or_else(|| "PYTHON_MISSING: Python runtime unavailable".to_string())?;
                 let mut dirs = vec![rec.install_dir.clone()];
                 let mut pe = Vec::new();
@@ -1063,7 +1092,7 @@ impl ToolManager {
                     dirs.push(p.to_path_buf());
                     pe.push(p.to_path_buf());
                 }
-                (py.clone(), dirs, pe)
+                (py, dirs, pe)
             };
 
         let journal_dir = self.config.tools_root.join(".acl-journal");

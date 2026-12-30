@@ -1,16 +1,30 @@
 import { lazy, Suspense } from 'react';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import Landing from './pages/Landing';
 import DesktopWorkspace from './pages/DesktopWorkspace';
-import { AuthSplitRoute, ForgotPassword, ResetPassword, VerifyEmail } from './pages/Auth';
 import { useAuth } from './lib/auth';
 import { isTauriDesktop } from './lib/desktop-bridge';
 import { ButtonLink, Card, EmptyState, Skeleton } from './components/ui';
 import { Icon } from './components/Icons';
 
+const Landing = lazy(() => import('./pages/Landing'));
+const AuthSplitRoute = lazy(() =>
+  import('./pages/Auth').then((m) => ({ default: m.AuthSplitRoute })),
+);
+const ForgotPassword = lazy(() =>
+  import('./pages/Auth').then((m) => ({ default: m.ForgotPassword })),
+);
+const ResetPassword = lazy(() =>
+  import('./pages/Auth').then((m) => ({ default: m.ResetPassword })),
+);
+const VerifyEmail = lazy(() =>
+  import('./pages/Auth').then((m) => ({ default: m.VerifyEmail })),
+);
+
 const LegacyClaudeShell = lazy(() =>
   import('./claude-shell/ClaudeCodeShell').then((m) => ({ default: m.ClaudeCodeShell })),
 );
+
+const routeFallback = <div className="min-h-screen bg-bg" />;
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
@@ -42,17 +56,55 @@ export default function App() {
   const desktopShell = isTauriDesktop();
   return (
     <Routes>
-      <Route path="/" element={desktopShell ? <DesktopWorkspace /> : <Landing />} />
+      <Route
+        path="/"
+        element={
+          desktopShell ? (
+            <DesktopWorkspace />
+          ) : (
+            <Suspense fallback={routeFallback}>
+              <Landing />
+            </Suspense>
+          )
+        }
+      />
       <Route path="/desktop" element={<DesktopWorkspace />} />
       <Route path="/code" element={<Navigate to="/legacy-ui" replace />} />
       <Route path="/classic" element={<Navigate to="/" replace />} />
-      <Route element={<AuthSplitRoute />}>
+      <Route
+        element={
+          <Suspense fallback={routeFallback}>
+            <AuthSplitRoute />
+          </Suspense>
+        }
+      >
         <Route path="/signin" element={null} />
         <Route path="/signup" element={null} />
       </Route>
-      <Route path="/forgot-password" element={<ForgotPassword />} />
-      <Route path="/reset-password" element={<ResetPassword />} />
-      <Route path="/verify-email" element={<VerifyEmail />} />
+      <Route
+        path="/forgot-password"
+        element={
+          <Suspense fallback={routeFallback}>
+            <ForgotPassword />
+          </Suspense>
+        }
+      />
+      <Route
+        path="/reset-password"
+        element={
+          <Suspense fallback={routeFallback}>
+            <ResetPassword />
+          </Suspense>
+        }
+      />
+      <Route
+        path="/verify-email"
+        element={
+          <Suspense fallback={routeFallback}>
+            <VerifyEmail />
+          </Suspense>
+        }
+      />
 
       {/* Main FRAMORA workspace entry point */}
       <Route

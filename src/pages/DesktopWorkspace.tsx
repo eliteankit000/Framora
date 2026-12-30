@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../components/Icons';
 import { Logo } from '../components/logo';
 import {
@@ -103,6 +103,9 @@ export default function DesktopWorkspace() {
   const [updateFeedInput, setUpdateFeedInput] = useState('');
   const [diagnosticsTail, setDiagnosticsTail] = useState('');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+  const startupReportedRef = useRef(false);
 
   const advancedMode = Boolean(settings?.advancedToolsEnabled);
 
@@ -121,42 +124,76 @@ export default function DesktopWorkspace() {
     setPatchPreview(null);
   }, [isDesktop]);
 
-  const loadWorkspace = useCallback(async () => {
+  const loadWorkspace = useCallback(async (preferredProjectId?: string) => {
     if (!isDesktop) return;
     setErrorBanner(null);
+    const navTiming =
+      typeof performance !== 'undefined'
+        ? (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)
+        : undefined;
+    const domReadyRelMs =
+      navTiming && navTiming.domContentLoadedEventEnd > 0
+        ? navTiming.domContentLoadedEventEnd
+        : typeof performance !== 'undefined'
+          ? performance.now()
+          : null;
+
+    let firstPaintRelMs: number | null = null;
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        firstPaintRelMs = typeof performance !== 'undefined' ? performance.now() : null;
+      });
+    }
+
     try {
-      const [info, cfg, upd, projs, skills, instSkills, catTools, instTools] = await Promise.all([
+      // Critical startup path: load minimal shell & project list immediately without waiting for catalogs/tools.
+      const [info, cfg, projs] = await Promise.all([
         desktopApi.appInfo(),
         desktopApi.getSettings(),
-        desktopApi.updateStatus(),
         desktopApi.projectList(),
-        desktopApi.skillsListCurated(),
-        desktopApi.skillsListInstalled(),
-        desktopApi.toolsListCatalog(),
-        desktopApi.toolsListInstalled(),
       ]);
       setAppInfo(info);
       setSettings(cfg);
-      setUpdateStatus(upd);
       setUpdateFeedInput(cfg.updateFeedOrigin ?? '');
       setProjects(projs);
-      setCuratedSkills(skills);
-      setInstalledSkills(instSkills);
-      setCatalogTools(catTools);
-      setInstalledTools(instTools);
 
-      const targetId = activeId && projs.some((p) => p.id === activeId) ? activeId : projs[0]?.id ?? '';
+      const candidateId = preferredProjectId ?? activeIdRef.current;
+      const targetId =
+        candidateId && projs.some((p) => p.id === candidateId) ? candidateId : projs[0]?.id ?? '';
       setActiveId(targetId);
-      if (targetId) {
-        await refreshOpenProject(targetId);
-      } else {
-        setBundle(null);
-        setDiskUsage(null);
+
+      if (!startupReportedRef.current) {
+        startupReportedRef.current = true;
+        const interactiveRelMs = typeof performance !== 'undefined' ? performance.now() : null;
+        void desktopApi
+          .reportStartupMetrics({
+            domReadyRelMs,
+            firstPaintRelMs: firstPaintRelMs ?? interactiveRelMs,
+            workspaceInteractiveRelMs: interactiveRelMs,
+          })
+          .catch(() => {});
       }
+
+      // Defer secondary metadata & active project hydration off critical first render.
+      void Promise.all([
+        desktopApi.updateStatus().then(setUpdateStatus),
+        desktopApi.skillsListCurated().then(setCuratedSkills),
+        desktopApi.skillsListInstalled().then(setInstalledSkills),
+        desktopApi.toolsListCatalog().then(setCatalogTools),
+        desktopApi.toolsListInstalled().then(setInstalledTools),
+        targetId
+          ? refreshOpenProject(targetId)
+          : Promise.resolve().then(() => {
+              setBundle(null);
+              setDiskUsage(null);
+            }),
+      ]).catch((e) => {
+        setErrorBanner(e instanceof Error ? e.message : String(e));
+      });
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
-  }, [activeId, isDesktop, refreshOpenProject]);
+  }, [isDesktop, refreshOpenProject]);
 
   useEffect(() => {
     void loadWorkspace();
@@ -204,8 +241,7 @@ export default function DesktopWorkspace() {
         fpsDen: 1,
       });
       setActiveId(created.id);
-      await loadWorkspace();
-      await refreshOpenProject(created.id);
+      await loadWorkspace(created.id);
       push({ tone: 'success', title: 'Created local project', description: created.title });
     } catch (e2) {
       setErrorBanner(String(e2));
@@ -911,7 +947,7 @@ export default function DesktopWorkspace() {
                                     onClick={() =>
                                       void desktopApi
                                         .toolsUninstall(inst.toolId, inst.version)
-                                        .then(loadWorkspace)
+                                        .then(() => loadWorkspace())
                                     }
                                   >
                                     Uninstall

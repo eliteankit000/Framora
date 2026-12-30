@@ -13,6 +13,22 @@ export interface DesktopAppInfo {
   phaseStatus: string;
 }
 
+export interface DesktopStartupMetrics {
+  processStartUnixMs: number;
+  coldWebviewProfile: boolean;
+  migrationDoneMs: number | null;
+  dbReadyMs: number | null;
+  backendReadyMs: number | null;
+  setupEnterMs: number | null;
+  shellInitializedMs: number | null;
+  pageLoadStartedMs: number | null;
+  pageLoadFinishedMs: number | null;
+  frontendReportReceivedMs: number | null;
+  webviewDomReadyRelMs: number | null;
+  frontendFirstPaintRelMs: number | null;
+  workspaceInteractiveRelMs: number | null;
+}
+
 export interface DesktopSettings {
   schemaVersion: 1;
   cloudApiOrigin: string | null;
@@ -439,4 +455,10 @@ export const desktopApi = {
       projectId,
       localVideoPath,
     }),
+  getStartupMetrics: () => invokeDesktop<DesktopStartupMetrics>('get_startup_metrics'),
+  reportStartupMetrics: (report: {
+    domReadyRelMs?: number | null;
+    firstPaintRelMs?: number | null;
+    workspaceInteractiveRelMs?: number | null;
+  }) => invokeDesktop<DesktopStartupMetrics>('report_frontend_startup_metrics', { report }),
 };

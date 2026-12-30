@@ -8,6 +8,7 @@ use crate::desktop_runtime::{
 use crate::keychain::KeychainStore;
 use crate::logging::{read_redacted_log_tail, scrub_secrets};
 use crate::settings::{save_settings_atomic, DesktopSettings};
+use crate::startup::{FrontendStartupReport, StartupMetricsSnapshot, StartupTracker};
 use framora_core::assets::AssetRecord;
 use framora_core::db::LocalDatabase;
 use framora_core::disk::{compute_project_disk_usage, purge_project_cache, ProjectDiskUsage};
@@ -29,7 +30,7 @@ use framora_tools::manager::{
 use framora_tools::validator::{InstallActor, InstallTriggerSource};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
@@ -46,6 +47,7 @@ pub struct AppState {
     pub tool_manager: ToolManager,
     pub skill_manager: SkillManager,
     pub engine_cache: Mutex<Option<DesktopCapabilitiesReport>>,
+    pub startup: Arc<StartupTracker>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -928,6 +930,34 @@ pub async fn desktop_reverse_analyze_file(
         );
     }
     Ok(out)
+}
+
+#[tauri::command]
+pub fn get_startup_metrics(state: State<'_, AppState>) -> StartupMetricsSnapshot {
+    state.startup.snapshot()
+}
+
+#[tauri::command]
+pub fn report_frontend_startup_metrics(
+    state: State<'_, AppState>,
+    report: FrontendStartupReport,
+) -> StartupMetricsSnapshot {
+    let snap = state.startup.record_frontend_report(&report);
+    tracing::info!(
+        cold_webview_profile = snap.cold_webview_profile,
+        migration_done_ms = snap.migration_done_ms,
+        db_ready_ms = snap.db_ready_ms,
+        backend_ready_ms = snap.backend_ready_ms,
+        shell_initialized_ms = snap.shell_initialized_ms,
+        page_load_started_ms = snap.page_load_started_ms,
+        page_load_finished_ms = snap.page_load_finished_ms,
+        frontend_report_received_ms = snap.frontend_report_received_ms,
+        webview_dom_ready_rel_ms = snap.webview_dom_ready_rel_ms,
+        frontend_first_paint_rel_ms = snap.frontend_first_paint_rel_ms,
+        workspace_interactive_rel_ms = snap.workspace_interactive_rel_ms,
+        "FRAMORA startup metrics recorded"
+    );
+    snap
 }
 
 /// Strictly validates incoming `framora://` deep links before forwarding safe metadata to the UI.
