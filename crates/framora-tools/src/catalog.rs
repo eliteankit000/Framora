@@ -264,3 +264,37 @@ pub fn curated_catalog() -> Vec<CatalogToolSpec> {
 pub fn find_catalog_tool(id: &str) -> Option<CatalogToolSpec> {
     curated_catalog().into_iter().find(|t| t.id == id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chromium_and_admin_tools_stay_disabled_or_unsupported_with_no_unowned_domains() {
+        let cat = curated_catalog();
+        for id in ["hyperframes", "threejs"] {
+            let spec = cat.iter().find(|t| t.id == id).expect("chromium tool spec");
+            assert_eq!(spec.support_status, ToolSupportStatus::Disabled);
+            assert!(spec
+                .unsupported_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("GAP-01"));
+        }
+        let admin = cat
+            .iter()
+            .find(|t| t.id == "admin-msi")
+            .expect("admin-msi spec");
+        assert_eq!(admin.support_status, ToolSupportStatus::Unsupported);
+        for item in &cat {
+            if let Some(ref url) = item.source_url {
+                assert!(
+                    !url.contains("framora.app") && !url.contains("framora.ai"),
+                    "Unowned domain in {}: {}",
+                    item.id,
+                    url
+                );
+            }
+        }
+    }
+}

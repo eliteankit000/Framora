@@ -1,17 +1,26 @@
 name: FRAMORA Desktop CI (Windows x64)
 
+permissions:
+  contents: read
+
 on:
   push:
-    branches: [main, chore/remove-edit-workspace]
+    branches: [main, chore/remove-edit-workspace, feat/desktop-step0-prep]
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
       - 'schemas/**'
+      - 'server/engine/py/**'
+      - 'scripts/check-design.js'
       - 'src-tauri/**'
       - 'workers/**'
       - 'src/**'
       - 'index.html'
+      - 'tailwind.config.js'
+      - 'tsconfig.json'
+      - 'tsconfig.server.json'
+      - 'vite.config.ts'
       - 'package.json'
       - 'package-lock.json'
       - 'tests/desktop-*.test.ts'
@@ -22,10 +31,16 @@ on:
       - 'Cargo.lock'
       - 'crates/**'
       - 'schemas/**'
+      - 'server/engine/py/**'
+      - 'scripts/check-design.js'
       - 'src-tauri/**'
       - 'workers/**'
       - 'src/**'
       - 'index.html'
+      - 'tailwind.config.js'
+      - 'tsconfig.json'
+      - 'tsconfig.server.json'
+      - 'vite.config.ts'
       - 'package.json'
       - 'package-lock.json'
       - 'tests/desktop-*.test.ts'
@@ -69,6 +84,18 @@ jobs:
 
       - name: Build unsigned Windows NSIS installer (per-user, no admin)
         run: npx @tauri-apps/cli@2.13.1 build --bundles nsis
+
+      - name: Verify unsigned NSIS installer artifact and SHA-256
+        shell: pwsh
+        run: |
+          $exes = @(Get-ChildItem -Path 'target/release/bundle/nsis', 'src-tauri/target/release/bundle/nsis' -Filter '*.exe' -ErrorAction SilentlyContinue)
+          if ($exes.Count -eq 0) {
+            throw 'No NSIS installer .exe generated under bundle/nsis/'
+          }
+          foreach ($f in $exes) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
+            Write-Host "NSIS_ARTIFACT name=$($f.Name) bytes=$($f.Length) sha256=$h path=$($f.FullName)"
+          }
 
       - name: Upload unsigned installer artifact
         uses: actions/upload-artifact@v4
