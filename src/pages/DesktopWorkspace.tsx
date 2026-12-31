@@ -75,6 +75,7 @@ export default function DesktopWorkspace() {
   // Simple creation & patch composer state
   const [newTitle, setNewTitle] = useState('Desktop Launch Short');
   const [newPreset, setNewPreset] = useState('preview_portrait');
+  const [editTitleInput, setEditTitleInput] = useState('');
   const [selectedSkillId, setSelectedSkillId] = useState('kinetic_typography_cards');
   const [scriptTitle, setScriptTitle] = useState('Ideas Into Motion');
   const [narrationText, setNarrationText] = useState('Framora renders deterministic video safely inside Windows AppContainer.');
@@ -96,6 +97,7 @@ export default function DesktopWorkspace() {
   const [assetRole, setAssetRole] = useState('visual');
   const [assetRights, setAssetRights] = useState(false);
   const [importZipPath, setImportZipPath] = useState('');
+  const [lastExportPath, setLastExportPath] = useState('');
   const [commandInput, setCommandInput] = useState('pip install pillow==13.0.0');
   const [toolPreview, setToolPreview] = useState<InstallPreview | null>(null);
   const [toolLogView, setToolLogView] = useState<string>('');
@@ -117,6 +119,7 @@ export default function DesktopWorkspace() {
     ]);
     setBundle(b);
     setDiskUsage(d);
+    setEditTitleInput(b.manifest.title);
     const scrTitle = typeof b.script?.title === 'string' ? b.script.title : '';
     const scrNarr = typeof b.script?.narrationText === 'string' ? b.script.narrationText : '';
     if (scrTitle) setScriptTitle(scrTitle);
@@ -295,6 +298,48 @@ export default function DesktopWorkspace() {
     }
   };
 
+  const handleSaveMetadata = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bundle) return;
+    setErrorBanner(null);
+    try {
+      const updated = await desktopApi.projectUpdateMetadata({
+        projectId: bundle.manifest.id,
+        title: editTitleInput,
+      });
+      await loadWorkspace(updated.id);
+      push({ tone: 'success', title: `Updated metadata: ${updated.title}` });
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleSaveDraft = async () => {
+    if (!bundle) return;
+    setErrorBanner(null);
+    try {
+      await desktopApi.projectSaveAutosave(bundle.manifest.id, {
+        scriptTitle,
+        narrationText,
+        patchSummary,
+        sceneEngine,
+      });
+      await refreshOpenProject(bundle.manifest.id);
+      push({ tone: 'success', title: 'Draft snapshot saved' });
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleRestoreDraft = () => {
+    const p = bundle?.autosaveDraft?.payload as Record<string, unknown> | undefined;
+    if (!p) return;
+    if (typeof p.scriptTitle === 'string') setScriptTitle(p.scriptTitle);
+    if (typeof p.narrationText === 'string') setNarrationText(p.narrationText);
+    if (typeof p.patchSummary === 'string') setPatchSummary(p.patchSummary);
+    push({ tone: 'info', title: 'Restored draft fields into editor' });
+  };
+
   const handleApproveAndApplyPatch = async () => {
     if (!bundle || !patchPreview || !lastProposal) return;
     setErrorBanner(null);
@@ -305,7 +350,7 @@ export default function DesktopWorkspace() {
         actor: 'human_user',
         approvalNonce: makeNonce(),
       });
-      await refreshOpenProject(bundle.manifest.id);
+      await loadWorkspace(bundle.manifest.id);
       push({
         tone: 'success',
         title: `Approved revision ${applied.revision.revisionId}`,
@@ -320,7 +365,7 @@ export default function DesktopWorkspace() {
     setErrorBanner(null);
     try {
       const rb = await desktopApi.skillsRollbackPatch(bundle.manifest.id, revisionId);
-      await refreshOpenProject(bundle.manifest.id);
+      await loadWorkspace(bundle.manifest.id);
       push({ tone: 'success', title: `Rolled back cleanly (${rb.revision.revisionId})` });
     } catch (e) {
       setErrorBanner(String(e));
@@ -579,20 +624,31 @@ export default function DesktopWorkspace() {
               tone="warn"
               title="Unsaved draft recovery available"
               action={
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() =>
-                    void desktopApi.projectRecoverAutosave(bundle.manifest.id, true).then(() =>
-                      refreshOpenProject(bundle.manifest.id),
-                    )
-                  }
-                >
-                  Clear Draft
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button size="sm" variant="primary" onClick={handleRestoreDraft}>
+                    Restore Draft
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() =>
+                      void desktopApi.projectRecoverAutosave(bundle.manifest.id, true).then(() =>
+                        refreshOpenProject(bundle.manifest.id),
+                      )
+                    }
+                  >
+                    Clear Draft
+                  </Button>
+                </div>
               }
             >
               Recovered autosave snapshot from {bundle.autosaveDraft.savedAt}.
+            </Alert>
+          )}
+
+          {bundle && !bundle.integrityOk && (
+            <Alert tone="danger" title="Asset integrity verification failed">
+              {bundle.integrityErrors.join(' · ')}
             </Alert>
           )}
 
@@ -627,6 +683,20 @@ export default function DesktopWorkspace() {
                         )
                       }
                     />
+
+                    <form onSubmit={(e) => void handleSaveMetadata(e)} className="flex flex-wrap items-end gap-2">
+                      <div className="flex-1 min-w-[200px]">
+                        <Input
+                          aria-label="Edit project title"
+                          value={editTitleInput}
+                          onChange={(e) => setEditTitleInput(e.target.value)}
+                          placeholder="Rename project title"
+                        />
+                      </div>
+                      <Button type="submit" size="sm" variant="secondary">
+                        Save Metadata
+                      </Button>
+                    </form>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <Field label="Curated Skill Workflow">
@@ -676,6 +746,9 @@ export default function DesktopWorkspace() {
                     </Field>
 
                     <div className="flex flex-wrap items-center gap-3">
+                      <Button variant="secondary" onClick={() => void handleSaveDraft()}>
+                        Save Draft
+                      </Button>
                       <Button variant="secondary" onClick={() => void handlePreviewPatch()}>
                         Preview Changes
                       </Button>
@@ -831,18 +904,57 @@ export default function DesktopWorkspace() {
                         <Button type="submit" size="sm" variant="primary">Import</Button>
                       </div>
                     </form>
-                    <div className="text-xs text-muted">
-                      Registered assets: {bundle.assets.length} · Disk:{' '}
-                      {diskUsage ? `${Math.round(diskUsage.totalBytes / 1024)} KB` : '—'}
+                    <div className="flex items-center justify-between gap-2 text-xs text-muted">
+                      <span>
+                        Registered assets: {bundle.assets.length} · Disk:{' '}
+                        {diskUsage ? `${Math.round(diskUsage.totalBytes / 1024)} KB` : '—'}
+                      </span>
+                      <Badge tone={bundle.integrityOk ? 'success' : 'danger'}>
+                        {bundle.integrityOk ? 'Integrity Verified' : 'Integrity Failed'}
+                      </Badge>
                     </div>
+                    {bundle.assets.length > 0 && (
+                      <ul className="space-y-1.5">
+                        {bundle.assets.map((a) => (
+                          <li key={a.assetId} className="p-2 border border-line rounded-sm bg-surface text-xs flex items-center justify-between gap-2">
+                            <span className="truncate font-medium">{a.originalName} ({a.role})</span>
+                            <span className="text-muted font-mono">sha256:{a.sha256.slice(0, 12)} · {a.bytes} B</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                     <div className="flex flex-wrap gap-2">
                       <Button
                         size="sm"
                         variant="secondary"
                         onClick={() =>
-                          void desktopApi.projectExportZip(bundle.manifest.id).then((p) =>
-                            push({ tone: 'success', title: 'Exported .framora.zip', description: p }),
-                          )
+                          void desktopApi
+                            .projectVerifyIntegrity(bundle.manifest.id)
+                            .then((rep) => {
+                              void refreshOpenProject(bundle.manifest.id);
+                              push({
+                                tone: rep.ok ? 'success' : 'error',
+                                title: rep.ok ? `Verified ${rep.checkedAssets} asset(s)` : 'Asset integrity failure',
+                                description: rep.ok ? `${rep.verifiedBytes} bytes SHA-256 verified` : rep.errors.join('; '),
+                              });
+                            })
+                            .catch((e) => setErrorBanner(String(e)))
+                        }
+                      >
+                        Verify Integrity
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() =>
+                          void desktopApi
+                            .projectExportZip(bundle.manifest.id)
+                            .then((p) => {
+                              setLastExportPath(p);
+                              setImportZipPath(p);
+                              push({ tone: 'success', title: 'Exported .framora.zip', description: p });
+                            })
+                            .catch((e) => setErrorBanner(String(e)))
                         }
                       >
                         Export Project ZIP
@@ -851,9 +963,10 @@ export default function DesktopWorkspace() {
                         size="sm"
                         variant="secondary"
                         onClick={() =>
-                          void desktopApi.projectCreateBackup(bundle.manifest.id).then((n) =>
-                            push({ tone: 'success', title: `Backup created: ${n}` }),
-                          )
+                          void desktopApi
+                            .projectCreateBackup(bundle.manifest.id)
+                            .then((n) => push({ tone: 'success', title: `Backup created: ${n}` }))
+                            .catch((e) => setErrorBanner(String(e)))
                         }
                       >
                         Create Snapshot Backup
@@ -862,15 +975,23 @@ export default function DesktopWorkspace() {
                         size="sm"
                         variant="secondary"
                         onClick={() =>
-                          void desktopApi.projectPurgeCache(bundle.manifest.id).then((freed) => {
-                            push({ tone: 'info', title: `Freed ${freed} cache bytes` });
-                            void refreshOpenProject(bundle.manifest.id);
-                          })
+                          void desktopApi
+                            .projectPurgeCache(bundle.manifest.id)
+                            .then((freed) => {
+                              push({ tone: 'info', title: `Freed ${freed} cache bytes` });
+                              void refreshOpenProject(bundle.manifest.id);
+                            })
+                            .catch((e) => setErrorBanner(String(e)))
                         }
                       >
                         Purge Cache
                       </Button>
                     </div>
+                    {lastExportPath && (
+                      <div className="text-[11px] text-muted font-mono break-all">
+                        Last archive: {lastExportPath}
+                      </div>
+                    )}
                     <div className="flex gap-2 pt-2">
                       <Input
                         aria-label="Import archive zip path"
@@ -882,11 +1003,15 @@ export default function DesktopWorkspace() {
                         size="sm"
                         variant="secondary"
                         onClick={() =>
-                          void desktopApi.projectImportZip(importZipPath).then((m) => {
-                            setImportZipPath('');
-                            setActiveId(m.id);
-                            void loadWorkspace();
-                          })
+                          void desktopApi
+                            .projectImportZip(importZipPath)
+                            .then((m) => {
+                              setImportZipPath('');
+                              setActiveId(m.id);
+                              void loadWorkspace(m.id);
+                              push({ tone: 'success', title: `Imported project ${m.title}` });
+                            })
+                            .catch((e) => setErrorBanner(String(e)))
                         }
                       >
                         Import ZIP

@@ -7,6 +7,7 @@ pub mod startup;
 pub mod storage_paths;
 
 use commands::{parse_safe_deep_link, AppState};
+use desktop_runtime::cleanup_incomplete_workspace_temps;
 use framora_core::db::LocalDatabase;
 use framora_skills::manager::SkillManager;
 use framora_tools::manager::{ToolManager, ToolManagerConfig};
@@ -73,6 +74,7 @@ pub fn run() {
     let local_db =
         LocalDatabase::open(&paths.db_path).expect("Could not initialize local SQLite database");
     startup.mark_db_ready();
+    let _ = cleanup_incomplete_workspace_temps(&paths.projects_dir);
     let initial_settings = load_settings(&paths.settings_path);
 
     let tool_manager = ToolManager::new(
@@ -195,6 +197,7 @@ pub fn run() {
             commands::export_redacted_diagnostics,
             commands::project_create,
             commands::project_list,
+            commands::project_update_metadata,
             commands::project_disk_usage,
             commands::project_purge_cache,
             commands::project_create_backup,
@@ -209,7 +212,9 @@ pub fn run() {
             commands::tools_read_install_log,
             commands::desktop_capabilities,
             commands::project_open,
+            commands::project_save_autosave,
             commands::project_recover_autosave,
+            commands::project_verify_integrity,
             commands::project_import_asset,
             commands::project_export_zip,
             commands::project_import_zip,

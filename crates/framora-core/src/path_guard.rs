@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -11,6 +11,43 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+/// Computes streaming SHA-256 hex digest and byte length of a file without buffering the entire file.
+pub fn sha256_file(path: &Path) -> Result<(String, u64), String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Failed opening file for hashing: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading file during SHA-256 check: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+/// Returns `true` if `path` is a symlink or (on Windows) an NTFS reparse point/junction.
+pub fn is_reparse_or_symlink(path: &Path) -> std::io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Validates a relative path strictly against traversal, absolute prefixes, UNC paths,

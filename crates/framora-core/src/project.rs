@@ -45,13 +45,33 @@ impl ProjectManifest {
                 self.schema_version
             ));
         }
+        if self.id.len() < 4
+            || self.id.len() > 120
+            || !self
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err("Project id contains unsupported characters or length".to_string());
+        }
         if self.title.trim().is_empty() || self.title.len() > 200 {
             return Err("Project title must be 1..=200 characters".to_string());
+        }
+        if !matches!(
+            self.aspect_ratio.as_str(),
+            "9:16" | "16:9" | "1:1" | "4:5" | "21:9"
+        ) {
+            return Err(format!("Unsupported aspect ratio: {}", self.aspect_ratio));
         }
         if self.width < 16 || self.height < 16 || self.width > 7680 || self.height > 4320 {
             return Err("Project resolution out of supported bounds".to_string());
         }
-        if self.fps_num == 0 || self.fps_den == 0 || self.fps_num / self.fps_den > 240 {
+        if self.fps_num == 0
+            || self.fps_den == 0
+            || self.fps_den > 1001
+            || self.fps_num > 240_000
+            || self.fps_num / self.fps_den > 240
+        {
             return Err("Project frame rate rational out of supported bounds".to_string());
         }
         Ok(())
@@ -154,6 +174,72 @@ pub fn load_project(root: &Path) -> Result<ProjectManifest, String> {
     let value: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("Malformed project.json: {e}"))?;
     migrate_project_manifest(value)
+}
+
+/// Atomically updates project metadata in `project.json` (and matching dimension fields in
+/// `graph/timeline.json` if present) with rollback on partial write failure.
+pub fn update_project_metadata(
+    root: &Path,
+    title: Option<&str>,
+    aspect_ratio: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps_num: Option<u32>,
+    fps_den: Option<u32>,
+) -> Result<ProjectManifest, String> {
+    let mut manifest = load_project(root)?;
+    if let Some(t) = title {
+        manifest.title = t.trim().to_string();
+    }
+    if let Some(ar) = aspect_ratio {
+        manifest.aspect_ratio = ar.trim().to_string();
+    }
+    if let Some(w) = width {
+        manifest.width = w;
+    }
+    if let Some(h) = height {
+        manifest.height = h;
+    }
+    if let Some(fn_) = fps_num {
+        manifest.fps_num = fn_;
+    }
+    if let Some(fd) = fps_den {
+        manifest.fps_den = fd;
+    }
+    manifest.updated_at = Utc::now().to_rfc3339();
+    manifest.validate()?;
+
+    let proj_path = resolve_contained_path(root, "project.json")?;
+    let prev_proj = std::fs::read(&proj_path).ok();
+    let encoded = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("Failed serializing project manifest: {e}"))?;
+    write_atomic(&proj_path, &encoded)?;
+
+    let timeline_path = resolve_contained_path(root, "graph/timeline.json")?;
+    if timeline_path.is_file() {
+        let tl_res: Result<(), String> = (|| {
+            let raw = std::fs::read_to_string(&timeline_path)
+                .map_err(|e| format!("Failed reading timeline.json: {e}"))?;
+            let mut val: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| format!("Malformed timeline.json: {e}"))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("width".into(), serde_json::json!(manifest.width));
+                obj.insert("height".into(), serde_json::json!(manifest.height));
+                obj.insert("fpsNum".into(), serde_json::json!(manifest.fps_num));
+                obj.insert("fpsDen".into(), serde_json::json!(manifest.fps_den));
+            }
+            let bytes = serde_json::to_vec_pretty(&val).map_err(|e| e.to_string())?;
+            write_atomic(&timeline_path, &bytes)
+        })();
+        if let Err(err) = tl_res {
+            if let Some(prev) = prev_proj {
+                let _ = write_atomic(&proj_path, &prev);
+            }
+            return Err(err);
+        }
+    }
+
+    Ok(manifest)
 }
 
 #[cfg(test)]

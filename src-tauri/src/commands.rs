@@ -1,17 +1,20 @@
 use crate::desktop_runtime::{
-    export_project_to_managed_zip, handle_autosave_recovery, import_local_asset_file,
+    export_project_to_managed_zip, handle_autosave_recovery, import_local_asset_file_scoped,
     import_project_from_zip, load_project_bundle, probe_capabilities_with_cfg,
     render_project_local_with_cfg, resolve_runtime_paths_from_installed,
-    reverse_analyze_local_video_with_cfg, DesktopCapabilitiesReport, LocalRenderRequest,
-    LocalRenderResult, ProjectOpenBundle, ReverseAnalyzeResult,
+    reverse_analyze_local_video_with_cfg, save_project_autosave_draft, sync_project_index_row,
+    update_project_metadata_synced, verify_project_integrity_report, AssetScopeDirs,
+    DesktopCapabilitiesReport, LocalRenderRequest, LocalRenderResult, ProjectMetadataUpdate,
+    ProjectOpenBundle, ReverseAnalyzeResult,
 };
 use crate::keychain::KeychainStore;
 use crate::logging::{read_redacted_log_tail, scrub_secrets};
 use crate::settings::{save_settings_atomic, DesktopSettings};
 use crate::startup::{FrontendStartupReport, StartupMetricsSnapshot, StartupTracker};
-use framora_core::assets::AssetRecord;
+use framora_core::assets::{AssetIntegrityReport, AssetRecord};
 use framora_core::db::LocalDatabase;
 use framora_core::disk::{compute_project_disk_usage, purge_project_cache, ProjectDiskUsage};
+use framora_core::path_guard::is_reparse_or_symlink;
 use framora_core::project::{create_project, ProjectManifest};
 use framora_core::recovery::{create_backup_snapshot, AutosaveDraft};
 use framora_skills::catalog::{curated_skills, CuratedSkillSpec};
@@ -246,20 +249,56 @@ pub fn export_redacted_diagnostics(
     })
 }
 
-/// Looks up a registered project's root path strictly by ID from SQLite — never accepts raw filesystem paths from the webview.
+fn validate_project_id(project_id: &str) -> Result<(), String> {
+    if project_id.len() < 4
+        || project_id.len() > 120
+        || !project_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(
+            "INVALID_PROJECT_ID: Project identifier contains unsafe characters".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Looks up a registered project's root path strictly by ID from SQLite and enforces
+/// containment inside `state.projects_dir` — never accepts raw filesystem paths from the webview.
 fn lookup_project_root(state: &State<'_, AppState>, project_id: &str) -> Result<PathBuf, String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "DB lock poisoned".to_string())?;
-    db.conn()
-        .query_row(
-            "SELECT root_path FROM projects_index WHERE id = ?1",
-            [project_id],
-            |row| row.get::<_, String>(0),
-        )
-        .map(PathBuf::from)
-        .map_err(|_| format!("Project '{project_id}' not found"))
+    validate_project_id(project_id)?;
+    let raw_path = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "DB lock poisoned".to_string())?;
+        db.conn()
+            .query_row(
+                "SELECT root_path FROM projects_index WHERE id = ?1",
+                [project_id],
+                |row| row.get::<_, String>(0),
+            )
+            .map(PathBuf::from)
+            .map_err(|_| format!("Project '{project_id}' not found"))?
+    };
+
+    if is_reparse_or_symlink(&raw_path).unwrap_or(true) {
+        return Err(
+            "PROJECT_ISOLATION_VIOLATION: Project root is missing or a symlink/reparse point"
+                .to_string(),
+        );
+    }
+    let canon_projects = std::fs::canonicalize(&state.projects_dir)
+        .map_err(|e| format!("Projects directory invalid: {e}"))?;
+    let canon_root =
+        std::fs::canonicalize(&raw_path).map_err(|e| format!("Project root inaccessible: {e}"))?;
+    if !canon_root.starts_with(&canon_projects) || canon_root == canon_projects {
+        return Err(
+            "PROJECT_ISOLATION_VIOLATION: Project root escapes workspace projects directory"
+                .to_string(),
+        );
+    }
+    Ok(canon_root)
 }
 
 #[tauri::command]
@@ -626,6 +665,67 @@ pub fn project_open(
     load_project_bundle(&root)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectMetadataRequest {
+    pub project_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub aspect_ratio: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub fps_num: Option<u32>,
+    #[serde(default)]
+    pub fps_den: Option<u32>,
+}
+
+#[tauri::command]
+pub fn project_update_metadata(
+    state: State<'_, AppState>,
+    req: UpdateProjectMetadataRequest,
+) -> Result<ProjectManifest, String> {
+    let root = lookup_project_root(&state, &req.project_id)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    update_project_metadata_synced(
+        &root,
+        &db,
+        ProjectMetadataUpdate {
+            title: req.title.as_deref(),
+            aspect_ratio: req.aspect_ratio.as_deref(),
+            width: req.width,
+            height: req.height,
+            fps_num: req.fps_num,
+            fps_den: req.fps_den,
+        },
+    )
+}
+
+#[tauri::command]
+pub fn project_save_autosave(
+    state: State<'_, AppState>,
+    project_id: String,
+    payload: serde_json::Value,
+) -> Result<AutosaveDraft, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    save_project_autosave_draft(&root, payload)
+}
+
+#[tauri::command]
+pub fn project_verify_integrity(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<AssetIntegrityReport, String> {
+    let root = lookup_project_root(&state, &project_id)?;
+    verify_project_integrity_report(&root)
+}
+
 #[tauri::command]
 pub fn project_recover_autosave(
     state: State<'_, AppState>,
@@ -655,7 +755,11 @@ pub fn project_import_asset(
         .db
         .lock()
         .map_err(|_| "DB lock poisoned".to_string())?;
-    import_local_asset_file(
+    import_local_asset_file_scoped(
+        AssetScopeDirs {
+            data_dir: Some(&state.data_dir),
+            projects_dir: Some(&state.projects_dir),
+        },
         &root,
         &db,
         &req.project_id,
@@ -825,7 +929,10 @@ pub fn skills_approve_and_apply_patch(
         .db
         .lock()
         .map_err(|_| "DB lock poisoned".to_string())?;
-    approve_and_apply_patch(&root, &db, &submission, false)
+    let res = approve_and_apply_patch(&root, &db, &submission, false)?;
+    let manifest_after = framora_core::project::load_project(&root)?;
+    sync_project_index_row(&db, &root, &manifest_after)?;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -840,12 +947,15 @@ pub fn skills_rollback_patch(
         .db
         .lock()
         .map_err(|_| "DB lock poisoned".to_string())?;
-    rollback_patch(
+    let res = rollback_patch(
         &root,
         &db,
         &target_revision_id,
         actor.unwrap_or(SkillActor::HumanUser),
-    )
+    )?;
+    let manifest_after = framora_core::project::load_project(&root)?;
+    sync_project_index_row(&db, &root, &manifest_after)?;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -900,7 +1010,11 @@ pub async fn desktop_reverse_analyze_file(
             .db
             .lock()
             .map_err(|_| "DB lock poisoned".to_string())?;
-        let asset = import_local_asset_file(
+        let asset = import_local_asset_file_scoped(
+            AssetScopeDirs {
+                data_dir: Some(&state.data_dir),
+                projects_dir: Some(&state.projects_dir),
+            },
             &root,
             &db,
             &project_id,

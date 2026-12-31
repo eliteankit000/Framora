@@ -1,6 +1,6 @@
 use crate::catalog::{find_curated_skill, SkillSupportStatus, SkillTrustTier};
 use chrono::Utc;
-use framora_core::archive::import_project_zip_safe;
+use framora_core::archive::extract_zip_archive_safe;
 use framora_core::db::LocalDatabase;
 use framora_core::path_guard::write_atomic;
 use rusqlite::params;
@@ -293,7 +293,7 @@ impl SkillManager {
         let preview_id = format!("skprev_{}", Uuid::new_v4().simple());
         let staging_dir = self.staging_root().join(&preview_id);
         let inspect_dir = staging_dir.join("inspect");
-        import_project_zip_safe(&canon_archive, &inspect_dir)?;
+        extract_zip_archive_safe(&canon_archive, &inspect_dir, true)?;
 
         let manifest_path = inspect_dir.join("skill.json");
         let manifest_raw = std::fs::read_to_string(&manifest_path).map_err(|_| {

@@ -5,7 +5,7 @@ use crate::validator::{
     validate_trigger_and_actor, InstallActor, InstallTriggerSource,
 };
 use chrono::Utc;
-use framora_core::archive::import_project_zip_safe;
+use framora_core::archive::extract_zip_archive_safe;
 use framora_core::db::LocalDatabase;
 use framora_sandbox::{
     ensure_dir_exists, reconcile_stale_grants, strip_protected_dacl_tree, SandboxPolicy,
@@ -879,7 +879,8 @@ impl ToolManager {
                 }
                 log_buf.push_str(&format!("sha256_verified={actual_sha}\n"));
 
-                let unpacked = import_project_zip_safe(&archive_path, &entry.preview.install_dir)?;
+                let unpacked =
+                    extract_zip_archive_safe(&archive_path, &entry.preview.install_dir, false)?;
                 log_buf.push_str(&format!("unpacked_files={unpacked}\n"));
                 strip_protected_dacl_tree(&entry.preview.install_dir)
                     .map_err(|e| format!("ACL normalization failed: {e}"))?;

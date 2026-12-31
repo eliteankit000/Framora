@@ -194,6 +194,13 @@ export interface DesktopRevisionRecord {
   rolledBackFrom: string | null;
 }
 
+export interface DesktopAssetIntegrityReport {
+  checkedAssets: number;
+  verifiedBytes: number;
+  ok: boolean;
+  errors: string[];
+}
+
 export interface DesktopProjectOpenBundle {
   manifest: DesktopProjectSummary & { schemaVersion: number; createdAt: string };
   currentContentHash: string;
@@ -203,6 +210,8 @@ export interface DesktopProjectOpenBundle {
   revisions: DesktopRevisionRecord[];
   autosaveDraft: { savedAt: string; payloadSha256: string; payload: unknown } | null;
   latestOutputs: string[];
+  integrityOk: boolean;
+  integrityErrors: string[];
 }
 
 export interface CuratedSkillSpec {
@@ -408,11 +417,27 @@ export const desktopApi = {
     invokeDesktop<DesktopCapabilitiesReport>('desktop_capabilities', { forceProbe }),
   projectOpen: (projectId: string) =>
     invokeDesktop<DesktopProjectOpenBundle>('project_open', { projectId }),
+  projectUpdateMetadata: (req: {
+    projectId: string;
+    title?: string;
+    aspectRatio?: string;
+    width?: number;
+    height?: number;
+    fpsNum?: number;
+    fpsDen?: number;
+  }) => invokeDesktop<DesktopProjectSummary>('project_update_metadata', { req }),
+  projectSaveAutosave: (projectId: string, payload: unknown) =>
+    invokeDesktop<{ savedAt: string; payloadSha256: string; payload: unknown }>(
+      'project_save_autosave',
+      { projectId, payload },
+    ),
   projectRecoverAutosave: (projectId: string, clear = false) =>
     invokeDesktop<{ savedAt: string; payloadSha256: string; payload: unknown } | null>(
       'project_recover_autosave',
       { projectId, clear },
     ),
+  projectVerifyIntegrity: (projectId: string) =>
+    invokeDesktop<DesktopAssetIntegrityReport>('project_verify_integrity', { projectId }),
   projectImportAsset: (req: {
     projectId: string;
     sourceFilePath: string;

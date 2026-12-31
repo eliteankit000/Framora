@@ -1,9 +1,14 @@
 use framora_core::archive::{export_project_zip, import_project_zip_safe};
-use framora_core::assets::{import_asset_immutable, AssetRecord};
+use framora_core::assets::{
+    import_asset_immutable, verify_project_assets_integrity, AssetIntegrityReport, AssetRecord,
+};
 use framora_core::db::LocalDatabase;
-use framora_core::path_guard::{resolve_contained_path, write_atomic};
-use framora_core::project::{load_project, ProjectManifest};
-use framora_core::recovery::{clear_autosave, recover_autosave, AutosaveDraft};
+use framora_core::path_guard::{is_reparse_or_symlink, resolve_contained_path, write_atomic};
+use framora_core::project::{load_project, update_project_metadata, ProjectManifest};
+use framora_core::recovery::{
+    cleanup_incomplete_project_temps, clear_autosave, recover_autosave, write_autosave,
+    AutosaveDraft, RecoveryCleanupReport,
+};
 use framora_core::revisions::RevisionRecord;
 use framora_media::qa::QaReport;
 use framora_skills::patch::{compute_project_state_hash, TimelineSceneInput};
@@ -42,6 +47,8 @@ pub struct ProjectOpenBundle {
     pub revisions: Vec<RevisionRecord>,
     pub autosave_draft: Option<AutosaveDraft>,
     pub latest_outputs: Vec<String>,
+    pub integrity_ok: bool,
+    pub integrity_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -284,6 +291,8 @@ pub fn load_project_bundle(project_root: &Path) -> Result<ProjectOpenBundle, Str
     latest_outputs.sort();
     latest_outputs.reverse();
 
+    let _ = cleanup_incomplete_project_temps(project_root);
+    let integrity = verify_project_assets_integrity(project_root)?;
     let autosave_draft = recover_autosave(project_root).ok().flatten();
     Ok(ProjectOpenBundle {
         manifest,
@@ -294,13 +303,65 @@ pub fn load_project_bundle(project_root: &Path) -> Result<ProjectOpenBundle, Str
         revisions,
         autosave_draft,
         latest_outputs,
+        integrity_ok: integrity.ok,
+        integrity_errors: integrity.errors,
     })
+}
+
+/// Cleans incomplete `.import_*` staging directories and `.export_*.zip.tmp` files inside
+/// `projects_dir` after a crash or forced termination (never touching committed projects).
+pub fn cleanup_incomplete_workspace_temps(projects_dir: &Path) -> Result<u64, String> {
+    if !projects_dir.is_dir() || is_reparse_or_symlink(projects_dir).unwrap_or(true) {
+        return Ok(0);
+    }
+    let mut cleaned = 0u64;
+    if let Ok(entries) = std::fs::read_dir(projects_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if is_reparse_or_symlink(&p).unwrap_or(true) {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with(".import_") && p.is_dir() {
+                    if std::fs::remove_dir_all(&p).is_ok() {
+                        cleaned += 1;
+                    }
+                } else if p.is_dir() && name.ends_with(".framora") {
+                    if let Ok(rep) = cleanup_incomplete_project_temps(&p) {
+                        cleaned += rep.removed_temp_files;
+                    }
+                }
+            }
+        }
+    }
+    let exports_dir = projects_dir.join("exports");
+    if exports_dir.is_dir() && !is_reparse_or_symlink(&exports_dir).unwrap_or(true) {
+        if let Ok(entries) = std::fs::read_dir(&exports_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if is_reparse_or_symlink(&p).unwrap_or(true) {
+                    continue;
+                }
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with(".export_")
+                        && name.ends_with(".tmp")
+                        && p.is_file()
+                        && std::fs::remove_file(&p).is_ok()
+                    {
+                        cleaned += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(cleaned)
 }
 
 pub fn handle_autosave_recovery(
     project_root: &Path,
     clear: bool,
 ) -> Result<Option<AutosaveDraft>, String> {
+    let _ = cleanup_incomplete_project_temps(project_root);
     if clear {
         clear_autosave(project_root)?;
         Ok(None)
@@ -309,7 +370,140 @@ pub fn handle_autosave_recovery(
     }
 }
 
-pub fn import_local_asset_file(
+pub fn save_project_autosave_draft(
+    project_root: &Path,
+    payload: Value,
+) -> Result<AutosaveDraft, String> {
+    write_autosave(project_root, payload)?;
+    recover_autosave(project_root)?
+        .ok_or_else(|| "Autosave disappeared immediately after atomic write".to_string())
+}
+
+pub fn verify_project_integrity_report(
+    project_root: &Path,
+) -> Result<AssetIntegrityReport, String> {
+    let _ = load_project(project_root)?;
+    verify_project_assets_integrity(project_root)
+}
+
+pub fn recover_project_temps(project_root: &Path) -> Result<RecoveryCleanupReport, String> {
+    cleanup_incomplete_project_temps(project_root)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProjectMetadataUpdate<'a> {
+    pub title: Option<&'a str>,
+    pub aspect_ratio: Option<&'a str>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps_num: Option<u32>,
+    pub fps_den: Option<u32>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AssetScopeDirs<'a> {
+    pub data_dir: Option<&'a Path>,
+    pub projects_dir: Option<&'a Path>,
+}
+
+pub fn update_project_metadata_synced(
+    project_root: &Path,
+    db: &LocalDatabase,
+    update: ProjectMetadataUpdate<'_>,
+) -> Result<ProjectManifest, String> {
+    let updated = update_project_metadata(
+        project_root,
+        update.title,
+        update.aspect_ratio,
+        update.width,
+        update.height,
+        update.fps_num,
+        update.fps_den,
+    )?;
+    sync_project_index_row(db, project_root, &updated)?;
+    let _ = db.record_audit(
+        "user",
+        "project.update_metadata",
+        &updated.id,
+        &json!({ "title": updated.title, "aspectRatio": updated.aspect_ratio }).to_string(),
+    );
+    Ok(updated)
+}
+
+pub fn sync_project_index_row(
+    db: &LocalDatabase,
+    project_root: &Path,
+    manifest: &ProjectManifest,
+) -> Result<(), String> {
+    db.conn()
+        .execute(
+            "UPDATE projects_index
+             SET title = ?2, schema_version = ?3, aspect_ratio = ?4, fps_num = ?5, fps_den = ?6,
+                 width = ?7, height = ?8, active_revision_id = ?9, updated_at = ?10, root_path = ?11
+             WHERE id = ?1",
+            rusqlite::params![
+                manifest.id,
+                manifest.title,
+                manifest.schema_version,
+                manifest.aspect_ratio,
+                manifest.fps_num,
+                manifest.fps_den,
+                manifest.width,
+                manifest.height,
+                manifest.active_revision_id,
+                manifest.updated_at,
+                strip_win_verbatim(project_root)
+                    .to_string_lossy()
+                    .to_string(),
+            ],
+        )
+        .map_err(|e| format!("Failed syncing projects_index for {}: {e}", manifest.id))?;
+    Ok(())
+}
+
+fn ensure_isolated_asset_source(
+    data_dir: Option<&Path>,
+    projects_dir: Option<&Path>,
+    project_root: &Path,
+    source_path: &Path,
+) -> Result<(), String> {
+    if is_reparse_or_symlink(source_path).map_err(|e| format!("Source asset inaccessible: {e}"))? {
+        return Err(
+            "PROJECT_ISOLATION_VIOLATION: Symlinks and NTFS reparse points cannot be imported"
+                .to_string(),
+        );
+    }
+    let canon_src = std::fs::canonicalize(source_path)
+        .map_err(|e| format!("Source asset inaccessible: {e}"))?;
+    let canon_proj = std::fs::canonicalize(project_root)
+        .map_err(|e| format!("Project root inaccessible: {e}"))?;
+
+    if let Some(p_dir) = projects_dir.or_else(|| project_root.parent()) {
+        if let Ok(canon_projects) = std::fs::canonicalize(p_dir) {
+            if canon_src.starts_with(&canon_projects) && !canon_src.starts_with(&canon_proj) {
+                return Err(
+                    "PROJECT_ISOLATION_VIOLATION: Cannot import unauthorized files from another project directory."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if let Some(d_dir) = data_dir {
+        if let Ok(canon_data) = std::fs::canonicalize(d_dir) {
+            if canon_src.starts_with(&canon_data) && !canon_src.starts_with(&canon_proj) {
+                return Err(
+                    "STORAGE_ISOLATION_VIOLATION: Cannot import internal FRAMORA runtime/database files as project assets."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn import_local_asset_file_scoped(
+    scope: AssetScopeDirs<'_>,
     project_root: &Path,
     db: &LocalDatabase,
     project_id: &str,
@@ -327,7 +521,9 @@ pub fn import_local_asset_file(
                 .to_string(),
         );
     }
-    let rec = import_asset_immutable(project_root, Path::new(trimmed), role, rights_confirmed)?;
+    let src = Path::new(trimmed);
+    ensure_isolated_asset_source(scope.data_dir, scope.projects_dir, project_root, src)?;
+    let rec = import_asset_immutable(project_root, src, role, rights_confirmed)?;
     let _ = db.record_audit(
         "user",
         "project.import_asset",
@@ -335,6 +531,28 @@ pub fn import_local_asset_file(
         &json!({ "assetId": rec.asset_id, "sha256": rec.sha256 }).to_string(),
     );
     Ok(rec)
+}
+
+pub fn import_local_asset_file(
+    project_root: &Path,
+    db: &LocalDatabase,
+    project_id: &str,
+    source_path: &str,
+    role: &str,
+    rights_confirmed: bool,
+) -> Result<AssetRecord, String> {
+    import_local_asset_file_scoped(
+        AssetScopeDirs {
+            data_dir: None,
+            projects_dir: project_root.parent(),
+        },
+        project_root,
+        db,
+        project_id,
+        source_path,
+        role,
+        rights_confirmed,
+    )
 }
 
 pub fn export_project_to_managed_zip(
@@ -366,10 +584,31 @@ pub fn import_project_from_zip(
     db: &LocalDatabase,
     zip_path: &Path,
 ) -> Result<ProjectManifest, String> {
+    std::fs::create_dir_all(projects_dir)
+        .map_err(|e| format!("Failed creating projects directory: {e}"))?;
     let staging = projects_dir.join(format!(".import_{}", Uuid::new_v4().simple()));
     let res = (|| -> Result<ProjectManifest, String> {
         import_project_zip_safe(zip_path, &staging)?;
-        let manifest = load_project(&staging)?;
+        let mut manifest = load_project(&staging)?;
+        let original_id = manifest.id.clone();
+
+        // Never overwrite an existing indexed project row or root directory on ID collision.
+        let exists_count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM projects_index WHERE id = ?1",
+                [&manifest.id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if exists_count > 0 {
+            manifest.id = format!("prj_{}", Uuid::new_v4().simple());
+            manifest.updated_at = chrono::Utc::now().to_rfc3339();
+            let encoded = serde_json::to_vec_pretty(&manifest)
+                .map_err(|e| format!("Failed rewriting restored project manifest id: {e}"))?;
+            write_atomic(&resolve_contained_path(&staging, "project.json")?, &encoded)?;
+        }
+
         let target_dir = projects_dir.join(format!(
             "imported_{}.framora",
             &Uuid::new_v4().simple().to_string()[..10]
@@ -380,7 +619,7 @@ pub fn import_project_from_zip(
         let now = chrono::Utc::now().to_rfc3339();
         db.conn()
             .execute(
-                "INSERT OR REPLACE INTO projects_index (id, title, root_path, schema_version, aspect_ratio, fps_num, fps_den, width, height, active_revision_id, last_opened_at, created_at, updated_at)
+                "INSERT INTO projects_index (id, title, root_path, schema_version, aspect_ratio, fps_num, fps_den, width, height, active_revision_id, last_opened_at, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 rusqlite::params![
                     manifest.id,
@@ -399,7 +638,12 @@ pub fn import_project_from_zip(
                 ],
             )
             .map_err(|e| format!("Failed indexing imported project: {e}"))?;
-        let _ = db.record_audit("user", "project.import_zip", &manifest.id, "{}");
+        let _ = db.record_audit(
+            "user",
+            "project.import_zip",
+            &manifest.id,
+            &json!({ "originalProjectId": original_id }).to_string(),
+        );
         Ok(manifest)
     })();
     if staging.exists() {
@@ -467,6 +711,13 @@ pub fn render_project_local_with_cfg(
                 .to_string(),
         );
     };
+    let asset_check = verify_project_assets_integrity(project_root)?;
+    if !asset_check.ok {
+        return Err(format!(
+            "ASSET_INTEGRITY_FAILED: Refusing render with corrupted/missing assets: {}",
+            asset_check.errors.join("; ")
+        ));
+    }
     let live_hash = compute_project_state_hash(project_root)?;
     if live_hash != req.expected_content_hash {
         return Err(
