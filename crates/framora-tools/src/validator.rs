@@ -267,7 +267,10 @@ fn tokenize_no_shell(raw: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-fn check_no_elevation_or_escape_tokens(tokens: &[String]) -> Result<(), String> {
+fn check_no_elevation_or_escape_tokens(
+    tokens: &[String],
+    allowed_test_fixture_dir: Option<&Path>,
+) -> Result<(), String> {
     let blocked_bins = [
         "runas",
         "runas.exe",
@@ -310,13 +313,16 @@ fn check_no_elevation_or_escape_tokens(tokens: &[String]) -> Result<(), String> 
 
     for tok in tokens {
         let lower = tok.to_ascii_lowercase();
+        let is_validated_test_fixture = allowed_test_fixture_dir.is_some()
+            && lower.starts_with("file://")
+            && validate_download_url(tok, allowed_test_fixture_dir).is_ok();
         if lower.contains("runas")
             || lower.contains("allusers")
             || lower.contains("--system")
             || lower.contains("c:\\windows")
             || lower.contains("c:/windows")
-            || lower.contains("c:\\users")
-            || lower.contains("c:/users")
+            || (!is_validated_test_fixture
+                && (lower.contains("c:\\users") || lower.contains("c:/users")))
             || lower.contains("system32")
             || lower.contains("hklm")
             || lower.contains("localmachine")
@@ -371,7 +377,7 @@ fn parse_and_rewrite_command_install_unchecked(
     allowed_test_fixture_dir: Option<&Path>,
 ) -> Result<RewrittenCommand, String> {
     let tokens = tokenize_no_shell(raw_command)?;
-    check_no_elevation_or_escape_tokens(&tokens)?;
+    check_no_elevation_or_escape_tokens(&tokens, allowed_test_fixture_dir)?;
 
     let rest: &[String] = match tokens.as_slice() {
         [a, b, tail @ ..] if a.eq_ignore_ascii_case("pip") && b.eq_ignore_ascii_case("install") => {
@@ -522,6 +528,26 @@ mod tests {
         let outside_uri = Url::from_file_path(&outside_bad).unwrap().to_string();
         assert!(validate_download_url(&outside_uri, Some(&fix_dir)).is_err());
         assert!(validate_download_url("http://example.com/evil.zip", Some(&fix_dir)).is_err());
+
+        let inside_fix = fix_dir.join("ok-0.1.0-py3-none-any.whl");
+        std::fs::write(&inside_fix, b"x").unwrap();
+        let inside_uri = Url::from_file_path(&inside_fix).unwrap().to_string();
+        assert!(parse_and_rewrite_command_install_unchecked(
+            &format!("pip install {inside_uri}"),
+            py,
+            &cache,
+            &target,
+            Some(&fix_dir),
+        )
+        .is_ok());
+        assert!(parse_and_rewrite_command_install_unchecked(
+            &format!("pip install {inside_uri}"),
+            py,
+            &cache,
+            &target,
+            None,
+        )
+        .is_err());
 
         let ok_pure = parse_and_rewrite_command_install_unchecked(
             "pip install opencv-python-headless==5.1.0.95",
