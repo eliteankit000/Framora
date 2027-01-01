@@ -1352,6 +1352,7 @@ impl SandboxedChild {
         tool_path_entries: &[PathBuf],
     ) -> Result<Self, SandboxError> {
         policy.validate().map_err(SandboxError::InvalidPolicy)?;
+        crate::path_safety::validate_sandbox_args(args)?;
 
         let (use_lpac, use_install_net) = match policy.tier {
             SandboxTier::AppContainerZeroCap => (false, false),
@@ -1397,12 +1398,10 @@ impl SandboxedChild {
         };
 
         let exe_canon = canonicalize_verified_sandbox_path(executable, false, false)?;
-        if !exe_canon.is_file() {
-            return Err(SandboxError::UnsafePath {
-                path: exe_canon,
-                reason: "Executable is not a regular file".to_string(),
-            });
-        }
+        crate::path_safety::verify_executable_integrity(
+            &exe_canon,
+            policy.expected_executable_sha256.as_deref(),
+        )?;
 
         let mut ro_inputs = Vec::new();
         for inp in &policy.readonly_input_dirs {
@@ -2090,6 +2089,7 @@ impl SandboxedChild {
         policy: &SandboxPolicy,
         tool_path_entries: &[PathBuf],
     ) -> Result<Self, SandboxError> {
+        crate::path_safety::validate_sandbox_args(args)?;
         crate::path_safety::validate_raw_host_path(&policy.scratch_dir)?;
         crate::path_safety::reject_reparse_points_along_path(&policy.scratch_dir)?;
         std::fs::create_dir_all(&policy.scratch_dir).map_err(|e| SandboxError::UnsafePath {
@@ -2119,12 +2119,10 @@ impl SandboxedChild {
         };
 
         let exe_canon = canonicalize_verified_sandbox_path(executable, false, false)?;
-        if !exe_canon.is_file() {
-            return Err(SandboxError::UnsafePath {
-                path: exe_canon,
-                reason: "Executable is not a regular file".to_string(),
-            });
-        }
+        crate::path_safety::verify_executable_integrity(
+            &exe_canon,
+            policy.expected_executable_sha256.as_deref(),
+        )?;
         let mut ro_inputs = Vec::new();
         for inp in &policy.readonly_input_dirs {
             let clean =

@@ -224,11 +224,15 @@ fn win_main() {
         }
         "env-secret" => {
             let secret = std::env::var("FRAMORA_TEST_SECRET").ok();
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
             println!(
                 "{}",
                 serde_json::json!({
                     "hasSecret": secret.is_some(),
                     "secretValue": secret,
+                    "cwd": cwd,
                 })
             );
             std::process::exit(0);

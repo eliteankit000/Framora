@@ -130,4 +130,40 @@ mod tests {
             "expected RestrictedTokenFallback allowed by policy for vm_test_probe"
         );
     }
+
+    #[test]
+    fn rejects_control_char_args_and_tampered_executable_hash() {
+        use crate::path_safety::{validate_sandbox_args, verify_executable_integrity};
+
+        assert!(validate_sandbox_args(&["-version".into(), "input.mp4".into()]).is_ok());
+        assert!(validate_sandbox_args(&["-c".into(), "import sys\nprint('ok')".into()]).is_ok());
+        for bad_arg in ["bad\0arg", "bad\rarg", "bad\narg", "bad\x07arg"] {
+            let err = validate_sandbox_args(&[bad_arg.to_string()])
+                .expect_err("control characters in subprocess args must be rejected fail-closed");
+            assert!(
+                err.to_string().contains("SANDBOX_UNSAFE_ARG_CONTROL_CHAR"),
+                "unexpected arg error: {err}"
+            );
+        }
+        assert!(validate_sandbox_args(&["-c".into(), "import os\0evil".into()]).is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut policy = SandboxPolicy::default_confined(tmp.path().to_path_buf());
+        policy.expected_executable_sha256 = Some("not-a-valid-sha256".to_string());
+        assert!(policy.validate().is_err());
+
+        let fake_exe = tmp.path().join("worker.exe");
+        std::fs::write(&fake_exe, b"trusted-worker-binary-v1").unwrap();
+        let (real_hash, _) = framora_core::path_guard::sha256_file(&fake_exe).unwrap();
+        assert!(verify_executable_integrity(&fake_exe, Some(&real_hash)).is_ok());
+
+        std::fs::write(&fake_exe, b"replaced-trojan-binary").unwrap();
+        let err = verify_executable_integrity(&fake_exe, Some(&real_hash))
+            .expect_err("tampered/replaced executable must fail closed before spawn");
+        assert!(
+            err.to_string()
+                .contains("SANDBOX_EXECUTABLE_SHA256_MISMATCH"),
+            "unexpected hash mismatch error: {err}"
+        );
+    }
 }

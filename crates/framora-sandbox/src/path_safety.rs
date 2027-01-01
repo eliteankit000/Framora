@@ -389,3 +389,65 @@ pub fn canonicalize_verified_sandbox_path(
     }
     Ok(clean)
 }
+
+/// Rejects Win32 command-line control-character smuggling (`NUL`, non-tab control chars, and
+/// `CR`/`LF` outside an explicit `-c` interpreter script argument).
+pub fn validate_sandbox_args(args: &[String]) -> Result<(), SandboxError> {
+    for (idx, arg) in args.iter().enumerate() {
+        let is_c_script_body = idx > 0 && args[idx - 1] == "-c";
+        for ch in arg.chars() {
+            if ch == '\0' || ch == '\x7f' {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "SANDBOX_UNSAFE_ARG_CONTROL_CHAR: argument index {idx} contains disallowed NUL/DEL byte"
+                )));
+            }
+            if ch == '\r' || ch == '\n' {
+                if !is_c_script_body {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "SANDBOX_UNSAFE_ARG_CONTROL_CHAR: argument index {idx} contains disallowed CR/LF newline"
+                    )));
+                }
+                continue;
+            }
+            if (ch as u32) < 0x20 && ch != '\t' {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "SANDBOX_UNSAFE_ARG_CONTROL_CHAR: argument index {idx} contains disallowed control char U+{:04X}",
+                    ch as u32
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that the canonicalized target executable is a regular file and, when pinned by policy,
+/// matches the expected SHA-256 digest prior to process creation.
+pub fn verify_executable_integrity(
+    exe_canon: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<(), SandboxError> {
+    if !exe_canon.is_file() {
+        return Err(SandboxError::UnsafePath {
+            path: exe_canon.to_path_buf(),
+            reason: "Executable is not a regular file".to_string(),
+        });
+    }
+    if let Some(expected) = expected_sha256 {
+        let trimmed = expected.trim();
+        let (actual, _) = framora_core::path_guard::sha256_file(exe_canon).map_err(|reason| {
+            SandboxError::UnsafePath {
+                path: exe_canon.to_path_buf(),
+                reason,
+            }
+        })?;
+        if !actual.eq_ignore_ascii_case(trimmed) {
+            return Err(SandboxError::UnsafePath {
+                path: exe_canon.to_path_buf(),
+                reason: format!(
+                    "SANDBOX_EXECUTABLE_SHA256_MISMATCH: expected {trimmed}, got {actual}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}

@@ -81,6 +81,9 @@ pub struct SandboxPolicy {
     /// that `framora-netguard` must block via kernel WFP before launching a `RestrictedTokenFallback` worker.
     #[serde(default)]
     pub extra_netguard_blocked_exes: Vec<PathBuf>,
+    /// Optional lowercase hex SHA-256 digest pinning the canonical target executable before spawn.
+    #[serde(default)]
+    pub expected_executable_sha256: Option<String>,
     /// Explicit tool class enforcing ADR-001 Amendment 1: `RestrictedTokenFallback` is restricted
     /// strictly to `"hyperframes"`, `"threejs"`, or `"vm_test_probe"`.
     #[serde(default)]
@@ -110,6 +113,7 @@ impl SandboxPolicy {
             grant_executable_parent_rx: true,
             strict_hardlink_check: true,
             extra_netguard_blocked_exes: Vec::new(),
+            expected_executable_sha256: None,
             tool_id: None,
             tier: if cfg!(windows) {
                 SandboxTier::AppContainerZeroCap
@@ -222,6 +226,15 @@ impl SandboxPolicy {
                     "readonlyToolDirs entry must be absolute: {}",
                     p.display()
                 ));
+            }
+        }
+        if let Some(ref hash) = self.expected_executable_sha256 {
+            let clean = hash.trim();
+            if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(
+                    "expectedExecutableSha256 must be a 64-character hex SHA-256 digest"
+                        .to_string(),
+                );
             }
         }
         let is_tool_installer_net = self.tier == SandboxTier::AppContainerInstallInternet

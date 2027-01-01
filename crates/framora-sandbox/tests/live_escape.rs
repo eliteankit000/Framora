@@ -1512,3 +1512,90 @@ fn canary_filesystem_isolation_and_readonly_inputs_for_restricted_token_fallback
         &format!("RestrictedTokenFallback wrote host HKCU registry: {w_reg_out}"),
     );
 }
+
+#[test]
+fn blocks_malformed_args_exe_replacement_and_cwd_escape() {
+    let _leak_guard = ProcessLeakGuard::new();
+    let base = TempDir::new().unwrap();
+    let scratch = base.path().join("arg_exe_scratch");
+    let journal = base.path().join("arg_exe_journal");
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    // 1. NUL / CR / LF injection in subprocess arguments fails closed BEFORE spawning.
+    let pol = base_policy(
+        scratch.clone(),
+        journal.clone(),
+        SandboxTier::AppContainerZeroCap,
+    );
+    for injected in [
+        "ok\0--evil".to_string(),
+        "ok\r--evil".to_string(),
+        "ok\n--evil".to_string(),
+    ] {
+        let err = SandboxedChild::spawn(&probe_path(), &[injected], &pol, &[])
+            .err()
+            .expect("control characters in arguments must fail closed before spawn");
+        assert!(
+            matches!(err, SandboxError::InvalidPolicy(_))
+                && err.to_string().contains("SANDBOX_UNSAFE_ARG_CONTROL_CHAR"),
+            "unexpected arg error: {err}"
+        );
+    }
+
+    // 2. Pinning expected_executable_sha256 detects post-install binary replacement fail-closed.
+    let staged_tool_dir = base.path().join("staged_tool");
+    std::fs::create_dir_all(&staged_tool_dir).unwrap();
+    let probe_copy = staged_tool_dir.join("probe_pinned.exe");
+    std::fs::copy(probe_path(), &probe_copy).unwrap();
+    let (pinned_sha256, _) = framora_core::path_guard::sha256_file(&probe_copy).unwrap();
+
+    let mut pinned_pol = base_policy(
+        scratch.clone(),
+        journal.clone(),
+        SandboxTier::AppContainerZeroCap,
+    );
+    pinned_pol.readonly_tool_dirs = vec![staged_tool_dir.clone()];
+    pinned_pol.expected_executable_sha256 = Some(pinned_sha256.clone());
+
+    std::env::set_var("FRAMORA_TEST_SECRET", "appcontainer-secret-no-leak");
+    let mut child =
+        SandboxedChild::spawn(&probe_copy, &["env-secret".into()], &pinned_pol, &[]).unwrap();
+    let sid = child.sid_string().to_string();
+    let profile = child.profile_name().to_string();
+    let _ = child.wait_timeout(Duration::from_secs(10)).unwrap();
+    let mut stdout_str = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        use std::io::Read;
+        let _ = out.read_to_string(&mut stdout_str);
+    }
+    child.cleanup().unwrap();
+    std::env::remove_var("FRAMORA_TEST_SECRET");
+    assert!(!dacl_contains_sid_str(&scratch, &sid).unwrap());
+    assert!(!appcontainer_profile_exists(&profile));
+
+    // 3. Working directory is forcibly pinned to scratch_dir and parent env secret stripped.
+    let j: serde_json::Value = serde_json::from_str(stdout_str.trim()).unwrap();
+    assert_eq!(j["hasSecret"], false);
+    let child_cwd = PathBuf::from(j["cwd"].as_str().unwrap());
+    let scratch_canon = std::fs::canonicalize(&scratch).unwrap();
+    let cwd_canon = std::fs::canonicalize(&child_cwd).unwrap();
+    assert_eq!(
+        cwd_canon, scratch_canon,
+        "sandboxed CWD must stay confined to scratch_dir"
+    );
+
+    // Mutate 1 byte of the pinned binary to simulate executable replacement; spawn MUST fail closed.
+    let mut bytes = std::fs::read(&probe_copy).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    std::fs::write(&probe_copy, &bytes).unwrap();
+    let swap_err = SandboxedChild::spawn(&probe_copy, &["env-secret".into()], &pinned_pol, &[])
+        .err()
+        .expect("replaced/tampered executable must fail closed before spawn");
+    assert!(
+        swap_err
+            .to_string()
+            .contains("SANDBOX_EXECUTABLE_SHA256_MISMATCH"),
+        "unexpected exe swap error: {swap_err}"
+    );
+}

@@ -209,6 +209,7 @@ pub fn run() {
             commands::tools_approve_preview,
             commands::tools_execute_install,
             commands::tools_uninstall,
+            commands::tools_revoke,
             commands::tools_read_install_log,
             commands::desktop_capabilities,
             commands::project_open,

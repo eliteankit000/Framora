@@ -1,4 +1,7 @@
 use crate::catalog::{find_catalog_tool, CatalogToolSpec, InstallMethod, ToolSupportStatus};
+use crate::manifest::{
+    expected_target_arch, verify_signed_manifest, Tier1SignedManifest, TrustedManifestKey,
+};
 use crate::validator::{
     ensure_non_elevated, format_display_command, parse_and_rewrite_command_install,
     sha256_file_hex, sha256_str_hex, validate_download_url, validate_safe_segment,
@@ -7,6 +10,7 @@ use crate::validator::{
 use chrono::Utc;
 use framora_core::archive::extract_zip_archive_safe;
 use framora_core::db::LocalDatabase;
+use framora_media::discovery::{classify_ffmpeg_license, FfmpegDiscovery};
 use framora_sandbox::{
     ensure_dir_exists, reconcile_stale_grants, strip_protected_dacl_tree, SandboxPolicy,
     SandboxTier,
@@ -104,6 +108,10 @@ pub struct ToolManagerConfig {
     pub curl_exe: PathBuf,
     /// Read-only local directory allowed ONLY in isolated tests for staging offline `.zip`/`.whl`/`.tar.gz` fixtures.
     pub allowed_test_fixture_dir: Option<PathBuf>,
+    /// Pinned Ed25519 verifying public keys allowed to authorize signed Tier-1 manifests.
+    pub trusted_manifest_keys: Vec<TrustedManifestKey>,
+    /// Optional local test CA certificate PEM path allowed ONLY in isolated TLS tests.
+    pub allowed_test_ca_cert: Option<PathBuf>,
 }
 
 impl ToolManagerConfig {
@@ -118,7 +126,19 @@ impl ToolManagerConfig {
                 PathBuf::from("/usr/bin/curl")
             },
             allowed_test_fixture_dir: None,
+            trusted_manifest_keys: Vec::new(),
+            allowed_test_ca_cert: None,
         }
+    }
+
+    pub fn with_trusted_manifest_key(mut self, key: TrustedManifestKey) -> Self {
+        self.trusted_manifest_keys.push(key);
+        self
+    }
+
+    pub fn with_allowed_test_ca_cert(mut self, ca_cert: PathBuf) -> Self {
+        self.allowed_test_ca_cert = Some(ca_cert);
+        self
     }
 
     pub fn with_lazy_python_discovery(mut self) -> Self {
@@ -147,6 +167,10 @@ pub struct InstallPreview {
     pub admin_blocked: bool,
     pub internet_only_during_install: bool,
     pub runtime_network_off: bool,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default)]
+    pub manifest_key_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +200,10 @@ pub struct InstalledToolRecord {
     pub installed_at: String,
     pub command_sha256: Option<String>,
     pub install_log_path: Option<PathBuf>,
+    #[serde(default)]
+    pub signature_ok: bool,
+    #[serde(default)]
+    pub binary_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +221,7 @@ pub struct ToolExecutionResult {
 enum PlannedAction {
     ZipArchive {
         expected_sha256: String,
+        source_url: String,
         executable: PathBuf,
         args: Vec<String>,
         relative_exe_path: Option<String>,
@@ -226,6 +255,14 @@ struct OnDiskToolManifest {
     command_sha256: String,
     install_log_path: PathBuf,
     installed_at: String,
+    #[serde(default)]
+    signature_ok: bool,
+    #[serde(default)]
+    manifest_key_id: Option<String>,
+    #[serde(default)]
+    relative_exe_path: Option<String>,
+    #[serde(default)]
+    binary_sha256: Option<String>,
 }
 
 pub struct ToolManager {
@@ -339,10 +376,6 @@ impl ToolManager {
                             )
                         )
                     })?;
-                let parsed = validate_download_url(
-                    raw_url,
-                    self.config.allowed_test_fixture_dir.as_deref(),
-                )?;
                 let expected_sha = expected_sha256_override
                     .map(|s| s.trim().to_ascii_lowercase())
                     .or_else(|| spec.expected_sha256.clone())
@@ -351,46 +384,20 @@ impl ToolManager {
                         format!("Pinned SHA-256 checksum missing or invalid for {}", spec.id)
                     })?;
 
-                let dl_scratch = staging_dir.join("dl-scratch");
-                let archive_dest = dl_scratch.join("archive.zip");
-                let proto = if parsed.scheme() == "https" {
-                    "=https"
-                } else {
-                    "=https,file"
-                };
-                let args = vec![
-                    "-fL".to_string(),
-                    "--proto".to_string(),
-                    proto.to_string(),
-                    "-o".to_string(),
-                    archive_dest.to_string_lossy().to_string(),
-                    parsed.to_string(),
-                ];
-                let exact_command = format!(
-                    "{} && unzip-safe(sha256={}) -> {}",
-                    format_display_command(&self.config.curl_exe, &args),
-                    &expected_sha[..12],
-                    install_dir.display()
-                );
-                self.register_pending(
+                self.prepare_zip_archive_preview(
                     preview_id,
-                    spec,
+                    spec.clone(),
                     clean_id,
                     clean_ver,
-                    parsed.to_string(),
-                    Some(expected_sha.clone()),
+                    raw_url,
+                    expected_sha,
                     install_dir,
-                    exact_command,
-                    false,
-                    PlannedAction::ZipArchive {
-                        expected_sha256: expected_sha,
-                        executable: self.config.curl_exe.clone(),
-                        args,
-                        relative_exe_path: find_rel_exe(tool_id),
-                        smoke_args: find_smoke_args(tool_id),
-                    },
                     staging_dir,
+                    find_rel_exe(tool_id),
+                    find_smoke_args(tool_id),
                     is_update,
+                    false,
+                    None,
                 )
             }
             InstallMethod::PythonPackages => {
@@ -433,10 +440,210 @@ impl ToolManager {
                     },
                     staging_dir,
                     is_update,
+                    false,
+                    None,
                 )
             }
             InstallMethod::Unsupported => Err("Unsupported catalog install method".to_string()),
         }
+    }
+
+    /// Prepares a One-Click install preview from an Ed25519-signed Tier-1 manifest.
+    /// Enforces signature verification, host architecture match, manifest/SQLite revocations,
+    /// HTTPS URL validation, and pinned SHA-256 checksums before user confirmation.
+    pub fn preview_signed_manifest_install(
+        &self,
+        db: &LocalDatabase,
+        manifest: &Tier1SignedManifest,
+        tool_id: &str,
+        trigger: InstallTriggerSource,
+        actor: InstallActor,
+        is_update: bool,
+    ) -> Result<InstallPreview, String> {
+        validate_trigger_and_actor(trigger, actor, false, false)?;
+        ensure_non_elevated()?;
+
+        let verified_key = verify_signed_manifest(manifest, &self.config.trusted_manifest_keys)?;
+        let entry = manifest
+            .tools
+            .iter()
+            .find(|t| t.tool_id == tool_id)
+            .ok_or_else(|| {
+                format!(
+                    "UNKNOWN_TOOL: '{}' not found in signed manifest '{}'",
+                    tool_id, manifest.manifest_id
+                )
+            })?;
+
+        let host_arch = expected_target_arch();
+        if entry.arch != host_arch {
+            return Err(format!(
+                "UNSUPPORTED_TOOL_ARCH: '{}' targets '{}', but host requires '{}'",
+                entry.tool_id, entry.arch, host_arch
+            ));
+        }
+
+        if entry.revoked {
+            return Err(format!(
+                "TOOL_REVOKED: {}@{} marked revoked in signed manifest: {}",
+                entry.tool_id,
+                entry.version,
+                entry
+                    .revocation_reason
+                    .as_deref()
+                    .unwrap_or("Revoked by publisher manifest")
+            ));
+        }
+        if let Some(rev) = manifest.revoked_tools.iter().find(|r| {
+            r.tool_id == entry.tool_id
+                && (r.version.is_none() || r.version.as_deref() == Some(entry.version.as_str()))
+        }) {
+            return Err(format!(
+                "TOOL_REVOKED: {}@{} appears in signed manifest revocation list: {}",
+                entry.tool_id, entry.version, rev.reason
+            ));
+        }
+
+        let clean_id = validate_safe_segment("tool_id", &entry.tool_id)?;
+        let clean_ver = validate_safe_segment("version", &entry.version)?;
+        ensure_not_revoked(db, &clean_id, &clean_ver)?;
+
+        let expected_sha = entry.sha256.trim().to_ascii_lowercase();
+        if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Pinned SHA-256 checksum invalid in signed manifest for {}",
+                clean_id
+            ));
+        }
+
+        let preview_id = format!("prev_{}", Uuid::new_v4().simple());
+        let install_dir = self.installed_root().join(&clean_id).join(&clean_ver);
+        let staging_dir = self.staging_root().join(&preview_id);
+
+        let catalog_spec = find_catalog_tool(&clean_id);
+        let rel_exe = entry.relative_exe_path.clone().or_else(|| {
+            catalog_spec
+                .as_ref()
+                .and_then(|s| s.relative_exe_path.clone())
+        });
+        let smoke_args = if !entry.smoke_args.is_empty() {
+            entry.smoke_args.clone()
+        } else {
+            catalog_spec
+                .as_ref()
+                .map(|s| s.smoke_args.clone())
+                .unwrap_or_default()
+        };
+        let spec = CatalogToolSpec {
+            id: clean_id.clone(),
+            name: catalog_spec
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| clean_id.clone()),
+            version: clean_ver.clone(),
+            publisher: entry.publisher.clone(),
+            trust_tier: "tier1_curated".to_string(),
+            license: entry.license.clone(),
+            copyleft_warning: catalog_spec.and_then(|s| s.copyleft_warning),
+            support_status: ToolSupportStatus::Supported,
+            unsupported_reason: None,
+            install_method: InstallMethod::ZipArchive,
+            source_url: Some(entry.source_url.clone()),
+            expected_sha256: Some(expected_sha.clone()),
+            pip_packages: vec![],
+            smoke_args: smoke_args.clone(),
+            relative_exe_path: rel_exe.clone(),
+        };
+
+        self.prepare_zip_archive_preview(
+            preview_id,
+            spec,
+            clean_id,
+            clean_ver,
+            &entry.source_url,
+            expected_sha,
+            install_dir,
+            staging_dir,
+            rel_exe,
+            smoke_args,
+            is_update,
+            true,
+            Some(verified_key.key_id.clone()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_zip_archive_preview(
+        &self,
+        preview_id: String,
+        spec: CatalogToolSpec,
+        clean_id: String,
+        clean_ver: String,
+        raw_url: &str,
+        expected_sha: String,
+        install_dir: PathBuf,
+        staging_dir: PathBuf,
+        relative_exe_path: Option<String>,
+        smoke_args: Vec<String>,
+        is_update: bool,
+        signature_verified: bool,
+        manifest_key_id: Option<String>,
+    ) -> Result<InstallPreview, String> {
+        let parsed =
+            validate_download_url(raw_url, self.config.allowed_test_fixture_dir.as_deref())?;
+        let dl_scratch = staging_dir.join("dl-scratch");
+        let archive_dest = dl_scratch.join("archive.zip");
+        let proto = if parsed.scheme() == "https" {
+            "=https"
+        } else {
+            "=https,file"
+        };
+        let mut args = vec!["-fL".to_string(), "--proto".to_string(), proto.to_string()];
+        if parsed.scheme() == "https" {
+            if let Some(ref ca_cert) = self.config.allowed_test_ca_cert {
+                if is_test_private_https_url(&parsed) {
+                    let canon_ca = strip_windows_verbatim(
+                        std::fs::canonicalize(ca_cert)
+                            .map_err(|e| format!("Invalid test CA cert path: {e}"))?,
+                    );
+                    args.push("--cacert".to_string());
+                    args.push(canon_ca.to_string_lossy().to_string());
+                }
+            }
+        }
+        args.push("-o".to_string());
+        args.push(archive_dest.to_string_lossy().to_string());
+        args.push(parsed.to_string());
+
+        let exact_command = format!(
+            "{} && unzip-safe(sha256={}) -> {}",
+            format_display_command(&self.config.curl_exe, &args),
+            &expected_sha[..12],
+            install_dir.display()
+        );
+        self.register_pending(
+            preview_id,
+            spec,
+            clean_id,
+            clean_ver,
+            parsed.to_string(),
+            Some(expected_sha.clone()),
+            install_dir,
+            exact_command,
+            false,
+            PlannedAction::ZipArchive {
+                expected_sha256: expected_sha,
+                source_url: parsed.to_string(),
+                executable: self.config.curl_exe.clone(),
+                args,
+                relative_exe_path,
+                smoke_args,
+            },
+            staging_dir,
+            is_update,
+            signature_verified,
+            manifest_key_id,
+        )
     }
 
     /// Prepares an Advanced-mode command install preview strictly after rejecting elevation,
@@ -515,6 +722,8 @@ impl ToolManager {
             },
             staging_dir,
             false,
+            false,
+            None,
         )
     }
 
@@ -533,6 +742,8 @@ impl ToolManager {
         action: PlannedAction,
         staging_dir: PathBuf,
         is_update: bool,
+        signature_verified: bool,
+        manifest_key_id: Option<String>,
     ) -> Result<InstallPreview, String> {
         let command_sha256 = sha256_str_hex(&exact_command);
         let preview = InstallPreview {
@@ -553,6 +764,8 @@ impl ToolManager {
             admin_blocked: true,
             internet_only_during_install: true,
             runtime_network_off: true,
+            signature_verified,
+            manifest_key_id,
         };
         let mut map = self
             .pending
@@ -637,6 +850,7 @@ impl ToolManager {
             entry.preview.is_command_mode,
             advanced_tools_enabled,
         )?;
+        ensure_not_revoked(db, &entry.preview.tool_id, &entry.preview.version)?;
 
         if entry.preview.command_sha256 != receipt.command_sha256 {
             return Err(
@@ -667,6 +881,7 @@ impl ToolManager {
             if let Some(parent) = backup_dir.parent() {
                 ensure_dir_exists(parent)?;
             }
+            let _ = set_tree_readonly(&entry.preview.install_dir, false);
             std::fs::rename(&entry.preview.install_dir, &backup_dir).map_err(|e| {
                 format!("Failed backing up existing tool version before update: {e}")
             })?;
@@ -705,6 +920,21 @@ impl ToolManager {
                 );
                 let _ = std::fs::write(&log_path, &log_text);
 
+                let (relative_exe_path, binary_sha256) = match &entry.action {
+                    PlannedAction::ZipArchive {
+                        relative_exe_path: Some(ref rel),
+                        ..
+                    } => {
+                        let exe_path = framora_core::path_guard::resolve_contained_path(
+                            &entry.preview.install_dir,
+                            rel,
+                        )?;
+                        let exe_hash = sha256_file_hex(&exe_path)?;
+                        (Some(rel.clone()), Some(exe_hash))
+                    }
+                    _ => (None, None),
+                };
+
                 let installed_at = Utc::now().to_rfc3339();
                 let manifest = OnDiskToolManifest {
                     tool_id: entry.preview.tool_id.clone(),
@@ -717,33 +947,40 @@ impl ToolManager {
                     command_sha256: entry.preview.command_sha256.clone(),
                     install_log_path: log_path.clone(),
                     installed_at: installed_at.clone(),
+                    signature_ok: entry.preview.signature_verified,
+                    manifest_key_id: entry.preview.manifest_key_id.clone(),
+                    relative_exe_path,
+                    binary_sha256: binary_sha256.clone(),
                 };
                 let manifest_path = entry
                     .preview
                     .install_dir
                     .join(".framora-tool-manifest.json");
-                let _ = std::fs::write(
+                std::fs::write(
                     &manifest_path,
                     serde_json::to_string_pretty(&manifest).unwrap_or_default(),
-                );
+                )
+                .map_err(|e| format!("Failed writing tool manifest: {e}"))?;
 
-                // Normalize ACLs one final time after manifest creation
+                // Normalize ACLs one final time and mark installed files read-only.
                 let _ = strip_protected_dacl_tree(&entry.preview.install_dir);
+                let _ = set_tree_readonly(&entry.preview.install_dir, true);
                 let _ = std::fs::remove_dir_all(&entry.staging_dir);
                 let _ = reconcile_stale_grants(&journal_dir);
 
                 let install_dir_str = entry.preview.install_dir.to_string_lossy().to_string();
+                let sig_ok_int = i32::from(entry.preview.signature_verified);
                 db.conn()
                     .execute(
                         "INSERT INTO tools_registry (tool_id, version, trust_tier, publisher, license, source_url, sha256, signature_ok, install_dir, health_status, installed_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 'healthy', ?9)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'healthy', ?10)
                          ON CONFLICT(tool_id, version) DO UPDATE SET
                            trust_tier = excluded.trust_tier,
                            publisher = excluded.publisher,
                            license = excluded.license,
                            source_url = excluded.source_url,
                            sha256 = excluded.sha256,
-                           signature_ok = 1,
+                           signature_ok = excluded.signature_ok,
                            install_dir = excluded.install_dir,
                            health_status = 'healthy',
                            installed_at = excluded.installed_at",
@@ -755,6 +992,7 @@ impl ToolManager {
                             entry.preview.license,
                             entry.preview.source_url,
                             recorded_sha,
+                            sig_ok_int,
                             install_dir_str,
                             installed_at,
                         ],
@@ -792,6 +1030,8 @@ impl ToolManager {
                     installed_at,
                     command_sha256: Some(entry.preview.command_sha256),
                     install_log_path: Some(log_path),
+                    signature_ok: entry.preview.signature_verified,
+                    binary_sha256,
                 })
             }
             Err(err) => {
@@ -831,8 +1071,10 @@ impl ToolManager {
         match &entry.action {
             PlannedAction::ZipArchive {
                 expected_sha256,
+                source_url,
                 executable,
                 args,
+                relative_exe_path,
                 ..
             } => {
                 let dl_scratch = entry.staging_dir.join("dl-scratch");
@@ -843,6 +1085,17 @@ impl ToolManager {
                 pol.tier = SandboxTier::AppContainerInstallInternet;
                 pol.allow_network = true;
                 pol.allow_installer_private_network = false;
+                if let Some(ref ca_cert) = self.config.allowed_test_ca_cert {
+                    if let Ok(parsed) = url::Url::parse(source_url) {
+                        if parsed.scheme() == "https" && is_test_private_https_url(&parsed) {
+                            pol.allow_installer_private_network = true;
+                            if let Some(ca_parent) = ca_cert.parent() {
+                                pol.readonly_input_dirs
+                                    .push(strip_windows_verbatim(ca_parent.to_path_buf()));
+                            }
+                        }
+                    }
+                }
                 if let Some(ref fix_dir) = self.config.allowed_test_fixture_dir {
                     pol.readonly_input_dirs.push(fix_dir.clone());
                 }
@@ -881,6 +1134,10 @@ impl ToolManager {
 
                 let unpacked =
                     extract_zip_archive_safe(&archive_path, &entry.preview.install_dir, false)?;
+                unwrap_single_top_dir_if_needed(
+                    &entry.preview.install_dir,
+                    relative_exe_path.as_deref(),
+                )?;
                 log_buf.push_str(&format!("unpacked_files={unpacked}\n"));
                 strip_protected_dacl_tree(&entry.preview.install_dir)
                     .map_err(|e| format!("ACL normalization failed: {e}"))?;
@@ -1051,6 +1308,7 @@ impl ToolManager {
         args: &[String],
         scratch_dir: &Path,
     ) -> Result<ToolExecutionResult, String> {
+        ensure_not_revoked(db, tool_id, version)?;
         let rec = self
             .list_installed(db)?
             .into_iter()
@@ -1062,39 +1320,59 @@ impl ToolManager {
                 rec.health_status
             ));
         }
-        let manifest_check = rec.install_dir.join(".framora-tool-manifest.json");
-        if !manifest_check.is_file() {
-            return Err("Tool manifest missing from install folder".to_string());
-        }
+        let manifest_path = rec.install_dir.join(".framora-tool-manifest.json");
+        let manifest_raw = std::fs::read_to_string(&manifest_path)
+            .map_err(|_| "Tool manifest missing or unreadable from install folder".to_string())?;
+        let manifest: OnDiskToolManifest = serde_json::from_str(&manifest_raw)
+            .map_err(|e| format!("TOOL_MANIFEST_CORRUPT: {e}"))?;
 
-        let (exe, tool_dirs, path_entries): (PathBuf, Vec<PathBuf>, Vec<PathBuf>) =
-            if let Some(rel) = relative_exe {
-                let candidate = strip_windows_verbatim(
-                    framora_core::path_guard::resolve_contained_path(&rec.install_dir, rel)?,
-                );
-                if !candidate.is_file() {
-                    return Err(format!(
-                        "Installed executable missing: {}",
-                        candidate.display()
-                    ));
+        let (exe, tool_dirs, path_entries, pinned_exe_sha): (
+            PathBuf,
+            Vec<PathBuf>,
+            Vec<PathBuf>,
+            Option<String>,
+        ) = if let Some(rel) = relative_exe {
+            let candidate = strip_windows_verbatim(
+                framora_core::path_guard::resolve_contained_path(&rec.install_dir, rel)?,
+            );
+            if !candidate.is_file() {
+                return Err(format!(
+                    "Installed executable missing: {}",
+                    candidate.display()
+                ));
+            }
+            let norm_req_rel = rel.replace('\\', "/");
+            let mut expected_sha = None;
+            if let (Some(ref mf_rel), Some(ref mf_sha)) =
+                (&manifest.relative_exe_path, &manifest.binary_sha256)
+            {
+                if mf_rel.replace('\\', "/") == norm_req_rel {
+                    let actual_sha = sha256_file_hex(&candidate)?;
+                    if !actual_sha.eq_ignore_ascii_case(mf_sha) {
+                        return Err(format!(
+                            "TOOL_TAMPERED_EXECUTABLE: {tool_id}@{version} executable SHA-256 mismatch (expected {mf_sha}, got {actual_sha})"
+                        ));
+                    }
+                    expected_sha = Some(mf_sha.clone());
                 }
-                let mut pe = Vec::new();
-                if let Some(p) = candidate.parent() {
-                    pe.push(p.to_path_buf());
-                }
-                (candidate, vec![rec.install_dir.clone()], pe)
-            } else {
-                let py = self
-                    .resolve_python_exe()
-                    .ok_or_else(|| "PYTHON_MISSING: Python runtime unavailable".to_string())?;
-                let mut dirs = vec![rec.install_dir.clone()];
-                let mut pe = Vec::new();
-                if let Some(p) = py.parent() {
-                    dirs.push(p.to_path_buf());
-                    pe.push(p.to_path_buf());
-                }
-                (py, dirs, pe)
-            };
+            }
+            let mut pe = Vec::new();
+            if let Some(p) = candidate.parent() {
+                pe.push(p.to_path_buf());
+            }
+            (candidate, vec![rec.install_dir.clone()], pe, expected_sha)
+        } else {
+            let py = self
+                .resolve_python_exe()
+                .ok_or_else(|| "PYTHON_MISSING: Python runtime unavailable".to_string())?;
+            let mut dirs = vec![rec.install_dir.clone()];
+            let mut pe = Vec::new();
+            if let Some(p) = py.parent() {
+                dirs.push(p.to_path_buf());
+                pe.push(p.to_path_buf());
+            }
+            (py, dirs, pe, None)
+        };
 
         let journal_dir = self.config.tools_root.join(".acl-journal");
         let mut pol = SandboxPolicy::for_tool(&rec.tool_id, scratch_dir.to_path_buf());
@@ -1102,6 +1380,7 @@ impl ToolManager {
         pol.allow_network = false;
         pol.readonly_tool_dirs = tool_dirs;
         pol.acl_journal_dir = Some(journal_dir);
+        pol.expected_executable_sha256 = pinned_exe_sha;
         pol.validate()?;
 
         let out = run_simple_sandbox_command(&exe, args, &pol, &path_entries, None)?;
@@ -1121,11 +1400,95 @@ impl ToolManager {
         })
     }
 
+    /// Runs `ffmpeg -version` inside `AppContainerZeroCap` (network OFF) and classifies its build license tier.
+    pub fn inspect_ffmpeg_license(
+        &self,
+        db: &LocalDatabase,
+        tool_id: &str,
+        version: &str,
+        relative_exe: Option<&str>,
+        scratch_dir: &Path,
+    ) -> Result<FfmpegDiscovery, String> {
+        let rel = relative_exe.unwrap_or("bin/ffmpeg.exe");
+        let out = self.run_installed_tool(
+            db,
+            tool_id,
+            version,
+            Some(rel),
+            &["-version".to_string()],
+            scratch_dir,
+        )?;
+        if out.exit_code != Some(0) || out.timed_out {
+            return Err(format!(
+                "FFmpeg license inspection failed (exit={:?}, timed_out={}): {}",
+                out.exit_code,
+                out.timed_out,
+                out.stderr.trim()
+            ));
+        }
+        Ok(classify_ffmpeg_license(&out.stdout))
+    }
+
+    /// Records a revocation in SQLite and marks matching installed tool versions as revoked fail-closed.
+    pub fn revoke_tool(
+        &self,
+        db: &LocalDatabase,
+        tool_id: &str,
+        version: Option<&str>,
+        reason: &str,
+    ) -> Result<(), String> {
+        let clean_id = validate_safe_segment("tool_id", tool_id)?;
+        let clean_reason = reason.trim();
+        if clean_reason.is_empty() {
+            return Err("Revocation reason cannot be empty".to_string());
+        }
+        let clean_ver = match version {
+            Some(v) => Some(validate_safe_segment("version", v)?),
+            None => None,
+        };
+        let now = Utc::now().to_rfc3339();
+        db.conn()
+            .execute(
+                "INSERT INTO revocations (entity_kind, entity_id, version_constraint, reason, revoked_at)
+                 VALUES ('tool', ?1, ?2, ?3, ?4)
+                 ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
+                   version_constraint = excluded.version_constraint,
+                   reason = excluded.reason,
+                   revoked_at = excluded.revoked_at",
+                params![clean_id, clean_ver, clean_reason, now],
+            )
+            .map_err(|e| format!("Failed recording revocation: {e}"))?;
+
+        if let Some(ref v) = clean_ver {
+            db.conn()
+                .execute(
+                    "UPDATE tools_registry SET health_status = 'revoked' WHERE tool_id = ?1 AND version = ?2",
+                    params![clean_id, v],
+                )
+                .map_err(|e| format!("Failed marking tool revoked: {e}"))?;
+        } else {
+            db.conn()
+                .execute(
+                    "UPDATE tools_registry SET health_status = 'revoked' WHERE tool_id = ?1",
+                    params![clean_id],
+                )
+                .map_err(|e| format!("Failed marking tool revoked: {e}"))?;
+        }
+
+        let _ = db.record_audit(
+            "user",
+            "tool.revoke",
+            &clean_id,
+            &serde_json::json!({ "version": clean_ver, "reason": clean_reason }).to_string(),
+        );
+        Ok(())
+    }
+
     pub fn list_installed(&self, db: &LocalDatabase) -> Result<Vec<InstalledToolRecord>, String> {
         let mut stmt = db
             .conn()
             .prepare(
-                "SELECT tool_id, version, trust_tier, publisher, license, source_url, sha256, install_dir, health_status, installed_at
+                "SELECT tool_id, version, trust_tier, publisher, license, source_url, sha256, install_dir, health_status, installed_at, signature_ok
                  FROM tools_registry ORDER BY tool_id ASC, installed_at DESC",
             )
             .map_err(|e| format!("Failed querying tools_registry: {e}"))?;
@@ -1147,7 +1510,9 @@ impl ToolManager {
                     install_dir,
                     health_status: row.get(8)?,
                     installed_at: row.get(9)?,
+                    signature_ok: row.get::<_, i32>(10)? != 0,
                     command_sha256: manifest.as_ref().map(|m| m.command_sha256.clone()),
+                    binary_sha256: manifest.as_ref().and_then(|m| m.binary_sha256.clone()),
                     install_log_path: manifest.map(|m| m.install_log_path),
                 })
             })
@@ -1179,6 +1544,7 @@ impl ToolManager {
             if !canon_target.starts_with(&canon_base) {
                 return Err("Refusing uninstall outside installed tools root".to_string());
             }
+            let _ = set_tree_readonly(&canon_target, false);
             std::fs::remove_dir_all(&canon_target)
                 .map_err(|e| format!("Failed deleting tool directory: {e}"))?;
             if let Some(parent) = canon_target.parent() {
@@ -1235,11 +1601,129 @@ fn find_smoke_args(tool_id: &str) -> Vec<String> {
 
 fn restore_backup_on_fail(target: &Path, backup: &Path, had_existing: bool) {
     if target.exists() {
+        let _ = set_tree_readonly(target, false);
         let _ = std::fs::remove_dir_all(target);
     }
     if had_existing && backup.exists() {
         let _ = std::fs::rename(backup, target);
     }
+}
+
+fn is_test_private_https_url(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    }
+    false
+}
+
+fn ensure_not_revoked(db: &LocalDatabase, tool_id: &str, version: &str) -> Result<(), String> {
+    let mut stmt = db
+        .conn()
+        .prepare(
+            "SELECT version_constraint, reason FROM revocations WHERE entity_kind IN ('tool', 'version') AND entity_id = ?1",
+        )
+        .map_err(|e| format!("Failed checking tool revocations: {e}"))?;
+    let rows = stmt
+        .query_map([tool_id], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("Failed querying tool revocations: {e}"))?;
+    for r in rows {
+        let (constraint, reason) = r.map_err(|e| format!("Revocation row error: {e}"))?;
+        let matches = match constraint.as_deref().map(str::trim) {
+            None | Some("") | Some("*") => true,
+            Some(c) => c == version,
+        };
+        if matches {
+            return Err(format!("TOOL_REVOKED: {tool_id}@{version}: {reason}"));
+        }
+    }
+    Ok(())
+}
+
+fn unwrap_single_top_dir_if_needed(
+    install_dir: &Path,
+    relative_exe_path: Option<&str>,
+) -> Result<(), String> {
+    let Some(rel_exe) = relative_exe_path else {
+        return Ok(());
+    };
+    if framora_core::path_guard::resolve_contained_path(install_dir, rel_exe)
+        .map(|p| p.is_file())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(install_dir)
+        .map_err(|e| format!("Failed reading install_dir: {e}"))?
+        .filter_map(|res| res.ok().map(|e| e.path()))
+        .collect();
+    if entries.len() != 1 {
+        return Ok(());
+    }
+    let single = entries.remove(0);
+    if !single.is_dir() {
+        return Ok(());
+    }
+    if !framora_core::path_guard::resolve_contained_path(&single, rel_exe)
+        .map(|p| p.is_file())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    for child in std::fs::read_dir(&single).map_err(|e| e.to_string())? {
+        let child_path = child.map_err(|e| e.to_string())?.path();
+        let Some(name) = child_path.file_name() else {
+            continue;
+        };
+        let dest = install_dir.join(name);
+        std::fs::rename(&child_path, &dest).map_err(|e| {
+            format!(
+                "Failed flattening archive root '{}' -> '{}': {e}",
+                child_path.display(),
+                dest.display()
+            )
+        })?;
+    }
+    let _ = std::fs::remove_dir(&single);
+    Ok(())
+}
+
+fn set_tree_readonly(root: &Path, readonly: bool) -> Result<(), String> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let rd = std::fs::read_dir(&cur).map_err(|e| format!("Readonly walk error: {e}"))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("Readonly entry error: {e}"))?;
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else {
+                let mut perms = meta.permissions();
+                perms.set_readonly(readonly);
+                std::fs::set_permissions(&p, perms).map_err(|e| {
+                    format!(
+                        "Failed setting readonly={readonly} on '{}': {e}",
+                        p.display()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn hash_dir_manifest(root: &Path) -> Result<String, String> {

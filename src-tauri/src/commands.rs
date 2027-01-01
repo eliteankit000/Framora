@@ -593,6 +593,22 @@ pub fn tools_uninstall(
 }
 
 #[tauri::command]
+pub fn tools_revoke(
+    state: State<'_, AppState>,
+    tool_id: String,
+    version: Option<String>,
+    reason: String,
+) -> Result<(), String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock poisoned".to_string())?;
+    state
+        .tool_manager
+        .revoke_tool(&db, &tool_id, version.as_deref(), &reason)
+}
+
+#[tauri::command]
 pub fn tools_read_install_log(
     state: State<'_, AppState>,
     tool_id: String,
