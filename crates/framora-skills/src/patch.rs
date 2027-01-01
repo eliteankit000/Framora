@@ -31,6 +31,7 @@ pub struct TimelineSceneInput {
 pub enum PatchOperation {
     SetScript {
         title: String,
+        #[serde(rename = "narrationText", alias = "narration_text")]
         narration_text: String,
         segments: Vec<String>,
     },
@@ -40,11 +41,15 @@ pub enum PatchOperation {
     SetRenderProfile {
         width: u32,
         height: u32,
+        #[serde(rename = "fpsNum", alias = "fps_num")]
         fps_num: u32,
+        #[serde(rename = "fpsDen", alias = "fps_den")]
         fps_den: u32,
+        #[serde(rename = "engineId", alias = "engine_id")]
         engine_id: String,
     },
     AttachLocalAsset {
+        #[serde(rename = "assetId", alias = "asset_id")]
         asset_id: String,
         role: String,
     },

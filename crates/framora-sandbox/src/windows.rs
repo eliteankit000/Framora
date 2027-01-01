@@ -86,7 +86,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
-    GetCurrentProcessId, GetExitCodeProcess, GetProcessHandleCount,
+    GetCurrentProcessId, GetExitCodeProcess, GetProcessHandleCount, GetStartupInfoW,
     InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
     ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
@@ -94,6 +94,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    STARTUPINFOW,
 };
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
 
@@ -1831,6 +1832,7 @@ impl SandboxedChild {
         let cmd_str = cmd_parts.join(" ");
         let mut cmd_wide = str_to_wide_null(&cmd_str);
         let cwd_wide = to_wide_null(scratch_canon.as_os_str());
+        let mut desktop_wide_override = build_sandbox_desktop_override_wide();
 
         let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -1838,6 +1840,9 @@ impl SandboxedChild {
         si_ex.StartupInfo.hStdInput = stdin_pipe.read;
         si_ex.StartupInfo.hStdOutput = stdout_pipe.write;
         si_ex.StartupInfo.hStdError = stderr_pipe.write;
+        if let Some(ref mut desk) = desktop_wide_override {
+            si_ex.StartupInfo.lpDesktop = desk.as_mut_ptr();
+        }
         si_ex.lpAttributeList = attr_list;
 
         const DETACHED_PROCESS_FLAG: u32 = 0x0000_0008;
@@ -2516,6 +2521,7 @@ impl SandboxedChild {
         let cmd_str = cmd_parts.join(" ");
         let mut cmd_wide = str_to_wide_null(&cmd_str);
         let cwd_wide = to_wide_null(scratch_canon.as_os_str());
+        let mut desktop_wide_override = build_sandbox_desktop_override_wide();
 
         let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -2523,6 +2529,9 @@ impl SandboxedChild {
         si_ex.StartupInfo.hStdInput = stdin_pipe.read;
         si_ex.StartupInfo.hStdOutput = stdout_pipe.write;
         si_ex.StartupInfo.hStdError = stderr_pipe.write;
+        if let Some(ref mut desk) = desktop_wide_override {
+            si_ex.StartupInfo.lpDesktop = desk.as_mut_ptr();
+        }
         si_ex.lpAttributeList = attr_list;
 
         const DETACHED_PROCESS_FLAG: u32 = 0x0000_0008;
@@ -2746,4 +2755,76 @@ pub fn strip_protected_dacl_tree(root: &Path) -> Result<usize, SandboxError> {
     let mut count = 0usize;
     walk_clear(root, 0, &mut count)?;
     Ok(count)
+}
+
+/// Resolves an explicit `WinSta0\Default` desktop override when the parent process
+/// inherited a non-`Default` custom `WinSta0` desktop (e.g. an automated headless
+/// runner's `exebox-*` desktop) where AppContainer `user32.dll`/`gdi32.dll`
+/// initialization would fail with `0xC0000142`. Standard interactive desktops
+/// (`WinSta0\Default`) and non-interactive service window stations return `None`.
+fn resolve_sandbox_desktop_override_for_name(parent_desktop: Option<&str>) -> Option<&'static str> {
+    let raw = parent_desktop?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if (!lower.contains('\\') && lower != "default")
+        || (lower.starts_with("winsta0\\") && lower != "winsta0\\default")
+    {
+        return Some("WinSta0\\Default");
+    }
+    None
+}
+
+fn current_process_desktop_name() -> Option<String> {
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    unsafe { GetStartupInfoW(&mut si) };
+    if si.lpDesktop.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *si.lpDesktop.add(len) != 0 && len < 1024 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(si.lpDesktop, len);
+        Some(String::from_utf16_lossy(slice))
+    }
+}
+
+fn build_sandbox_desktop_override_wide() -> Option<Vec<u16>> {
+    let current = current_process_desktop_name();
+    resolve_sandbox_desktop_override_for_name(current.as_deref()).map(str_to_wide_null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_sandbox_desktop_override_for_name;
+
+    #[test]
+    fn desktop_override_only_targets_custom_winsta0_desktops() {
+        assert_eq!(resolve_sandbox_desktop_override_for_name(None), None);
+        assert_eq!(resolve_sandbox_desktop_override_for_name(Some("")), None);
+        assert_eq!(
+            resolve_sandbox_desktop_override_for_name(Some("WinSta0\\Default")),
+            None
+        );
+        assert_eq!(
+            resolve_sandbox_desktop_override_for_name(Some("Default")),
+            None
+        );
+        assert_eq!(
+            resolve_sandbox_desktop_override_for_name(Some("Service-0x0-3e7$\\Default")),
+            None
+        );
+        assert_eq!(
+            resolve_sandbox_desktop_override_for_name(Some("exebox-TTS2GYT3RDCDW3YXWW4LA25HDN")),
+            Some("WinSta0\\Default")
+        );
+        assert_eq!(
+            resolve_sandbox_desktop_override_for_name(Some("WinSta0\\exebox-test")),
+            Some("WinSta0\\Default")
+        );
+    }
 }

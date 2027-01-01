@@ -299,3 +299,60 @@ fn hash_bound_ai_patch_pipeline_enforces_dry_run_stale_hash_rollback_and_policy(
     .unwrap();
     assert_eq!(script_after["title"], "Launch Pitch");
 }
+
+#[test]
+fn patch_operation_ipc_accepts_typescript_camelcase_json_contract() {
+    let ts_proposal_json = serde_json::json!({
+        "summary": "IPC camelCase regression check",
+        "skillId": "kinetic_typography_cards",
+        "baseRevisionId": null,
+        "baseContentHash": "a".repeat(64),
+        "proposedBy": "human_user",
+        "operations": [
+            {
+                "op": "set_script",
+                "title": "Offline Episode One",
+                "narrationText": "Offline deterministic studio narration.",
+                "segments": ["Hook Card", "Main Sequence"]
+            },
+            {
+                "op": "set_timeline_scenes",
+                "scenes": [
+                    {
+                        "index": 0,
+                        "durationSec": 2.0,
+                        "title": "Scene 1",
+                        "bodyText": "Body",
+                        "engineId": "python_pillow"
+                    }
+                ]
+            },
+            {
+                "op": "set_render_profile",
+                "width": 540,
+                "height": 960,
+                "fpsNum": 30,
+                "fpsDen": 1,
+                "engineId": "python_pillow"
+            },
+            {
+                "op": "attach_local_asset",
+                "assetId": "ast_0123456789abcdef",
+                "role": "visual"
+            }
+        ]
+    });
+    let parsed: AiPatchProposal =
+        serde_json::from_value(ts_proposal_json).expect("camelCase TypeScript IPC JSON parses");
+    assert_eq!(parsed.operations.len(), 4);
+    let round_val = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(
+        round_val["operations"][0]["narrationText"],
+        "Offline deterministic studio narration."
+    );
+    assert_eq!(round_val["operations"][2]["fpsNum"], 30);
+    assert_eq!(
+        round_val["operations"][3]["assetId"],
+        "ast_0123456789abcdef"
+    );
+}
