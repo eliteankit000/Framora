@@ -2024,10 +2024,21 @@ impl SandboxedChild {
 
         // Now that this supervisor holds zero handles to the child processes or Job Object,
         // verify kernel rundown removes all observed PIDs from the active process table cleanly.
-        if let Err(lingering) = wait_pids_terminated(&observed_pids, Duration::from_secs(3)) {
+        if let Err(lingering) = wait_pids_terminated(&observed_pids, Duration::from_secs(10)) {
             if first_err.is_none() {
+                let diag: Vec<String> = lingering
+                    .iter()
+                    .map(|&p| {
+                        format!(
+                            "{p}(alive={},snap={})",
+                            is_pid_alive(p),
+                            process_in_os_snapshot(p)
+                        )
+                    })
+                    .collect();
                 first_err = Some(SandboxError::SpawnFailed(format!(
-                    "Sandboxed process(es) still present in OS process table after cleanup timeout: {lingering:?}"
+                    "Sandboxed process(es) still present in OS process table after cleanup timeout: [{}]",
+                    diag.join(", ")
                 )));
             }
         }
