@@ -182,6 +182,9 @@ fn extract_zip_core(
         if entry.is_symlink() {
             return Err("Symlink entry inside project archive rejected".to_string());
         }
+        if std::str::from_utf8(entry.name_raw()).is_err() {
+            return Err("Invalid non-UTF-8 filename inside archive rejected".to_string());
+        }
         if let Some(mode) = entry.unix_mode() {
             let ftype = mode & 0o170000;
             if ftype != 0 && ftype != 0o100000 && ftype != 0o040000 {

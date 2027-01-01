@@ -53,8 +53,14 @@ pub fn is_reparse_or_symlink(path: &Path) -> std::io::Result<bool> {
 /// Validates a relative path strictly against traversal, absolute prefixes, UNC paths,
 /// NTFS alternate data streams (`:`), and Windows reserved device names.
 pub fn validate_relative_path(rel: &str) -> Result<PathBuf, String> {
-    if rel.trim().is_empty() || rel.contains('\0') {
-        return Err("Relative path must be non-empty and contain no NUL bytes".to_string());
+    if rel.trim().is_empty()
+        || rel.contains('\0')
+        || rel.chars().any(|c| c.is_control() || c == '\u{FFFD}')
+    {
+        return Err(
+            "Relative path must be valid non-empty UTF-8 with no control or NUL characters"
+                .to_string(),
+        );
     }
     if rel.starts_with('/') || rel.starts_with('\\') || rel.starts_with("//") {
         return Err(format!("Absolute or UNC path rejected: {rel}"));

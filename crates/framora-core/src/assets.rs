@@ -7,6 +7,12 @@ use walkdir::WalkDir;
 
 pub const MAX_SINGLE_ASSET_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB hard cap
 
+const SUPPORTED_ASSET_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "svg", "mp4", "mov", "mkv", "webm", "avi",
+    "m4v", "wav", "mp3", "aac", "flac", "ogg", "m4a", "glb", "gltf", "obj", "exr", "blend", "srt",
+    "vtt", "ass", "json", "txt",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetRecord {
@@ -113,12 +119,30 @@ pub fn import_asset_immutable(
         return Err("Source asset exceeds maximum allowed size".to_string());
     }
 
+    let role_trimmed = role.trim();
+    if role_trimmed.is_empty()
+        || role_trimmed.len() > 64
+        || !role_trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(
+            "INVALID_ASSET_ROLE: Asset role must be 1..=64 ASCII slug characters".to_string(),
+        );
+    }
+
     let (sha, total) = sha256_file(source_path)?;
     let ext = source_path
         .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or_else(|| "bin".to_string());
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && SUPPORTED_ASSET_EXTS.contains(&e.as_str()))
+        .ok_or_else(|| {
+            format!(
+                "UNSUPPORTED_MEDIA_TYPE: Unsupported or disallowed asset extension on '{}'",
+                source_path.display()
+            )
+        })?;
 
     let rel = format!("assets/sha256/{}/{}.{}", &sha[..2], sha, ext);
     let dest = resolve_contained_path(project_root, &rel)?;
@@ -165,7 +189,7 @@ pub fn import_asset_immutable(
         bytes: total,
         ext,
         stored_rel_path: rel,
-        role: role.to_string(),
+        role: role_trimmed.to_string(),
         rights_confirmed,
         rights_recorded_at: if rights_confirmed {
             Some(now.clone())

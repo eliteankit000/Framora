@@ -47,6 +47,15 @@ impl LocalDatabase {
 
         let db = Self { conn };
         db.apply_migrations()?;
+        let qc: String = db
+            .conn
+            .query_row("PRAGMA quick_check(1);", [], |row| row.get(0))
+            .map_err(|e| format!("CORRUPT_DATABASE: integrity check query failed: {e}"))?;
+        if !qc.eq_ignore_ascii_case("ok") {
+            return Err(format!(
+                "CORRUPT_DATABASE: PRAGMA quick_check returned '{qc}'"
+            ));
+        }
         Ok(db)
     }
 

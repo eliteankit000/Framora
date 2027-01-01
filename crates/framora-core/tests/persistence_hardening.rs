@@ -1,7 +1,8 @@
 use framora_core::archive::{export_project_zip, import_project_zip_safe};
 use framora_core::assets::{import_asset_immutable, verify_project_assets_integrity};
+use framora_core::db::LocalDatabase;
 use framora_core::disk::{compute_project_disk_usage, preflight_disk_guard, purge_project_cache};
-use framora_core::path_guard::sha256_bytes;
+use framora_core::path_guard::{resolve_contained_path, sha256_bytes, sha256_file};
 use framora_core::project::{
     create_project, load_project, migrate_project_manifest, update_project_metadata,
     ProjectManifest,
@@ -11,6 +12,7 @@ use framora_core::recovery::{
     write_autosave,
 };
 use framora_core::revisions::{commit_revision, rollback_to_revision};
+use rusqlite::params;
 use std::io::Write;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -559,4 +561,184 @@ fn framora_malicious_archive_rejection_matrix() {
         assert!(err.contains("ARCHIVE_ASSET_INTEGRITY_FAILED"), "{err}");
         assert!(!dest.exists());
     }
+
+    // 8. Raw non-UTF-8 / control-char filename inside archive must fail closed
+    {
+        let zp_nonutf8 = tmp.path().join("nonutf8.zip");
+        {
+            let f = std::fs::File::create(&zp_nonutf8).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file("project.json", opts).unwrap();
+            zw.write_all(&valid_manifest).unwrap();
+            zw.start_file("assets/assets_index.json", opts).unwrap();
+            zw.write_all(empty_idx).unwrap();
+            zw.start_file("graph/evil\x01name.json", opts).unwrap();
+            zw.write_all(b"{}").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(import_project_zip_safe(&zp_nonutf8, &tmp.path().join("out_ctrl")).is_err());
+
+        // Flip raw byte in zip filename to invalid UTF-8 0xFF and confirm rejection
+        let mut raw = std::fs::read(&zp_nonutf8).unwrap();
+        let needle = b"graph/evil\x01name.json";
+        for pos in raw
+            .windows(needle.len())
+            .enumerate()
+            .filter_map(|(idx, w)| if w == needle { Some(idx) } else { None })
+            .collect::<Vec<_>>()
+        {
+            raw[pos + 10] = 0xFF;
+        }
+        let zp_bad_utf8 = tmp.path().join("raw_bad_utf8.zip");
+        std::fs::write(&zp_bad_utf8, &raw).unwrap();
+        assert!(import_project_zip_safe(&zp_bad_utf8, &tmp.path().join("out_utf8")).is_err());
+    }
+}
+
+#[test]
+fn framora_sqlite_corruption_concurrency_same_filename_diff_content_and_data_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Corrupt SQLite file fails closed
+    let corrupt_db_path = tmp.path().join("corrupt.sqlite");
+    std::fs::write(&corrupt_db_path, b"NOT_A_VALID_SQLITE_HEADER_0000").unwrap();
+    assert!(LocalDatabase::open(&corrupt_db_path).is_err());
+
+    // 2. Migration checksum tampering detected cleanly on reopen
+    let db_path = tmp.path().join("framora.sqlite");
+    {
+        let db = LocalDatabase::open(&db_path).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE schema_migrations SET checksum_sha256 = 'tampered' WHERE version = 1",
+                [],
+            )
+            .unwrap();
+    }
+    let tamper_err = LocalDatabase::open(&db_path)
+        .err()
+        .expect("must fail closed");
+    assert!(tamper_err.contains("checksum mismatch"), "{tamper_err}");
+    std::fs::remove_file(&db_path).unwrap();
+
+    // 3. Foreign-key constraint, rollback atomicity, and concurrent two-connection WAL writes
+    let db1 = LocalDatabase::open(&db_path).unwrap();
+    let db2 = LocalDatabase::open(&db_path).unwrap();
+
+    let fk_err = db1.conn().execute(
+        "INSERT INTO jobs (id, project_id, kind, status, created_at) VALUES ('j1', 'missing_proj', 'render', 'queued', '2027-01-01T00:00:00Z')",
+        [],
+    );
+    assert!(fk_err.is_err(), "foreign_keys=ON must reject orphan job");
+
+    {
+        let tx = db1.conn().unchecked_transaction().unwrap();
+        tx.execute(
+            "INSERT INTO settings (key, value_json, updated_at) VALUES ('k_rollback', '1', '2027-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        drop(tx);
+    }
+    let rolled_back_cnt: i64 = db2
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM settings WHERE key = 'k_rollback'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rolled_back_cnt, 0);
+
+    for (idx, conn) in [&db1, &db2].into_iter().enumerate() {
+        let id = format!("prj_concurrent_{idx}");
+        conn.conn()
+            .execute(
+                "INSERT INTO projects_index (id, root_path, title, schema_version, aspect_ratio, fps_num, fps_den, width, height, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, '9:16', 30, 1, 540, 960, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                params![id, format!("C:/tmp/{id}"), format!("Concurrent {idx}")],
+            )
+            .unwrap();
+    }
+    let proj_cnt: i64 = db1
+        .conn()
+        .query_row("SELECT COUNT(*) FROM projects_index", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(proj_cnt, 2);
+
+    // 4. Unsupported media types, invalid role, and different content under the SAME filename
+    let (root, _) = create_project(tmp.path(), "Roundtrip Rich", "16:9", 1280, 720, 30, 1).unwrap();
+    let exe_file = tmp.path().join("bad.exe");
+    std::fs::write(&exe_file, b"MZ").unwrap();
+    let exe_err = import_asset_immutable(&root, &exe_file, "visual", true).unwrap_err();
+    assert!(exe_err.contains("UNSUPPORTED_MEDIA_TYPE"), "{exe_err}");
+
+    let iso_file = tmp.path().join("unknown.iso");
+    std::fs::write(&iso_file, b"CD001").unwrap();
+    assert!(import_asset_immutable(&root, &iso_file, "visual", true)
+        .unwrap_err()
+        .contains("UNSUPPORTED_MEDIA_TYPE"));
+
+    let good_png = tmp.path().join("same_name.png");
+    std::fs::write(&good_png, b"\x89PNG\r\n\x1a\nVERSION_ONE").unwrap();
+    assert!(import_asset_immutable(&root, &good_png, "bad/role", true)
+        .unwrap_err()
+        .contains("INVALID_ASSET_ROLE"));
+
+    let rec1 = import_asset_immutable(&root, &good_png, "visual", true).unwrap();
+    std::fs::write(&good_png, b"\x89PNG\r\n\x1a\nVERSION_TWO_MODIFIED").unwrap();
+    let rec2 = import_asset_immutable(&root, &good_png, "visual", true).unwrap();
+    assert_ne!(rec1.sha256, rec2.sha256);
+
+    // 5. Scene/timeline edits + data-level ZIP round-trip comparison
+    let scene_timeline = serde_json::json!({
+        "scenes": [
+            { "id": "sc_1", "durationSec": 2.5, "caption": "Opening Hook", "assetId": rec1.asset_id },
+            { "id": "sc_2", "durationSec": 3.0, "caption": "Reveal", "assetId": rec2.asset_id }
+        ]
+    });
+    std::fs::write(
+        resolve_contained_path(&root, "graph/timeline.json").unwrap(),
+        serde_json::to_vec_pretty(&scene_timeline).unwrap(),
+    )
+    .unwrap();
+    let rev = commit_revision(
+        &root,
+        "Two-scene edit",
+        vec!["graph/timeline.json".into()],
+        "hash_two_scenes",
+        "user",
+        None,
+    )
+    .unwrap();
+
+    let zip_path = tmp.path().join("rich_roundtrip.framora.zip");
+    export_project_zip(&root, &zip_path, false).unwrap();
+    let restored = tmp.path().join("restored_rich.framora");
+    import_project_zip_safe(&zip_path, &restored).unwrap();
+
+    let orig_m = load_project(&root).unwrap();
+    let rest_m = load_project(&restored).unwrap();
+    assert_eq!(orig_m.id, rest_m.id);
+    assert_eq!(orig_m.title, rest_m.title);
+    assert_eq!(orig_m.active_revision_id, Some(rev.revision_id.clone()));
+    assert_eq!(rest_m.active_revision_id, orig_m.active_revision_id);
+
+    let orig_tl: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(resolve_contained_path(&root, "graph/timeline.json").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let rest_tl: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(resolve_contained_path(&restored, "graph/timeline.json").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(orig_tl, rest_tl);
+
+    let (h1_orig, _) = sha256_file(&root.join(&rec1.stored_rel_path)).unwrap();
+    let (h1_rest, _) = sha256_file(&restored.join(&rec1.stored_rel_path)).unwrap();
+    let (h2_orig, _) = sha256_file(&root.join(&rec2.stored_rel_path)).unwrap();
+    let (h2_rest, _) = sha256_file(&restored.join(&rec2.stored_rel_path)).unwrap();
+    assert_eq!(h1_orig, h1_rest);
+    assert_eq!(h2_orig, h2_rest);
 }
