@@ -1283,7 +1283,8 @@ impl ToolManager {
         pol.allow_network = false;
         pol.readonly_tool_dirs = tool_dirs;
         pol.acl_journal_dir = Some(journal_dir.to_path_buf());
-        pol.timeout_ms = 30_000;
+        // Cold AppContainer launch of multi-DLL suites (e.g. 115 MB BtbN FFmpeg DLLs) under Defender on 2-CPU hosts can exceed 30s.
+        pol.timeout_ms = 120_000;
         pol.validate()?;
 
         let out = run_simple_sandbox_command(&exe, &args, &pol, &path_entries, None)?;
